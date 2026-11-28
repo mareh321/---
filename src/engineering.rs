@@ -632,65 +632,258 @@ pub fn eval_cspline(vs: &[f64], vx: &[f64], vy: &[f64], x: f64) -> Calc<f64> {
         + ((a * a * a - a) * vs[seg] + (b * b * b - b) * vs[seg + 1]) * (h * h) / 6.0)
 }
 
-/// Polynomial least-squares regression of degree `deg` (1..=8), returning `[c0; c1; ...; c_deg]`.
-pub fn poly_regress(vx: &[f64], vy: &[f64], deg: usize) -> Calc<Vec<f64>> {
-    if deg == 0 || deg > 8 {
-        return Err("regress поддерживает степень полинома от 1 до 8".into());
+fn polynomial_term_count(variables: usize, degree: usize, limit: usize) -> Calc<usize> {
+    if variables == 0 || degree == 0 || limit == 0 {
+        return Err("regress: требуются переменные, данные и положительная степень".into());
     }
-    let n = vx.len();
-    if vy.len() != n || n <= deg {
-        return Err("regress: число точек должно быть больше степени полинома".into());
-    }
-    let m = deg + 1;
-    let mut ata = vec![vec![0.0; m]; m];
-    let mut aty = vec![0.0; m];
-    for (&x, &y) in vx.iter().zip(vy) {
-        let mut xp = vec![1.0; m];
-        for k in 1..m {
-            xp[k] = xp[k - 1] * x;
+    let smaller = variables.min(degree);
+    let larger = variables.max(degree);
+    let mut count = 1_usize;
+    for i in 1..=smaller {
+        count = count
+            .checked_mul(larger.checked_add(i).ok_or("слишком большая степень")?)
+            .ok_or("слишком много коэффициентов регрессии")?
+            / i;
+        if count > limit {
+            return Err("regress: число коэффициентов превышает число наблюдений".into());
         }
-        for i in 0..m {
-            aty[i] += xp[i] * y;
-            for j in 0..m {
-                ata[i][j] += xp[i] * xp[j];
+    }
+    Ok(count)
+}
+
+fn polynomial_terms(variables: usize, degree: usize) -> Vec<Vec<u32>> {
+    fn generate(terms: &mut Vec<Vec<u32>>, exponents: &mut [u32], vars: usize, degree: usize) {
+        // Mathcad QuickSheet COrder lists the last-variable terms first.
+        if vars == 1 {
+            for power in 0..=degree {
+                exponents[0] = power as u32;
+                terms.push(exponents.to_vec());
             }
+            exponents[0] = 0;
+        } else if degree == 1 {
+            for i in 0..vars {
+                exponents[i] += 1;
+                terms.push(exponents.to_vec());
+                exponents[i] -= 1;
+            }
+            terms.push(exponents.to_vec());
+        } else {
+            exponents[vars - 1] += 1;
+            generate(terms, exponents, vars, degree - 1);
+            exponents[vars - 1] -= 1;
+            generate(terms, exponents, vars - 1, degree);
         }
     }
-    // Solve m x m linear system via Gaussian elimination
-    for j in 0..m {
-        let mut pivot = j;
-        let mut best = ata[j][j].abs();
-        for i in (j + 1)..m {
-            if ata[i][j].abs() > best {
-                best = ata[i][j].abs();
-                pivot = i;
+    let mut terms = Vec::new();
+    generate(&mut terms, &mut vec![0; variables], variables, degree);
+    terms
+}
+
+fn monomial(point: &[f64], powers: &[u32]) -> f64 {
+    point
+        .iter()
+        .zip(powers)
+        .map(|(&x, &power)| x.powi(power as i32))
+        .product()
+}
+
+fn regression_qr(mut columns: Vec<Vec<f64>>, mut y: Vec<f64>) -> Calc<Vec<f64>> {
+    let n = y.len();
+    let threshold = f64::EPSILON * n as f64 * (n as f64).sqrt();
+    for j in 0..columns.len() {
+        let (_, tail) = columns.split_at_mut(j);
+        let (current, following) = tail.split_first_mut().expect("current column");
+        let diagonal = current[j];
+        let norm = current[j..].iter().map(|x| x * x).sum::<f64>().sqrt();
+        if norm <= threshold {
+            return Err("regress: данные не определяют все коэффициенты полинома".into());
+        }
+        let alpha = -norm.copysign(diagonal);
+        current[j] -= alpha;
+        let reflector = &current[j..];
+        let reflector_norm = reflector.iter().map(|v| v * v).sum::<f64>();
+        let reflect = |column: &mut [f64]| {
+            let projection = 2.
+                * reflector
+                    .iter()
+                    .zip(&column[j..])
+                    .map(|(a, b)| a * b)
+                    .sum::<f64>()
+                / reflector_norm;
+            for (entry, v) in column[j..].iter_mut().zip(reflector) {
+                *entry -= projection * v;
             }
+        };
+        for column in following {
+            reflect(column);
         }
-        if best < 1e-14 {
-            return Err("regress: вырожденная матрица нормальных уравнений".into());
-        }
-        if pivot != j {
-            ata.swap(j, pivot);
-            aty.swap(j, pivot);
-        }
-        let diag = ata[j][j];
-        for i in (j + 1)..m {
-            let f = ata[i][j] / diag;
-            for k in (j + 1)..m {
-                ata[i][k] -= f * ata[j][k];
-            }
-            aty[i] -= f * aty[j];
-        }
+        reflect(&mut y);
+        current[j] = alpha;
     }
-    let mut coeffs = vec![0.0; m];
-    for i in (0..m).rev() {
-        let mut s = aty[i];
-        for k in (i + 1)..m {
-            s -= ata[i][k] * coeffs[k];
-        }
-        coeffs[i] = s / ata[i][i];
+    let mut coeffs = vec![0.; columns.len()];
+    for i in (0..columns.len()).rev() {
+        let upper = ((i + 1)..columns.len()).map(|j| columns[j][i] * coeffs[j]);
+        coeffs[i] = (y[i] - upper.sum::<f64>()) / columns[i][i];
     }
     Ok(coeffs)
+}
+
+fn fit_regression_columns(columns: Vec<Vec<f64>>, y: Vec<f64>) -> Calc<Vec<f64>> {
+    let mut unique = Vec::new();
+    let mut groups: Vec<usize> = Vec::new();
+    let mut counts = Vec::new();
+    for column in columns {
+        if let Some(i) = unique.iter().position(|existing| existing == &column) {
+            groups.push(i);
+            counts[i] += 1;
+        } else {
+            groups.push(unique.len());
+            unique.push(column);
+            counts.push(1);
+        }
+    }
+    let coefficients = regression_qr(unique, y)?;
+    // Identical columns share the fitted weight equally.
+    Ok(groups
+        .into_iter()
+        .map(|i| coefficients[i] / f64::from(counts[i]))
+        .collect())
+}
+
+/// Least-squares coefficients in Mathcad's monomial order, without the three-field header.
+pub(crate) fn regress_surface(
+    xs: &[f64],
+    ys: &[f64],
+    variables: usize,
+    degree: usize,
+) -> Calc<Vec<f64>> {
+    let n = ys.len();
+    if n.checked_mul(variables) != Some(xs.len()) {
+        return Err("regress: число строк X должно совпадать с длиной Y".into());
+    }
+    let count = polynomial_term_count(variables, degree, n)?;
+    if variables == 1 {
+        let mut distinct = xs.to_vec();
+        distinct.sort_unstable_by(f64::total_cmp);
+        distinct.dedup();
+        if distinct.len() == 1 {
+            let mut coefficients = vec![0.; count];
+            coefficients[0] = ys.iter().map(|y| y / n as f64).sum();
+            return Ok(coefficients);
+        }
+        if distinct.len() < count {
+            // Keep all observations in the fit, but drop powers the samples cannot distinguish.
+            let mut coefficients = regress_surface(xs, ys, 1, distinct.len() - 1)?;
+            coefficients.resize(count, 0.);
+            return Ok(coefficients);
+        }
+    }
+    if count
+        .checked_mul(count)
+        .and_then(|square| square.checked_mul(n))
+        .is_none_or(|work| work > 40_000_000)
+    {
+        return Err("regress: слишком большая задача для плотной полиномиальной регрессии".into());
+    }
+    let terms = polynomial_terms(variables, degree);
+    let (center, scale): (Vec<_>, Vec<_>) = (0..variables)
+        .map(|j| {
+            let (min, max) = xs[j..]
+                .iter()
+                .step_by(variables)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| {
+                    (a.min(x), b.max(x))
+                });
+            let center = f64::midpoint(min, max);
+            let scale = (max - center).max(center - min);
+            (center, if scale == 0. { 1. } else { scale })
+        })
+        .unzip();
+    let scaled: Vec<f64> = xs
+        .chunks_exact(variables)
+        .flat_map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(i, x)| (x - center[i]) / scale[i])
+        })
+        .collect();
+    let columns = terms
+        .iter()
+        .map(|powers| {
+            scaled
+                .chunks_exact(variables)
+                .map(|row| monomial(row, powers))
+                .collect()
+        })
+        .collect();
+    let y_scale = ys.iter().fold(1_f64, |a, y| a.max(y.abs()));
+    let mut coeffs = fit_regression_columns(columns, ys.iter().map(|y| y / y_scale).collect())?;
+    // Substitute (x−center)/scale into the fitted polynomial one variable at a time.
+    let index: std::collections::HashMap<_, _> = terms
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, powers)| (powers, i))
+        .collect();
+    for axis in 0..variables {
+        let mut transformed = vec![0.; count];
+        for (powers, &coefficient) in terms.iter().zip(&coeffs) {
+            let mut key = powers.clone();
+            let power = key[axis];
+            let x_coefficient = scale[axis].recip();
+            let constant = -center[axis] / scale[axis];
+            let mut choose = 1.;
+            for exponent in 0..=power {
+                key[axis] = exponent;
+                let factor = choose
+                    * x_coefficient.powi(exponent as i32)
+                    * constant.powi((power - exponent) as i32);
+                transformed[index[&key]] += coefficient * factor;
+                choose *= (power - exponent) as f64 / (exponent + 1) as f64;
+            }
+        }
+        coeffs = transformed;
+    }
+    coeffs.iter_mut().for_each(|x| *x *= y_scale);
+    if coeffs.iter().any(|x| !x.is_finite()) {
+        return Err("regress: коэффициенты выходят за числовой диапазон".into());
+    }
+    Ok(coeffs)
+}
+
+pub fn poly_regress(vx: &[f64], vy: &[f64], degree: usize) -> Calc<Vec<f64>> {
+    regress_surface(vx, vy, 1, degree)
+}
+
+pub(crate) fn eval_polynomial(coeffs: &[f64], point: &[f64], degree: usize) -> Calc<f64> {
+    if polynomial_term_count(point.len(), degree, coeffs.len())? != coeffs.len() {
+        return Err("interp: неверное число коэффициентов полинома".into());
+    }
+    if point.len() == 1 {
+        return Ok(coeffs
+            .iter()
+            .rev()
+            .fold(0_f64, |y, c| y.mul_add(point[0], *c)));
+    }
+    if degree == 1 {
+        let (constant, slopes) = coeffs.split_last().ok_or("interp: нет коэффициентов")?;
+        return Ok(slopes
+            .iter()
+            .zip(point)
+            .fold(*constant, |y, (slope, x)| slope.mul_add(*x, y)));
+    }
+    if point
+        .len()
+        .checked_mul(coeffs.len())
+        .is_none_or(|work| work > 4_000_000)
+    {
+        return Err("interp: слишком много членов полинома".into());
+    }
+    Ok(polynomial_terms(point.len(), degree)
+        .iter()
+        .zip(coeffs)
+        .map(|(powers, c)| c * monomial(point, powers))
+        .sum())
 }
 
 /// Temperature affine conversions: Celsius/Fahrenheit <-> Kelvin Value.
@@ -719,6 +912,58 @@ pub fn kelvin_to_fahrenheit(temp: Value) -> Calc<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_fits_shifted_data_without_normal_equation_amplification() {
+        let x: Vec<_> = (-3..=4).map(|offset| 10_000. + f64::from(offset)).collect();
+        let y: Vec<_> = x
+            .iter()
+            .map(|value| {
+                let delta = value - 10_000.;
+                2. * delta * delta - 3. * delta + 7.
+            })
+            .collect();
+        let fit = poly_regress(&x, &y, 2).unwrap();
+        let predicted = eval_polynomial(&fit, &[10_000.5], 2).unwrap();
+        assert!((predicted - 6.).abs() < 1e-6);
+        let constant = poly_regress(&[1.; 4], &[1., 2., 3., 4.], 1).unwrap();
+        assert_eq!(constant, [2.5, 0.]);
+        assert!(poly_regress(&x[..2], &y[..2], 2).is_err());
+        assert!(poly_regress(&x, &y, 0).is_err());
+    }
+
+    #[test]
+    fn regression_surface_uses_mathcad_monomial_order() {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for a in [-1., 0., 1.] {
+            for b in [-1., 0., 1.] {
+                x.extend([a, b]);
+                y.push(1. + 2. * a + 3. * b + 5. * a * a + 7. * a * b + 11. * b * b);
+            }
+        }
+        let coefficients = regress_surface(&x, &y, 2, 2).unwrap();
+        for (&coefficient, expected) in coefficients.iter().zip([7., 11., 3., 1., 2., 5.]) {
+            assert!((coefficient - expected).abs() < 1e-12);
+        }
+        assert!((eval_polynomial(&coefficients, &[2., 3.], 2).unwrap() - 175.).abs() < 1e-12);
+        assert!(regress_surface(&x[..10], &y[..5], 2, 2).is_err());
+        assert!(eval_polynomial(&coefficients, &[1.], 2).is_err());
+    }
+
+    #[test]
+    fn regression_handles_repeated_samples_and_identical_predictors() {
+        let coefficients = poly_regress(&[1., 1., 2., 2.], &[0., 2., 3., 5.], 2).unwrap();
+        for (actual, expected) in coefficients.into_iter().zip([-2., 3., 0.]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        let coefficients = regress_surface(&[0., 0., 1., 1., 2., 2.], &[0., 1., 2.], 2, 1).unwrap();
+        for (actual, expected) in coefficients.into_iter().zip([0.5, 0.5, 0.]) {
+            assert!((actual - expected).abs() < 1e-12);
+        }
+        let collinear = [0., 1., 0., 1., 1., 0., 1., 0.];
+        assert!(regress_surface(&collinear, &[0., 0., 1., 1.], 2, 1).is_err());
+    }
 
     #[test]
     fn eigenvals_qr_and_rank_match_known_matrices() {

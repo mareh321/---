@@ -1485,6 +1485,62 @@ fn apply_to_scalars_or_columns(
     )?)))
 }
 
+fn real_matrix_values(matrix: &Matrix) -> Calc<Vec<f64>> {
+    matrix
+        .values
+        .iter()
+        .map(|value| value.real_scalar())
+        .collect()
+}
+
+fn regression_degree(value: Value) -> Calc<usize> {
+    let value = value.real_scalar()?;
+    let rounded = value.round();
+    if value < 1. || value >= MAX_CELLS as f64 || (value - rounded).abs() > 1e-11 * rounded {
+        return Err("regress: степень должна быть положительным целым числом".into());
+    }
+    // Match Mathcad's integer eligibility check followed by truncation.
+    Ok(value as usize)
+}
+
+fn regression_shape(name: &str, x: &Matrix, y: &Matrix, degree: usize) -> Calc<()> {
+    if y.cols != 1 || x.rows != y.rows || x.rows <= degree {
+        return Err(format!(
+            "{name}: число строк X и вектора-столбца Y должно совпадать и превышать степень"
+        ));
+    }
+    Ok(())
+}
+
+fn interpolate(vs: &Matrix, vx: &Matrix, vy: &Matrix, query: &Datum) -> Calc<Value> {
+    let coeffs = real_matrix_values(vs)?;
+    if coeffs.starts_with(&[3., 3.]) {
+        if vs.cols != 1 || coeffs.len() < 4 {
+            return Err("interp: неверный вектор коэффициентов regress".into());
+        }
+        let degree = regression_degree(Value::scalar(coeffs[2])?)?;
+        regression_shape("interp", vx, vy, degree)?;
+        if vx.rows < coeffs.len() - 3 {
+            return Err("interp: число наблюдений меньше числа коэффициентов".into());
+        }
+        let point = match query {
+            Datum::Scalar(x) if vx.cols == 1 => vec![x.real_scalar()?],
+            Datum::Matrix(x) if x.cols == 1 && x.rows == vx.cols => real_matrix_values(x)?,
+            _ => return Err("interp: ожидается одна координата для каждого столбца X".into()),
+        };
+        return Value::scalar(crate::engineering::eval_polynomial(
+            &coeffs[3..],
+            &point,
+            degree,
+        )?);
+    }
+
+    let xs = real_matrix_values(vx)?;
+    let ys = real_matrix_values(vy)?;
+    let x = query.scalar()?.real_scalar()?;
+    Value::scalar(crate::engineering::eval_cspline(&coeffs, &xs, &ys, x)?)
+}
+
 fn matrix_norm(values: &[Value]) -> Calc<Value> {
     let first = *values.first().ok_or("norm: пустой массив")?;
     if values.iter().any(|v| !first.compatible(*v)) {
@@ -2501,24 +2557,8 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
                 vals,
             )?)))
         }
-        ("interp", [Datum::Matrix(vs), Datum::Matrix(vx), Datum::Matrix(vy), Datum::Scalar(x)]) => {
-            let ss = vs
-                .values
-                .iter()
-                .map(|v| v.real_scalar())
-                .collect::<Calc<Vec<_>>>()?;
-            let xs = vx
-                .values
-                .iter()
-                .map(|v| v.real_scalar())
-                .collect::<Calc<Vec<_>>>()?;
-            let ys = vy
-                .values
-                .iter()
-                .map(|v| v.real_scalar())
-                .collect::<Calc<Vec<_>>>()?;
-            let y = crate::engineering::eval_cspline(&ss, &xs, &ys, x.real_scalar()?)?;
-            Ok(Value::scalar(y)?.into())
+        ("interp", [Datum::Matrix(vs), Datum::Matrix(vx), Datum::Matrix(vy), x]) => {
+            Ok(interpolate(vs, vx, vy, x)?.into())
         }
         ("line", [Datum::Matrix(vx), Datum::Matrix(vy)]) => {
             let xs = vx
@@ -2536,19 +2576,16 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             Ok(Datum::Matrix(Arc::new(Matrix::from_values(2, 1, vals)?)))
         }
         ("regress", [Datum::Matrix(vx), Datum::Matrix(vy), Datum::Scalar(k)]) => {
-            let xs = vx
-                .values
-                .iter()
-                .map(|v| v.real_scalar())
+            let degree = regression_degree(*k)?;
+            regression_shape(op, vx, vy, degree)?;
+            let xs = real_matrix_values(vx)?;
+            let ys = real_matrix_values(vy)?;
+            let coefficients = crate::engineering::regress_surface(&xs, &ys, vx.cols, degree)?;
+            let vals = [3., 3., degree as f64]
+                .into_iter()
+                .chain(coefficients)
+                .map(Value::scalar)
                 .collect::<Calc<Vec<_>>>()?;
-            let ys = vy
-                .values
-                .iter()
-                .map(|v| v.real_scalar())
-                .collect::<Calc<Vec<_>>>()?;
-            let deg = index(*k, 0.)?;
-            let c = crate::engineering::poly_regress(&xs, &ys, deg)?;
-            let vals = c.into_iter().map(Value::scalar).collect::<Calc<Vec<_>>>()?;
             Ok(Datum::Matrix(Arc::new(Matrix::from_values(
                 vals.len(),
                 1,
@@ -2964,6 +3001,65 @@ mod tests {
                 .abs()
                 < 1e-12
         );
+    }
+
+    #[test]
+    fn regress_metadata_drives_interp_and_keeps_spline_and_line_paths() {
+        let x = matrix(5, 1, &[0., 1., 2., 3., 4.]);
+        let y = matrix(5, 1, &[1., 6., 17., 34., 57.]);
+        let mut inputs = vec![Some(Ok(Datum::Matrix(x))), Some(Ok(Datum::Matrix(y)))];
+        let literal = |n| Expr::Literal(Value::scalar(n).unwrap());
+        let fit = Expr::Builtin(
+            "regress".into(),
+            vec![Expr::Ref(0), Expr::Ref(1), literal(2.)],
+        )
+        .eval(&inputs)
+        .unwrap();
+        let Datum::Matrix(coefficients) = &fit else {
+            panic!("ожидался вектор коэффициентов");
+        };
+        assert_eq!((coefficients.rows, coefficients.cols), (6, 1));
+        for (entry, expected) in coefficients.values.iter().zip([3., 3., 2., 1., 2., 3.]) {
+            assert!((entry.number - expected).abs() < 1e-12);
+        }
+        assert_eq!(
+            regression_degree(Value::scalar(2. - 1e-11).unwrap()).unwrap(),
+            1
+        );
+        assert_eq!(
+            regression_degree(Value::scalar(2. + 1e-11).unwrap()).unwrap(),
+            2
+        );
+        assert!(regression_degree(Value::scalar(2. + 1e-10).unwrap()).is_err());
+        inputs.push(Some(Ok(fit)));
+        let value = Expr::Builtin(
+            "interp".into(),
+            vec![Expr::Ref(2), Expr::Ref(0), Expr::Ref(1), literal(2.5)],
+        )
+        .eval(&inputs)
+        .unwrap();
+        assert!((value.scalar().unwrap().number - 24.75).abs() < 1e-12);
+
+        let spline = Expr::Builtin("cspline".into(), vec![Expr::Ref(0), Expr::Ref(1)])
+            .eval(&inputs)
+            .unwrap();
+        inputs[2] = Some(Ok(spline));
+        let value = Expr::Builtin(
+            "interp".into(),
+            vec![Expr::Ref(2), Expr::Ref(0), Expr::Ref(1), literal(2.)],
+        )
+        .eval(&inputs)
+        .unwrap();
+        assert_eq!(value.scalar().unwrap().number, 17.);
+        let line = Expr::Builtin("line".into(), vec![Expr::Ref(0), Expr::Ref(1)])
+            .eval(&inputs)
+            .unwrap();
+        let Datum::Matrix(coefficients) = line else {
+            panic!("ожидался вектор коэффициентов линии");
+        };
+        assert_eq!((coefficients.rows, coefficients.cols), (2, 1));
+        assert!((coefficients.values[0].number + 5.).abs() < 1e-12);
+        assert!((coefficients.values[1].number - 14.).abs() < 1e-12);
     }
 
     #[test]

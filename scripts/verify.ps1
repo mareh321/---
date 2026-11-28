@@ -12,7 +12,8 @@ $names = @(
     'mathcad15-calculus.xmcd',
     'mathcad15-atan2-statistics.xmcd',
     'mathcad15-log-round-mean.xmcd',
-    'mathcad15-fft.xmcd'
+    'mathcad15-fft.xmcd',
+    'mathcad15-regress.xmcd'
 )
 
 foreach ($name in $names) {
