@@ -2280,10 +2280,18 @@ impl Workbench {
                             trace.sample = None;
                             ui.label(error);
                         }
-                        for (axis, label) in ["X", "Y"].into_iter().enumerate() {
+                        let axes = if plot.options.secondary_axis(plot.spec.is_polar()).is_some() {
+                            3
+                        } else {
+                            2
+                        };
+                        for (axis, label) in
+                            chart_view::AXIS_NAMES.into_iter().take(axes).enumerate()
+                        {
                             let value = trace
                                 .sample
-                                .map(|sample| sample.coordinates[axis].to_string());
+                                .and_then(|sample| sample.value(axis))
+                                .map(|value| value.to_string());
                             ui.horizontal(|ui| {
                                 ui.label(label);
                                 ui.add_sized(
@@ -2386,7 +2394,13 @@ impl Workbench {
                     ui.label("Протяните рамку внутри графика.");
                 }
                 let bounds = zoom.transform.map(|transform| transform.data_bounds());
-                for (axis, label) in ["X", "Y"].into_iter().enumerate() {
+                let plot = &self.document.plots[&index];
+                let axes = if plot.options.secondary_axis(plot.spec.is_polar()).is_some() {
+                    3
+                } else {
+                    2
+                };
+                for (axis, label) in chart_view::AXIS_NAMES.into_iter().take(axes).enumerate() {
                     let range = bounds.map_or_else(
                         || "—".into(),
                         |bounds| {
@@ -6709,6 +6723,45 @@ mod tests {
         app.undo();
         assert_eq!(app.document.plots[&index].options, before);
         assert!(app.document.chart_defaults.is_none());
+    }
+
+    #[test]
+    fn chart_secondary_axis_survives_apply_defaults_and_xmcd_roundtrip() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(Worksheet::chart_example().unwrap());
+        let index = *app.document.plots.keys().next().unwrap();
+        let mut options = app.document.plots[&index].options.clone();
+        options.y2 = Some(editing::SecondaryAxis {
+            min: Some(0.1),
+            max: Some(1000.),
+            logarithmic: true,
+            grid: true,
+            numbers: false,
+            divisions: 7,
+            label: "Давление".into(),
+        });
+        options.appearance.traces[1].secondary_y = true;
+        app.edit_chart(index);
+        let mut insert = app.insertion.take().unwrap();
+        let DraftRegion::Chart(draft) = &mut insert.draft else {
+            unreachable!()
+        };
+        draft.set_format(&options);
+        draft.save_defaults = true;
+        app.commit_insert(&insert, None).unwrap();
+        let xml = app.document.export().unwrap();
+        let reopened = Worksheet::load(&xml, "Копия".into(), None).unwrap();
+        assert_eq!(reopened.plots[&index].options, options);
+        assert_eq!(reopened.chart_defaults.as_ref(), Some(&options));
+        assert_eq!(
+            reopened.plots[&index].viewport,
+            chart_view::Viewport::default()
+        );
+        assert!(reopened.build_html_report().contains("Давление"));
+        app.undo();
+        assert!(app.document.plots[&index].options.y2.is_none());
+        assert!(!app.document.plots[&index].options.appearance.traces[1].secondary_y);
     }
 
     #[test]

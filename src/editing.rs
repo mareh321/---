@@ -1021,6 +1021,7 @@ pub struct ChartTraceStyle {
     pub marker_size: u8,
     /// One marker per this many valid points. Zero uses automatic spacing.
     pub marker_every: u16,
+    pub secondary_y: bool,
 }
 
 impl ChartTraceStyle {
@@ -1321,6 +1322,9 @@ impl ChartAppearance {
                     trace.marker_every.min(1000)
                 ));
             }
+            if trace.secondary_y {
+                out.push_str(&format!(" trace-{i}-y2=\"true\""));
+            }
             let line = match trace.line {
                 ChartLine::Solid => continue,
                 ChartLine::Dashed => "dashed",
@@ -1396,6 +1400,7 @@ impl ChartAppearance {
                 .and_then(|text| text.parse::<u16>().ok())
                 .unwrap_or(0)
                 .min(1000);
+            trace.secondary_y = attr("y2") == Some("true");
             trace.line = match attr("line") {
                 Some("dashed") => ChartLine::Dashed,
                 Some("points") => ChartLine::Points,
@@ -1403,6 +1408,31 @@ impl ChartAppearance {
             };
         }
         appearance
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SecondaryAxis {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub logarithmic: bool,
+    pub grid: bool,
+    pub numbers: bool,
+    pub divisions: u8,
+    pub label: String,
+}
+
+impl Default for SecondaryAxis {
+    fn default() -> Self {
+        Self {
+            min: None,
+            max: None,
+            logarithmic: false,
+            grid: false,
+            numbers: true,
+            divisions: 4,
+            label: String::new(),
+        }
     }
 }
 
@@ -1419,6 +1449,7 @@ pub struct ChartOptions {
     pub y_max: Option<f64>,
     pub x_label: String,
     pub y_label: String,
+    pub y2: Option<SecondaryAxis>,
     pub appearance: ChartAppearance,
 }
 
@@ -1436,12 +1467,119 @@ impl Default for ChartOptions {
             y_max: None,
             x_label: String::new(),
             y_label: String::new(),
+            y2: None,
             appearance: ChartAppearance::default(),
         }
     }
 }
 
 impl ChartOptions {
+    pub fn secondary_axis(&self, is_polar: bool) -> Option<&SecondaryAxis> {
+        self.y2.as_ref().filter(|_| !is_polar)
+    }
+
+    pub fn trace_uses_y2(&self, series: usize, is_polar: bool) -> bool {
+        self.secondary_axis(is_polar).is_some()
+            && self
+                .appearance
+                .traces
+                .get(series)
+                .is_some_and(|style| style.secondary_y)
+    }
+
+    pub fn axis_logarithmic(&self, is_polar: bool) -> [bool; 3] {
+        [
+            self.log_x && !is_polar,
+            self.log_y && !is_polar,
+            self.secondary_axis(is_polar)
+                .is_some_and(|axis| axis.logarithmic),
+        ]
+    }
+
+    /// X, Y and Y2 data ranges in linear or log10 plot coordinates.
+    pub fn mapped_bounds<'a>(
+        &self,
+        curves: impl IntoIterator<Item = (usize, &'a [Option<[f64; 2]>])>,
+        is_polar: bool,
+    ) -> Option<[[f64; 2]; 3]> {
+        let log = self.axis_logarithmic(is_polar);
+        let map = |value: f64, log: bool| {
+            (value.is_finite() && (!log || value > 0.)).then(|| {
+                if log {
+                    value.log10()
+                } else {
+                    value
+                }
+            })
+        };
+        let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
+        for (series, points) in curves {
+            let y_axis = 1 + usize::from(self.trace_uses_y2(series, is_polar));
+            for &[x, y] in points.iter().flatten() {
+                if let (Some(x), Some(y)) = (map(x, log[0]), map(y, log[y_axis])) {
+                    for (axis, value) in [(0, x), (y_axis, y)] {
+                        bounds[axis][0] = bounds[axis][0].min(value);
+                        bounds[axis][1] = bounds[axis][1].max(value);
+                    }
+                }
+            }
+        }
+        if !bounds[0][0].is_finite() {
+            return None;
+        }
+        let (y2_min, y2_max) = self
+            .secondary_axis(is_polar)
+            .map_or((None, None), |axis| (axis.min, axis.max));
+        for (i, (axis, (min, max))) in bounds
+            .iter_mut()
+            .zip([
+                (self.x_min, self.x_max),
+                (self.y_min, self.y_max),
+                (y2_min, y2_max),
+            ])
+            .enumerate()
+        {
+            let min = min.and_then(|v| map(v, log[i]));
+            let max = max.and_then(|v| map(v, log[i]));
+            if axis[0].is_finite() {
+                let span = axis[1] - axis[0];
+                let padding = if span < 1e-12 {
+                    if log[i] {
+                        0.5
+                    } else {
+                        (axis[0].abs() * 0.1).max(1.)
+                    }
+                } else {
+                    span * 0.05
+                };
+                axis[0] -= padding;
+                axis[1] += padding;
+            } else {
+                *axis = match (min, max) {
+                    (Some(min), None) => [min, min + 1.],
+                    (None, Some(max)) => [max - 1., max],
+                    _ => [0., 1.],
+                };
+            }
+            if let Some(min) = min {
+                axis[0] = min;
+            }
+            if let Some(max) = max {
+                axis[1] = max;
+            }
+            if axis[0] >= axis[1] {
+                axis[1] = axis[0] + 1.;
+            }
+        }
+        bounds
+            .iter()
+            .all(|[min, max]| {
+                let span = max - min;
+                span.is_finite() && span > 0.
+            })
+            .then_some(bounds)
+    }
+
     fn xml_attrs(&self) -> String {
         let mut out = String::new();
         if self.log_x {
@@ -1477,6 +1615,30 @@ impl ChartOptions {
         if !self.y_label.trim().is_empty() {
             out.push_str(&format!(" y-label=\"{}\"", escape(self.y_label.trim())));
         }
+        if let Some(y2) = &self.y2 {
+            out.push_str(" y2=\"true\"");
+            if let Some(value) = y2.min {
+                out.push_str(&format!(" y2-min=\"{value}\""));
+            }
+            if let Some(value) = y2.max {
+                out.push_str(&format!(" y2-max=\"{value}\""));
+            }
+            if y2.logarithmic {
+                out.push_str(" log-y2=\"true\"");
+            }
+            if y2.grid {
+                out.push_str(" grid-y2=\"true\"");
+            }
+            if !y2.numbers {
+                out.push_str(" numbers-y2=\"false\"");
+            }
+            if y2.divisions != 4 {
+                out.push_str(&format!(" divisions-y2=\"{}\"", y2.divisions.clamp(1, 20)));
+            }
+            if !y2.label.trim().is_empty() {
+                out.push_str(&format!(" y2-label=\"{}\"", escape(y2.label.trim())));
+            }
+        }
         self.appearance.xml_attrs(&mut out);
         out
     }
@@ -1499,6 +1661,19 @@ impl ChartOptions {
             y_max: opt_f64("y-max"),
             x_label: node.attribute("x-label").unwrap_or_default().into(),
             y_label: node.attribute("y-label").unwrap_or_default().into(),
+            y2: (node.attribute("y2") == Some("true")).then(|| SecondaryAxis {
+                min: opt_f64("y2-min"),
+                max: opt_f64("y2-max"),
+                logarithmic: node.attribute("log-y2") == Some("true"),
+                grid: node.attribute("grid-y2") == Some("true"),
+                numbers: node.attribute("numbers-y2") != Some("false"),
+                divisions: node
+                    .attribute("divisions-y2")
+                    .and_then(|text| text.parse::<u8>().ok())
+                    .unwrap_or(4)
+                    .clamp(1, 20),
+                label: node.attribute("y2-label").unwrap_or_default().into(),
+            }),
             appearance: ChartAppearance::from_node(node),
         }
     }
@@ -3524,6 +3699,75 @@ pub fn set_page_settings(xml: &str, settings: &PageSettings) -> Calc<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_axis_and_trace_role_roundtrip_in_chart_and_document_defaults() {
+        let blank = include_str!("../examples/blank.xmcd");
+        let spec = ChartSpec::Function {
+            expression: "sin(x); cos(x)".into(),
+            from: 0.,
+            to: 5.,
+        };
+        let (legacy, id) = insert_region(blank, 12., 20., NewRegion::Chart(&spec)).unwrap();
+        let original = chart_options(&legacy).unwrap().remove(&id).unwrap();
+        assert!(original.y2.is_none());
+        assert!(!original.trace_uses_y2(1, false));
+
+        let mut options = original;
+        options.y2 = Some(SecondaryAxis {
+            min: Some(100.),
+            max: Some(10_000.),
+            logarithmic: true,
+            grid: true,
+            numbers: false,
+            divisions: 8,
+            label: "Нагрузка & момент".into(),
+        });
+        options.appearance.traces[1].secondary_y = true;
+        let edited = replace_chart_with_options(&legacy, &id, &spec, &options).unwrap();
+        let edited = set_chart_defaults(&edited, &options).unwrap();
+        let reopened = export_xml(&edited, true).unwrap();
+        assert_eq!(chart_options(&reopened).unwrap()[&id], options);
+        assert_eq!(chart_defaults(&reopened).unwrap(), Some(options.clone()));
+        assert!(options.trace_uses_y2(1, false));
+        assert!(!options.trace_uses_y2(0, false));
+        assert!(!options.trace_uses_y2(1, true));
+
+        options.y2 = None;
+        let disabled = replace_chart_with_options(&reopened, &id, &spec, &options).unwrap();
+        let disabled = &chart_options(&disabled).unwrap()[&id];
+        assert_eq!(disabled, &options);
+        assert!(!disabled.trace_uses_y2(1, false));
+    }
+
+    #[test]
+    fn mapped_axes_bounds_use_valid_samples_from_their_own_series() {
+        let mut options = ChartOptions {
+            y2: Some(SecondaryAxis {
+                logarithmic: true,
+                max: Some(0.01),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        options.appearance.traces[1].secondary_y = true;
+        let primary = [Some([1., 2.]), Some([3., 4.])];
+        let invalid_y2 = [Some([100., -5.])];
+        let valid_y2 = [Some([4., 0.0001]), Some([5., 0.001])];
+        let curves = |secondary: &[Option<[f64; 2]>]| {
+            options
+                .mapped_bounds([(0, primary.as_slice()), (1, secondary)], false)
+                .unwrap()
+        };
+        assert_eq!(curves(&invalid_y2), [[0.9, 3.1], [1.9, 4.1], [-3., -2.]]);
+        assert_eq!(curves(&valid_y2), [[0.8, 5.2], [1.9, 4.1], [-4.05, -2.]]);
+        assert_eq!(
+            options
+                .mapped_bounds([(1, valid_y2.as_slice())], false)
+                .unwrap()[1],
+            [0., 1.]
+        );
+    }
 
     #[test]
     fn matrix_formula_writes_native_order_and_roundtrips_through_the_editor() {

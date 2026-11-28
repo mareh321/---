@@ -198,10 +198,10 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
     } else {
         0.
     };
-    let log_x = !chart.is_polar && options.log_x;
-    let log_y = !chart.is_polar && options.log_y;
+    let secondary = options.secondary_axis(chart.is_polar);
+    let [log_x, log_y, log_y2] = options.axis_logarithmic(chart.is_polar);
     let left = 62.0;
-    let right = w - 20.0;
+    let right = w - if secondary.is_some() { 80. } else { 20. };
     let placement = options.show_legend.then_some(format.legend_placement);
     let top = if placement == Some(LegendPlacement::Above) {
         32.
@@ -222,43 +222,16 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
     let gw = right - left;
     let gh = bottom - top;
 
-    let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
-    for pt in curves.iter().flat_map(|(_, pts)| pts.iter().flatten()) {
-        if let (Some(mx), Some(my)) = (map_coord(pt[0], log_x), map_coord(pt[1], log_y)) {
-            bounds[0][0] = bounds[0][0].min(mx);
-            bounds[0][1] = bounds[0][1].max(mx);
-            bounds[1][0] = bounds[1][0].min(my);
-            bounds[1][1] = bounds[1][1].max(my);
-        }
-    }
-    if !bounds[0][0].is_finite() || !bounds[1][0].is_finite() {
+    let Some([x, y, y2]) = options.mapped_bounds(
+        curves
+            .iter()
+            .enumerate()
+            .map(|(i, (_, points))| (i, points.as_slice())),
+        chart.is_polar,
+    ) else {
         return "<div class=\"chart-err\">Нет точек для отображения графика</div>".into();
-    }
-    for (axis, (man_min, man_max, is_log)) in bounds.iter_mut().zip([
-        (options.x_min, options.x_max, log_x),
-        (options.y_min, options.y_max, log_y),
-    ]) {
-        let step = if (axis[1] - axis[0]).abs() < 1e-12 {
-            if is_log {
-                0.5
-            } else {
-                (axis[0].abs() * 0.1).max(1.0)
-            }
-        } else {
-            (axis[1] - axis[0]) * 0.05
-        };
-        axis[0] -= step;
-        axis[1] += step;
-        if let Some(v) = man_min.and_then(|v| map_coord(v, is_log)) {
-            axis[0] = v;
-        }
-        if let Some(v) = man_max.and_then(|v| map_coord(v, is_log)) {
-            axis[1] = v;
-        }
-        if axis[0] >= axis[1] {
-            axis[1] = axis[0] + 1.0;
-        }
-    }
+    };
+    let mut bounds = [x, y];
     if (options.equal_scale || chart.is_polar) && !log_x && !log_y {
         let cx = 0.5 * (bounds[0][0] + bounds[0][1]);
         let cy = 0.5 * (bounds[1][0] + bounds[1][1]);
@@ -272,12 +245,17 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
     }
 
     let [[xmin, xmax], [ymin, ymax]] = bounds;
-    let project = |[x, y]: [f64; 2]| -> Option<(f64, f64)> {
+    let project = |[x, y]: [f64; 2], secondary: bool| -> Option<(f64, f64)> {
         let mx = map_coord(x, log_x)?;
-        let my = map_coord(y, log_y)?;
+        let (log, [min, max]) = if secondary {
+            (log_y2, y2)
+        } else {
+            (log_y, bounds[1])
+        };
+        let my = map_coord(y, log)?;
         let px = left + ((mx - xmin) / (xmax - xmin)) * gw;
-        let py = bottom - ((my - ymin) / (ymax - ymin)) * gh;
-        Some((px, py))
+        let py = bottom - ((my - min) / (max - min)) * gh;
+        (px.is_finite() && py.is_finite()).then_some((px, py))
     };
 
     let mut svg = String::with_capacity(4096);
@@ -322,6 +300,40 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
                 let _ = write!(svg, "<text x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"{align}\" font-size=\"10\" fill=\"#2f4651\">{}</text>", escape_html(&format.tick(value)));
             }
         }
+    }
+    if let Some(secondary) = secondary {
+        svg.push_str("<g class=\"chart-y2\">");
+        let axis_visible = format.axes != crate::editing::AxisPlacement::Hidden;
+        if axis_visible {
+            let _ = write!(svg, "<line x1=\"{right:.1}\" y1=\"{top:.1}\" x2=\"{right:.1}\" y2=\"{bottom:.1}\" stroke=\"#90a2aa\"/>");
+        }
+        let [min, max] = y2;
+        let count = secondary.divisions.clamp(1, 20);
+        for i in 0..=count {
+            let r = f64::from(i) / f64::from(count);
+            let y = bottom - r * gh;
+            if secondary.grid {
+                let _ = write!(svg, "<line x1=\"{left:.1}\" y1=\"{y:.1}\" x2=\"{right:.1}\" y2=\"{y:.1}\" stroke=\"#dce7f5\" stroke-dasharray=\"4 4\"/>");
+            }
+            if axis_visible {
+                let _ = write!(svg, "<line x1=\"{right:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#90a2aa\"/>", right + 3.);
+            }
+            if secondary.numbers {
+                let value = unmap_coord(min + (max - min) * r, log_y2);
+                let _ = write!(
+                    svg,
+                    "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" fill=\"#2f4651\">{}</text>",
+                    right + 6.,
+                    y + 3.5,
+                    escape_html(&format.tick(value))
+                );
+            }
+        }
+        if !secondary.label.is_empty() {
+            let _ = write!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"11\" fill=\"#2f4651\">{}</text>",
+                w - 6., top - 4., escape_html(&secondary.label));
+        }
+        svg.push_str("</g>");
     }
     if !title.is_empty() {
         let y = if format.title_below { h - 6. } else { 15. };
@@ -370,8 +382,12 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
         );
     }
     let default_style = ChartTraceStyle::default();
+    if secondary.is_some() {
+        let _ = write!(svg, "<svg x=\"{left:.1}\" y=\"{top:.1}\" width=\"{gw:.1}\" height=\"{gh:.1}\" viewBox=\"{left:.1} {top:.1} {gw:.1} {gh:.1}\" overflow=\"hidden\">");
+    }
     for (s_idx, (name, pts)) in curves.iter().enumerate() {
         let style = format.traces.get(s_idx).unwrap_or(&default_style);
+        let uses_y2 = options.trace_uses_y2(s_idx, chart.is_polar);
         let marker = style.marker_shape(options.markers);
         let diameter = f64::from(style.marker_diameter(4.8));
         let legacy =
@@ -441,7 +457,7 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
         };
         let stride = style.marker_stride(auto_stride);
         for pt in pts.iter().copied().chain(std::iter::once(None)) {
-            if let Some(val) = pt.and_then(project) {
+            if let Some(val) = pt.and_then(|point| project(point, uses_y2)) {
                 run.push(val);
                 continue;
             }
@@ -473,6 +489,9 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
             point_index += run.len();
             run.clear();
         }
+    }
+    if secondary.is_some() {
+        svg.push_str("</svg>");
     }
     svg.push_str(&legend);
     svg.push_str("</svg>");
@@ -990,7 +1009,71 @@ fn print_pdf(html_content: &str, pdf_path: &Path, dir: &Path) -> Calc<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editing::{insert_region, ChartSpec, NewRegion, TextStyle};
+    use crate::editing::{insert_region, ChartSpec, NewRegion, SecondaryAxis, TextStyle};
+
+    #[test]
+    fn chart_with_secondary_log_axis_projects_traces_in_separate_scales() {
+        let curves = Ok(vec![
+            (
+                "Температура".into(),
+                vec![Some([0., 0.]), Some([5., 5.]), Some([10., 10.])],
+            ),
+            (
+                "Нагрузка".into(),
+                vec![Some([0., 100.]), Some([5., 1000.]), Some([10., 10000.])],
+            ),
+        ]);
+        let mut options = ChartOptions {
+            x_min: Some(0.),
+            x_max: Some(10.),
+            y_min: Some(0.),
+            y_max: Some(10.),
+            y2: Some(SecondaryAxis {
+                min: Some(100.),
+                max: Some(10000.),
+                logarithmic: true,
+                grid: true,
+                divisions: 2,
+                label: "Нагрузка & момент".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        options.appearance.traces[1].secondary_y = true;
+        let render = |options: &ChartOptions, is_polar| {
+            render_chart_svg(&ChartReport {
+                curves: &curves,
+                options,
+                is_polar,
+                title: "Шкалы",
+            })
+        };
+        let svg = render(&options, false);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let y2 = xml
+            .descendants()
+            .find(|n| n.attribute("class") == Some("chart-y2"))
+            .unwrap();
+        let ticks: Vec<_> = y2.children().filter_map(|n| n.text()).collect();
+        assert_eq!(ticks, ["100", "1000", "1.0e4", "Нагрузка & момент"]);
+        assert!(y2
+            .children()
+            .any(|n| n.attribute("stroke-dasharray").is_some()));
+        let lines: Vec<_> = xml
+            .descendants()
+            .filter(|n| n.has_tag_name("polyline"))
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].attribute("points"), lines[1].attribute("points"));
+        assert_eq!(
+            lines[1].parent().unwrap().attribute("overflow"),
+            Some("hidden")
+        );
+
+        assert!(!render(&options, true).contains("chart-y2"));
+        options.y2 = None;
+        assert!(!render(&options, false).contains("chart-y2"));
+    }
 
     #[test]
     fn chart_markers_use_per_trace_shape_size_and_phase_across_gaps() {

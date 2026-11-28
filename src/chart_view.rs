@@ -4,7 +4,7 @@ use eframe::egui::{
 use list_rs::{
     editing::{
         AxisNumber, AxisPlacement, ChartAppearance, ChartLine, ChartMarker, ChartOptions,
-        ChartSpec, ChartTraceStyle, LegendPlacement,
+        ChartSpec, ChartTraceStyle, LegendPlacement, SecondaryAxis,
     },
     number, Calc,
 };
@@ -23,14 +23,28 @@ pub enum TraceMode {
 #[derive(Clone, Copy)]
 pub struct TraceSample {
     pub coordinates: [f64; 2],
+    pub y2: Option<f64>,
     pub series: Option<usize>,
 }
+
+impl TraceSample {
+    pub fn value(self, axis: usize) -> Option<f64> {
+        if axis == 2 {
+            self.y2
+        } else {
+            self.coordinates.get(axis).copied()
+        }
+    }
+}
+
+pub const AXIS_NAMES: [&str; 3] = ["X", "Y", "Y2"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub factor: f64,
-    /// Visible X/Y intervals before the factor is applied, in linear or log10 coordinates.
-    pub frame: Option<[[f64; 2]; 2]>,
+    /// X, Y and Y2 intervals before the factor is applied, in linear or log10 coordinates.
+    /// The third interval is ignored if the graph has no secondary axis.
+    pub frame: Option<[[f64; 2]; 3]>,
 }
 
 impl Default for Viewport {
@@ -51,15 +65,18 @@ pub struct ChartRender {
 #[derive(Clone, Copy, Debug)]
 pub struct PlotTransform {
     pub grid: Rect,
-    bounds: [[f64; 2]; 2],
-    logarithmic: [bool; 2],
+    bounds: [[f64; 2]; 3],
+    logarithmic: [bool; 3],
+    secondary: bool,
 }
 
 impl PlotTransform {
-    fn project(&self, [x, y]: [f64; 2]) -> Option<Pos2> {
+    fn project(&self, [x, y]: [f64; 2], secondary: bool) -> Option<Pos2> {
+        let y_axis = if secondary { 2 } else { 1 };
         let mx = map_coord(x, self.logarithmic[0])?;
-        let my = map_coord(y, self.logarithmic[1])?;
-        let [[xmin, xmax], [ymin, ymax]] = self.bounds;
+        let my = map_coord(y, self.logarithmic[y_axis])?;
+        let [xmin, xmax] = self.bounds[0];
+        let [ymin, ymax] = self.bounds[y_axis];
         let grid = self.grid;
         let pixel = Pos2::new(
             grid.left() + ((mx - xmin) / (xmax - xmin)) as f32 * grid.width(),
@@ -68,12 +85,11 @@ impl PlotTransform {
         pixel.is_finite().then_some(pixel)
     }
 
-    fn mapped_at(&self, pixel: Pos2) -> [f64; 2] {
+    fn mapped_at(&self, pixel: Pos2) -> [f64; 3] {
         let grid = self.grid;
-        let fractions = [
-            f64::from((pixel.x - grid.left()) / grid.width()),
-            f64::from((grid.bottom() - pixel.y) / grid.height()),
-        ];
+        let x = f64::from((pixel.x - grid.left()) / grid.width());
+        let y = f64::from((grid.bottom() - pixel.y) / grid.height());
+        let fractions = [x, y, y];
         std::array::from_fn(|i| {
             let [min, max] = self.bounds[i];
             let amount = fractions[i];
@@ -81,13 +97,31 @@ impl PlotTransform {
         })
     }
 
-    fn data_at(&self, pixel: Pos2) -> [f64; 2] {
+    fn data_at(&self, pixel: Pos2) -> [f64; 3] {
         let mapped = self.mapped_at(pixel);
         std::array::from_fn(|i| unmap_coord(mapped[i], self.logarithmic[i]))
     }
 
-    /// Returns sorted X/Y intervals in the same coordinates as a viewport frame.
-    pub fn selection(&self, start: Pos2, end: Pos2) -> Option<[[f64; 2]; 2]> {
+    fn trace_sample(&self, pixel: Pos2, point: Option<([f64; 2], usize, bool)>) -> TraceSample {
+        let [mut x, mut y, mut y2] = self.data_at(pixel);
+        let series = point.map(|([px, py], series, secondary)| {
+            x = px;
+            if secondary {
+                y2 = py;
+            } else {
+                y = py;
+            }
+            series
+        });
+        TraceSample {
+            coordinates: [x, y],
+            y2: self.secondary.then_some(y2),
+            series,
+        }
+    }
+
+    /// Returns sorted intervals in the same coordinates as a viewport frame.
+    pub fn selection(&self, start: Pos2, end: Pos2) -> Option<[[f64; 2]; 3]> {
         if !start.is_finite() || !end.is_finite() || !self.grid.contains(start) {
             return None;
         }
@@ -95,18 +129,24 @@ impl PlotTransform {
         if selected.width() < 4. || selected.height() < 4. {
             return None;
         }
-        let [xmin, ymin] = self.mapped_at(selected.left_bottom());
-        let [xmax, ymax] = self.mapped_at(selected.right_top());
-        let bounds = [[xmin, xmax], [ymin, ymax]];
+        let low = self.mapped_at(selected.left_bottom());
+        let high = self.mapped_at(selected.right_top());
+        let bounds = std::array::from_fn(|i| {
+            if i == 2 && !self.secondary {
+                [0., 1.]
+            } else {
+                [low[i], high[i]]
+            }
+        });
         valid_bounds(bounds).then_some(bounds)
     }
 
-    pub fn data_bounds(&self) -> [[f64; 2]; 2] {
+    pub fn data_bounds(&self) -> [[f64; 2]; 3] {
         std::array::from_fn(|i| self.bounds[i].map(|v| unmap_coord(v, self.logarithmic[i])))
     }
 }
 
-fn valid_bounds(bounds: [[f64; 2]; 2]) -> bool {
+fn valid_bounds(bounds: [[f64; 2]; 3]) -> bool {
     bounds.into_iter().all(|[min, max]| {
         let span = max - min;
         span.is_finite() && span > 0.
@@ -159,6 +199,10 @@ pub struct Draft {
     y_max: String,
     x_label: String,
     y_label: String,
+    show_y2: bool,
+    y2: SecondaryAxis,
+    y2_min: String,
+    y2_max: String,
     appearance: ChartAppearance,
     pub tab: ChartTab,
     pub save_defaults: bool,
@@ -187,6 +231,10 @@ impl Default for Draft {
             y_max: String::new(),
             x_label: String::new(),
             y_label: String::new(),
+            show_y2: false,
+            y2: SecondaryAxis::default(),
+            y2_min: String::new(),
+            y2_max: String::new(),
             appearance: Default::default(),
             tab: ChartTab::Data,
             save_defaults: false,
@@ -285,6 +333,10 @@ impl Draft {
         self.y_max = options.y_max.map(|v| v.to_string()).unwrap_or_default();
         self.x_label = options.x_label.clone();
         self.y_label = options.y_label.clone();
+        self.show_y2 = options.y2.is_some();
+        self.y2 = options.y2.clone().unwrap_or_default();
+        self.y2_min = self.y2.min.map(|v| v.to_string()).unwrap_or_default();
+        self.y2_max = self.y2.max.map(|v| v.to_string()).unwrap_or_default();
     }
 
     pub fn toggle_help(&mut self) {
@@ -327,6 +379,10 @@ impl Draft {
         }
         match self.tab {
             ChartTab::Axes => {
+                if self.mode != DraftMode::Polar {
+                    ui.checkbox(&mut self.show_y2, "Вторая ось Y2")
+                        .on_hover_text("Назначьте нужные кривые оси Y2 на вкладке «Трассировка».");
+                }
                 for (i, (name, log, min, max)) in [
                     ("X", &mut self.log_x, &mut self.x_min, &mut self.x_max),
                     ("Y", &mut self.log_y, &mut self.y_min, &mut self.y_max),
@@ -354,15 +410,33 @@ impl Draft {
                         });
                     });
                 }
+                if self.show_y2 && self.mode != DraftMode::Polar {
+                    ui.group(|ui| {
+                        ui.strong("Ось Y2");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.y2.logarithmic, "Логарифмическая");
+                            ui.checkbox(&mut self.y2.grid, "Линии сетки");
+                            ui.checkbox(&mut self.y2.numbers, "Нумерация");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            field(ui, "Мин", &mut self.y2_min, 76.);
+                            field(ui, "Макс", &mut self.y2_max, 76.);
+                            ui.label("Делений");
+                            ui.add(egui::DragValue::new(&mut self.y2.divisions).range(1..=20));
+                        });
+                    });
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.strong("Отображение осей");
                     for (placement, name) in AxisPlacement::ALL {
                         ui.radio_value(&mut self.appearance.axes, placement, name);
                     }
                 });
-                ui.checkbox(&mut self.equal_scale, "Одинаковый масштаб");
+                ui.checkbox(&mut self.equal_scale, "Одинаковый масштаб")
+                    .on_hover_text("Один масштаб для X и левой оси Y.");
             }
             ChartTab::Traces => {
+                let show_y2 = self.show_y2 && self.mode != DraftMode::Polar;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.show_legend, "Показывать легенду");
                     ui.checkbox(&mut self.markers, "Маркеры точек")
@@ -391,6 +465,9 @@ impl Draft {
                         for heading in ["Кривая", "Подпись в легенде", "Линия", "Толщина", "Цвет"]
                         {
                             ui.strong(heading);
+                        }
+                        if show_y2 {
+                            ui.strong("Ось");
                         }
                         ui.end_row();
                         for (i, trace) in self.appearance.traces.iter_mut().enumerate() {
@@ -435,6 +512,15 @@ impl Draft {
                                     trace.color = None;
                                 }
                             });
+                            if show_y2 {
+                                egui::ComboBox::from_id_salt(("trace_axis", i))
+                                    .width(44.)
+                                    .selected_text(if trace.secondary_y { "Y2" } else { "Y" })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut trace.secondary_y, false, "Y");
+                                        ui.selectable_value(&mut trace.secondary_y, true, "Y2");
+                                    });
+                            }
                             ui.end_row();
                         }
                     });
@@ -493,6 +579,9 @@ impl Draft {
                 });
                 field(ui, "Ось X", &mut self.x_label, 280.);
                 field(ui, "Ось Y", &mut self.y_label, 280.);
+                if self.show_y2 && self.mode != DraftMode::Polar {
+                    field(ui, "Ось Y2", &mut self.y2.label, 280.);
+                }
             }
             ChartTab::Defaults => {
                 if ui.button("Использовать умолчания").clicked() {
@@ -607,6 +696,24 @@ impl Draft {
         if log_y && (y_min.is_some_and(|v| v <= 0.) || y_max.is_some_and(|v| v <= 0.)) {
             return Err("Для логарифмической шкалы Y пределы должны быть > 0".into());
         }
+        let y2 = if self.show_y2 && self.mode != DraftMode::Polar {
+            let min = opt(&self.y2_min)?;
+            let max = opt(&self.y2_max)?;
+            if matches!((min, max), (Some(a), Some(b)) if a >= b) {
+                return Err("Y2 мин должен быть меньше Y2 макс".into());
+            }
+            if self.y2.logarithmic && [min, max].into_iter().flatten().any(|v| v <= 0.) {
+                return Err("Для логарифмической шкалы Y2 пределы должны быть > 0".into());
+            }
+            Some(SecondaryAxis {
+                min,
+                max,
+                label: self.y2.label.trim().into(),
+                ..self.y2.clone()
+            })
+        } else {
+            None
+        };
         Ok(ChartOptions {
             log_x,
             log_y,
@@ -619,6 +726,7 @@ impl Draft {
             y_max,
             x_label: self.x_label.trim().into(),
             y_label: self.y_label.trim().into(),
+            y2,
             appearance: self.appearance.clone(),
         })
     }
@@ -809,30 +917,25 @@ pub fn draw(
     let bottom_pad =
         if options.x_label.is_empty() { 33. } else { 44. } + bottom_title + bottom_legend;
     let left_pad = if options.y_label.is_empty() { 56. } else { 66. };
+    let y2 = options.secondary_axis(is_polar);
+    let right_pad = y2.filter(|axis| axis.numbers).map_or(15., |_| 60.);
     let grid = Rect::from_min_max(
         rect.min + vec2(left_pad, top_pad),
-        rect.max - vec2(15., bottom_pad),
+        rect.max - vec2(right_pad, bottom_pad),
     );
     if !grid.is_finite() || grid.width() < 20. || grid.height() < 15. {
         return ChartRender::default();
     }
 
-    let log_x = !is_polar && options.log_x;
-    let log_y = !is_polar && options.log_y;
-
-    let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
-    for point in curves
-        .iter()
-        .flat_map(|(_, points)| points.iter().flatten())
-    {
-        if let (Some(mx), Some(my)) = (map_coord(point[0], log_x), map_coord(point[1], log_y)) {
-            bounds[0][0] = bounds[0][0].min(mx);
-            bounds[0][1] = bounds[0][1].max(mx);
-            bounds[1][0] = bounds[1][0].min(my);
-            bounds[1][1] = bounds[1][1].max(my);
-        }
-    }
-    if !bounds[0][0].is_finite() || !bounds[1][0].is_finite() {
+    let logarithmic = options.axis_logarithmic(is_polar);
+    let [log_x, log_y, _] = logarithmic;
+    let Some(mut bounds) = options.mapped_bounds(
+        curves
+            .iter()
+            .enumerate()
+            .map(|(i, (_, points))| (i, points.as_slice())),
+        is_polar,
+    ) else {
         painter.text(
             grid.left_top() + vec2(8., 8.),
             Align2::LEFT_TOP,
@@ -841,35 +944,11 @@ pub fn draw(
             COLORS[1],
         );
         return ChartRender::default();
-    }
-    for (axis, (manual_min, manual_max, is_log)) in bounds.iter_mut().zip([
-        (options.x_min, options.x_max, log_x),
-        (options.y_min, options.y_max, log_y),
-    ]) {
-        let step = if (axis[1] - axis[0]).abs() < 1e-12 {
-            if is_log {
-                0.5
-            } else {
-                (axis[0].abs() * 0.1).max(1.)
-            }
-        } else {
-            (axis[1] - axis[0]) * 0.05
-        };
-        axis[0] -= step;
-        axis[1] += step;
-        if let Some(v) = manual_min.and_then(|v| map_coord(v, is_log)) {
-            axis[0] = v;
-        }
-        if let Some(v) = manual_max.and_then(|v| map_coord(v, is_log)) {
-            axis[1] = v;
-        }
-        if axis[0] >= axis[1] {
-            axis[1] = axis[0] + 1.0;
-        }
-    }
+    };
 
     if let Some(frame) = viewport.frame.filter(|&frame| valid_bounds(frame)) {
-        bounds = frame;
+        let visible_axes = if y2.is_some() { 3 } else { 2 };
+        bounds[..visible_axes].copy_from_slice(&frame[..visible_axes]);
     }
     if !valid_bounds(bounds) {
         return ChartRender::default();
@@ -880,12 +959,12 @@ pub fn draw(
         let pixels = [f64::from(grid.width()), f64::from(grid.height())];
         let [units_x, units_y] = std::array::from_fn(|i| (bounds[i][1] - bounds[i][0]) / pixels[i]);
         let units_per_pixel = units_x.max(units_y);
-        bounds = std::array::from_fn(|i| {
-            let [min, max] = bounds[i];
+        for (i, bound) in bounds[..2].iter_mut().enumerate() {
+            let [min, max] = *bound;
             let center = min + (max - min) * 0.5;
             let half_span = (0.5 * pixels[i]) * units_per_pixel;
-            [center - half_span, center + half_span]
-        });
+            *bound = [center - half_span, center + half_span];
+        }
         if !valid_bounds(bounds) {
             return ChartRender::default();
         }
@@ -898,7 +977,11 @@ pub fn draw(
         1.
     };
     if (zoom - 1.0).abs() > 1e-6 {
-        let scaled = bounds.map(|[min, max]| {
+        let scaled = std::array::from_fn(|i| {
+            let [min, max] = bounds[i];
+            if i == 2 && y2.is_none() {
+                return [min, max];
+            }
             let half_span = (max - min) * 0.5;
             let center = min + half_span;
             let half = half_span / zoom;
@@ -909,45 +992,65 @@ pub fn draw(
         }
     }
 
-    let [[xmin, xmax], [ymin, ymax]] = bounds;
+    let [[xmin, xmax], [ymin, ymax], _] = bounds;
     let transform = PlotTransform {
         grid,
         bounds,
-        logarithmic: [log_x, log_y],
+        logarithmic,
+        secondary: y2.is_some(),
     };
 
-    for axis in 0..2 {
-        let count = appearance.divisions[axis].clamp(1, 20);
+    for (axis, (divisions, show_grid, show_numbers)) in [
+        (
+            appearance.divisions[0],
+            appearance.grid[0],
+            appearance.numbers[0],
+        ),
+        (
+            appearance.divisions[1],
+            appearance.grid[1],
+            appearance.numbers[1],
+        ),
+    ]
+    .into_iter()
+    .chain(y2.map(|axis| (axis.divisions, axis.grid, axis.numbers)))
+    .enumerate()
+    {
+        let count = divisions.clamp(1, 20);
+        let [min, max] = bounds[axis];
         for i in 0..=count {
             let ratio = f32::from(i) / f32::from(count);
-            let (pos, align, value, log) = if axis == 0 {
+            let (pos, align) = if axis == 0 {
                 let x = egui::lerp(grid.x_range(), ratio);
-                if appearance.grid[axis] {
+                if show_grid {
                     painter.vline(x, grid.y_range(), Stroke::new(1_f32, line));
                 }
-                (
-                    Pos2::new(x, grid.bottom() + 6.),
-                    Align2::CENTER_TOP,
-                    xmin + (xmax - xmin) * f64::from(ratio),
-                    log_x,
-                )
+                (Pos2::new(x, grid.bottom() + 6.), Align2::CENTER_TOP)
             } else {
                 let y = egui::lerp(grid.y_range(), 1. - ratio);
-                if appearance.grid[axis] {
-                    painter.hline(grid.x_range(), y, Stroke::new(1_f32, line));
+                if axis == 2 {
+                    if show_grid {
+                        painter.extend(Shape::dashed_line(
+                            &[Pos2::new(grid.left(), y), Pos2::new(grid.right(), y)],
+                            Stroke::new(1_f32, line),
+                            4.,
+                            3.,
+                        ));
+                    }
+                    (Pos2::new(grid.right() + 6., y), Align2::LEFT_CENTER)
+                } else {
+                    if show_grid {
+                        painter.hline(grid.x_range(), y, Stroke::new(1_f32, line));
+                    }
+                    (Pos2::new(grid.left() - 6., y), Align2::RIGHT_CENTER)
                 }
-                (
-                    Pos2::new(grid.left() - 6., y),
-                    Align2::RIGHT_CENTER,
-                    ymin + (ymax - ymin) * f64::from(ratio),
-                    log_y,
-                )
             };
-            if appearance.numbers[axis] {
+            if show_numbers {
+                let value = min + (max - min) * f64::from(ratio);
                 painter.text(
                     pos,
                     align,
-                    appearance.tick(unmap_coord(value, log)),
+                    appearance.tick(unmap_coord(value, logarithmic[axis])),
                     FontId::proportional(10.),
                     ink,
                 );
@@ -970,7 +1073,9 @@ pub fn draw(
     }
 
     let axis = Stroke::new(1_f32, Color32::from_rgb(144, 162, 170));
-    let [at_x, at_y] = appearance.axes.positions(bounds, [log_x, log_y]);
+    let [at_x, at_y] = appearance
+        .axes
+        .positions([bounds[0], bounds[1]], [log_x, log_y]);
     if let Some(x) = at_x {
         painter.vline(egui::lerp(grid.x_range(), x as f32), grid.y_range(), axis);
     }
@@ -981,10 +1086,13 @@ pub fn draw(
             axis,
         );
     }
+    if y2.is_some() && appearance.axes != AxisPlacement::Hidden {
+        painter.vline(grid.right(), grid.y_range(), axis);
+    }
 
     let canvas = painter.with_clip_rect(grid);
     if is_polar {
-        if let Some(origin) = transform.project([0., 0.]) {
+        if let Some(origin) = transform.project([0., 0.], false) {
             let max_r = xmax.abs().max(xmin.abs()).max(ymax.abs()).max(ymin.abs());
             let px_per_unit = grid.width() / (xmax - xmin) as f32;
             for k in 1..=4 {
@@ -1017,6 +1125,17 @@ pub fn draw(
             ink,
         );
     }
+    if let Some(y2) = y2.filter(|axis| !axis.label.is_empty()) {
+        painter
+            .with_clip_rect(Rect::from_min_max(rect.center_top(), rect.max))
+            .text(
+                Pos2::new(rect.right() - 6., grid.top() - 2.),
+                Align2::RIGHT_BOTTOM,
+                &y2.label,
+                FontId::proportional(11.),
+                ink,
+            );
+    }
 
     let mut closest = None;
     let mut best = match trace_mode {
@@ -1028,6 +1147,7 @@ pub fn draw(
     let default_style = ChartTraceStyle::default();
     for (series, (_, points)) in curves.iter().enumerate() {
         let style = appearance.traces.get(series).unwrap_or(&default_style);
+        let secondary = options.trace_uses_y2(series, is_polar);
         let color = style
             .color
             .map(|[r, g, b]| Color32::from_rgb(r, g, b))
@@ -1044,7 +1164,7 @@ pub fn draw(
         let mut drawn_pts = 0usize;
         for point in points.iter().copied().chain(std::iter::once(None)) {
             if let Some(values) = point {
-                if let Some(pixel) = transform.project(values) {
+                if let Some(pixel) = transform.project(values, secondary) {
                     let point_marker = marker.filter(|_| drawn_pts % marker_step == 0);
                     if let Some(mouse) = snap.filter(|_| {
                         grid.contains(pixel)
@@ -1055,10 +1175,7 @@ pub fn draw(
                             best = distance;
                             closest = Some((
                                 pixel,
-                                TraceSample {
-                                    coordinates: values,
-                                    series: Some(series),
-                                },
+                                transform.trace_sample(pixel, Some((values, series, secondary))),
                                 color,
                             ));
                         }
@@ -1104,14 +1221,7 @@ pub fn draw(
     }
 
     if let Some(mouse) = mouse.filter(|_| matches!(trace_mode, TraceMode::Cursor)) {
-        closest = Some((
-            mouse,
-            TraceSample {
-                coordinates: transform.data_at(mouse),
-                series: None,
-            },
-            ink,
-        ));
+        closest = Some((mouse, transform.trace_sample(mouse, None), ink));
     }
     if let Some((dot, sample, color)) = closest {
         let [x, y] = sample.coordinates;
@@ -1129,6 +1239,8 @@ pub fn draw(
                 tick(r),
                 tick(deg)
             )
+        } else if let Some(y2) = sample.y2 {
+            format!("x = {}   y = {}   y2 = {}", tick(x), tick(y), tick(y2))
         } else {
             format!("x = {}   y = {}", tick(x), tick(y))
         };
@@ -1436,12 +1548,12 @@ mod tests {
                 .unwrap()
             };
             let base = render(Viewport::default());
-            assert_eq!(base.data_bounds(), [[0., 8.], [-2., 2.]]);
+            assert_eq!(base.data_bounds()[..2], [[0., 8.], [-2., 2.]]);
             let upper_right = base.grid.left_top() + vec2(300., 50.);
             let lower_left = base.grid.left_bottom();
             let drag_end = lower_left + vec2(-40., 60.);
             let frame = base.selection(upper_right, drag_end);
-            assert_eq!(frame, Some([[0., 6.], [-2., 1.]]));
+            assert_eq!(frame, Some([[0., 6.], [-2., 1.], [0., 1.]]));
             assert_eq!(base.selection(lower_left, upper_right), frame);
             assert_eq!(base.selection(drag_end, upper_right), None);
             assert_eq!(
@@ -1451,12 +1563,12 @@ mod tests {
             assert_eq!(base.selection(upper_right, Pos2::new(f32::NAN, 0.)), None);
 
             let zoomed = render(Viewport { factor: 2., frame });
-            assert_eq!(zoomed.data_bounds(), [[1.5, 4.5], [-1.25, 0.25]]);
+            assert_eq!(zoomed.data_bounds()[..2], [[1.5, 4.5], [-1.25, 0.25]]);
             let repeated = zoomed.selection(
                 zoomed.grid.left_top() + vec2(100., 50.),
                 zoomed.grid.right_bottom() - vec2(100., 50.),
             );
-            assert_eq!(repeated, Some([[2.25, 3.75], [-0.875, -0.125]]));
+            assert_eq!(repeated, Some([[2.25, 3.75], [-0.875, -0.125], [0., 1.]]));
         });
     }
 
@@ -1498,7 +1610,7 @@ mod tests {
                 base.grid.left_top() + vec2(100., 50.),
                 base.grid.right_bottom() - vec2(100., 50.),
             );
-            assert_eq!(frame, Some([[1., 3.], [-1., 1.]]));
+            assert_eq!(frame, Some([[1., 3.], [-1., 1.], [0., 1.]]));
             let zoomed = render(Viewport { factor: 1., frame }, Some(base.grid.center()));
             let bounds = zoomed.transform.unwrap().data_bounds();
             assert_eq!(bounds[0], [10., 1000.]);
@@ -1538,16 +1650,99 @@ mod tests {
                 };
                 let zoomed = render(Viewport {
                     factor: 1.,
-                    frame: Some([[3., 5.], [3., 5.]]),
+                    frame: Some([[3., 5.], [3., 5.], [0., 1.]]),
                 });
-                assert_eq!(zoomed.data_bounds(), [[2., 6.], [3., 5.]]);
+                assert_eq!(zoomed.data_bounds()[..2], [[2., 6.], [3., 5.]]);
                 let baseline = render(Viewport::default());
                 let invalid = render(Viewport {
                     factor: f64::NAN,
-                    frame: Some([[3., 3.], [f64::NAN, 5.]]),
+                    frame: Some([[3., 3.], [f64::NAN, 5.], [0., 1.]]),
                 });
                 assert_eq!(invalid.data_bounds(), baseline.data_bounds());
             }
         });
+    }
+
+    #[test]
+    fn chart_uses_independent_y2_bounds_in_drawing_tracing_and_zoom() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(516., 347.));
+        let curves = Ok(vec![
+            ("Основная".into(), vec![Some([0., 2.]), Some([8., 4.])]),
+            (
+                "Правая".into(),
+                vec![Some([0., 10.]), Some([4., 100.]), Some([8., 1000.])],
+            ),
+        ]);
+        let mut options = ChartOptions {
+            show_legend: false,
+            x_min: Some(0.),
+            x_max: Some(8.),
+            y2: Some(SecondaryAxis {
+                logarithmic: true,
+                label: "Правая шкала".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        options.appearance.traces[1].secondary_y = true;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let render = |options, viewport, hover, mode, polar| {
+                draw(
+                    &painter, rect, &curves, options, polar, viewport, hover, false, mode,
+                )
+            };
+            let base = render(&options, Viewport::default(), None, TraceMode::Data, false)
+                .transform
+                .unwrap();
+            let [x, y, y2] = base.data_bounds();
+            assert_eq!(x, [0., 8.]);
+            assert_eq!(y, [1.9, 4.1]);
+            assert!((y2[0] - 10_f64.powf(0.9)).abs() < 1e-9);
+            assert!((y2[1] - 10_f64.powf(3.1)).abs() < 1e-9);
+            let grid = base.grid;
+            let snap = render(
+                &options,
+                Viewport::default(),
+                Some(grid.center()),
+                TraceMode::Data,
+                false,
+            )
+            .sample
+            .unwrap();
+            assert_eq!(snap.series, Some(1));
+            assert_eq!(snap.value(0), Some(4.));
+            assert!((snap.value(1).unwrap() - 3.).abs() < 1e-9);
+            assert_eq!(snap.value(2), Some(100.));
+            let frame = base.selection(
+                grid.left_top() + grid.size() / 4.,
+                grid.right_bottom() - grid.size() / 4.,
+            );
+            let zoomed = render(
+                &options,
+                Viewport { factor: 1., frame },
+                Some(grid.center()),
+                TraceMode::Cursor,
+                false,
+            );
+            let [x, y, y2] = zoomed.transform.unwrap().data_bounds();
+            assert_eq!(x, [2., 6.]);
+            assert!((y[0] - 2.45).abs() < 1e-9 && (y[1] - 3.55).abs() < 1e-9);
+            assert!((y2[0] - 10_f64.powf(1.45)).abs() < 1e-9);
+            assert!((y2[1] - 10_f64.powf(2.55)).abs() < 1e-9);
+            assert!((zoomed.sample.unwrap().value(2).unwrap() - 100.).abs() < 1e-9);
+            let reset = render(&options, Viewport::default(), None, TraceMode::Hover, false)
+                .transform
+                .unwrap();
+            assert_eq!(reset.data_bounds(), base.data_bounds());
+            let polar = render(&options, Viewport::default(), None, TraceMode::Hover, true)
+                .transform
+                .unwrap();
+            assert!(!polar.secondary);
+        });
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Правая шкала")
+        }));
     }
 }
