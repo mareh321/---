@@ -6000,7 +6000,26 @@ impl Workbench {
             insert.focus = true;
         }
 
+        let mut matrix_popup_open = false;
+        if !*text_mode && math.matrix_dimensions().is_some() {
+            let button = ui
+                .put(
+                    Rect::from_min_size(mode_rect.right_top() + vec2(3., 0.), vec2(52., btn_h)),
+                    egui::Button::new("m×n").small(),
+                )
+                .on_hover_text("Строки и столбцы текущей матрицы");
+            let popup = egui::Popup::menu(&button);
+            matrix_popup_open = popup.is_open() || button.clicked();
+            if let Some(response) = popup.show(|ui| math_view::matrix_edit_menu(ui, math)) {
+                if response.inner {
+                    *text = math.to_source();
+                    insert.error = None;
+                }
+            }
+        }
+
         let search_blocks = self.tool_search.is_blocking_sheet(ui.ctx());
+        let formula_shortcuts = !search_blocks && !matrix_popup_open;
         let (field, enter) = if *text_mode {
             self.last_inline_caret = None;
             let field = Rect::from_min_size(point, size.expect("formula size"));
@@ -6029,7 +6048,7 @@ impl Workbench {
         } else {
             if insert.focus {
                 insert.focus = false;
-            } else if !search_blocks && math_view::handle_keyboard(ui.ctx(), math) {
+            } else if formula_shortcuts && math_view::handle_keyboard(ui.ctx(), math) {
                 *text = math.to_source();
                 insert.error = None;
                 ui.ctx().request_repaint();
@@ -6094,7 +6113,7 @@ impl Workbench {
                 ui.scroll_to_rect(target, None);
             }
             self.last_inline_caret = Some(position);
-            let enter = !search_blocks && ui.input(|input| {
+            let enter = formula_shortcuts && ui.input(|input| {
                 input.events.iter().any(|event| {
                     matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift)
                 })
@@ -6120,7 +6139,7 @@ impl Workbench {
                 }
             }
         }
-        if !search_blocks && ui.input(|input| input.key_pressed(Key::Escape)) {
+        if formula_shortcuts && ui.input(|input| input.key_pressed(Key::Escape)) {
             return;
         }
         if let Some(error) = &insert.error {
@@ -7241,6 +7260,82 @@ mod tests {
         assert_eq!(reopened.sheet.display(5).unwrap(), "5 MPa");
         app.undo();
         assert_eq!(app.document.sheet.display(5).unwrap(), "3 MPa");
+    }
+
+    #[test]
+    fn pasting_csv_into_the_formula_editor_preserves_matrix_indices_on_reopen() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(Worksheet::blank().unwrap());
+        app.start_insert(formula_draft("M := ".into()));
+        let tick = |app: &mut Workbench, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.workspace(ctx),
+            );
+        };
+        tick(&mut app, vec![]);
+        tick(
+            &mut app,
+            vec![egui::Event::Paste("11,12,13\r\n21,22,23".into())],
+        );
+        tick(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: Some(Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.insertion.is_none());
+        let matrix = app
+            .document
+            .sheet
+            .regions
+            .iter()
+            .position(|region| region.label == "M")
+            .unwrap();
+        assert_eq!(
+            app.document.sheet.region_real_matrix(matrix),
+            Some((2, 3, vec![11., 12., 13., 21., 22., 23.]))
+        );
+
+        let mut expected = Vec::new();
+        for (position, formula, value) in [
+            (0, "M[0, 2] =", Some("13")),
+            (1, "ORIGIN := 1", None),
+            (2, "M[2, 3] =", Some("23")),
+            (3, "M.k := 42", None),
+            (4, "M.k =", Some("42")),
+        ] {
+            let index = app
+                .document
+                .insert(
+                    Pos2::new(30., 200. + position as f32 * 30.),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+            if let Some(value) = value {
+                expected.push((app.document.sheet.regions[index].source_id.clone(), value));
+            }
+        }
+        let copy = app.document.export().unwrap();
+        let reopened = Worksheet::load(&copy, "Матрица".into(), None).unwrap();
+        for (id, value) in expected {
+            assert_eq!(
+                reopened
+                    .sheet
+                    .display(reopened.by_id(&id).unwrap())
+                    .unwrap(),
+                value
+            );
+        }
     }
 
     #[test]

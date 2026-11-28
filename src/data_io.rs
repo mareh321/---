@@ -35,10 +35,15 @@ impl CsvTable {
         {
             return Err("укажите корректное имя переменной для таблицы (например Data)".into());
         }
+        let matrix = self.matrix_literal()?;
+        Ok(format!("{name} := {matrix}"))
+    }
+
+    pub fn matrix_literal(&self) -> Calc<String> {
         if self.rows == 0 || self.cols == 0 || self.rows * self.cols != self.values.len() {
             return Err("таблица пуста или имеет неверные размеры".into());
         }
-        let mut out = format!("{name} := [");
+        let mut out = String::from("[");
         for r in 0..self.rows {
             if r > 0 {
                 out.push_str("; ");

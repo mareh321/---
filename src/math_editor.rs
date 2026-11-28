@@ -450,6 +450,43 @@ pub struct MathEditor {
     redo: Vec<EditState>,
 }
 
+pub const MAX_EDITABLE_MATRIX_CELLS: usize = 64;
+
+#[derive(Clone, Copy)]
+pub enum MatrixEdit {
+    InsertRow,
+    DeleteRow,
+    InsertColumn,
+    DeleteColumn,
+}
+
+impl MatrixEdit {
+    pub fn available(self, rows: usize, cols: usize) -> bool {
+        match self {
+            Self::InsertRow => (rows + 1) * cols <= MAX_EDITABLE_MATRIX_CELLS,
+            Self::DeleteRow => rows > 1,
+            Self::InsertColumn => rows * (cols + 1) <= MAX_EDITABLE_MATRIX_CELLS,
+            Self::DeleteColumn => cols > 1,
+        }
+    }
+}
+
+pub struct MatrixSelection<'a> {
+    pub path: &'a [(usize, SlotPart)],
+    pub item: usize,
+    pub stride: usize,
+    pub rows: Range<usize>,
+    pub cols: Range<usize>,
+}
+
+impl MatrixSelection<'_> {
+    pub fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.rows
+            .clone()
+            .flat_map(move |row| self.cols.clone().map(move |col| row * self.stride + col))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct EditState {
     root: MathSlot,
@@ -522,6 +559,9 @@ impl MathEditor {
     }
 
     pub fn selection(&self) -> Option<(&[(usize, SlotPart)], Range<usize>)> {
+        if self.matrix_selection().is_some() {
+            return None;
+        }
         let anchor = self.anchor.as_ref()?;
         let head = &self.cursor;
         let depth = anchor
@@ -551,6 +591,10 @@ impl MathEditor {
         }
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.matrix_selection().is_some() || self.selection().is_some()
+    }
+
     pub fn select_slot(&mut self, path: Vec<(usize, SlotPart)>) {
         if let Some(len) = self.slot_at(&path).map(|slot| slot.items.len()) {
             self.set_cursor(path.clone(), 0);
@@ -563,6 +607,23 @@ impl MathEditor {
     }
 
     pub fn selected_items(&self) -> Option<MathSlot> {
+        if let Some(selection) = self.matrix_selection() {
+            let MathItem::Matrix { cells, .. } =
+                &self.slot_at(selection.path)?.items[selection.item]
+            else {
+                return None;
+            };
+            return Some(MathSlot {
+                items: vec![MathItem::Matrix {
+                    rows: selection.rows.len(),
+                    cols: selection.cols.len(),
+                    cells: selection
+                        .indices()
+                        .map(|index| cells[index].clone())
+                        .collect(),
+                }],
+            });
+        }
         let (path, range) = self.selection()?;
         let slot = self.slot_at(path)?;
         Some(MathSlot {
@@ -571,6 +632,14 @@ impl MathEditor {
     }
 
     fn take_selection(&mut self) -> Option<Vec<MathItem>> {
+        if let Some(selection) = self.matrix_selection() {
+            let mut path = selection.path.to_vec();
+            path.push((
+                selection.item,
+                SlotPart::Cell(selection.rows.start * selection.stride + selection.cols.start),
+            ));
+            self.select_slot(path);
+        }
         let selection = self.selection().map(|(path, range)| (path.to_vec(), range));
         self.clear_selection();
         let (path, range) = selection?;
@@ -582,6 +651,24 @@ impl MathEditor {
     }
 
     pub fn delete_selection(&mut self) -> bool {
+        if let Some(selection) = self.matrix_selection() {
+            let path = selection.path.to_vec();
+            let item = selection.item;
+            let indices: Vec<_> = selection.indices().collect();
+            let index = indices[0];
+            if let Some(MathItem::Matrix { cells, .. }) = self
+                .slot_at_mut(&path)
+                .and_then(|slot| slot.items.get_mut(item))
+            {
+                for index in indices {
+                    cells[index] = MathSlot::from_chars("0");
+                }
+            }
+            let mut path = path;
+            path.push((item, SlotPart::Cell(index)));
+            self.select_slot(path);
+            return true;
+        }
         self.take_selection().is_some()
     }
 
@@ -632,6 +719,122 @@ impl MathEditor {
                 }
             }
         }
+    }
+
+    fn active_matrix_cell(&self) -> Option<(usize, usize, usize, usize)> {
+        self.cursor
+            .path
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(depth, &(item, part))| {
+                let SlotPart::Cell(cell) = part else {
+                    return None;
+                };
+                match self.slot_at(&self.cursor.path[..depth])?.items.get(item)? {
+                    MathItem::Matrix { rows, cols, .. } => Some((depth, *rows, *cols, cell)),
+                    _ => None,
+                }
+            })
+    }
+
+    pub fn matrix_dimensions(&self) -> Option<(usize, usize)> {
+        self.active_matrix_cell()
+            .map(|(_, rows, cols, _)| (rows, cols))
+    }
+
+    pub fn matrix_selection(&self) -> Option<MatrixSelection<'_>> {
+        let anchor = self.anchor.as_ref()?;
+        let depth = anchor
+            .path
+            .iter()
+            .zip(&self.cursor.path)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let &(item, SlotPart::Cell(start)) = anchor.path.get(depth)? else {
+            return None;
+        };
+        let &(end_item, SlotPart::Cell(end)) = self.cursor.path.get(depth)? else {
+            return None;
+        };
+        if item != end_item || start == end {
+            return None;
+        }
+        let path = &self.cursor.path[..depth];
+        let MathItem::Matrix { cols, .. } = self.slot_at(path)?.items.get(item)? else {
+            return None;
+        };
+        let (start_row, start_col) = (start / cols, start % cols);
+        let (end_row, end_col) = (end / cols, end % cols);
+        Some(MatrixSelection {
+            path,
+            item,
+            stride: *cols,
+            rows: start_row.min(end_row)..start_row.max(end_row) + 1,
+            cols: start_col.min(end_col)..start_col.max(end_col) + 1,
+        })
+    }
+
+    pub fn move_matrix_selection(&mut self, row_step: isize, col_step: isize) -> bool {
+        let Some((depth, rows, cols, cell)) = self.active_matrix_cell() else {
+            return false;
+        };
+        let row = (cell / cols).saturating_add_signed(row_step).min(rows - 1);
+        let col = (cell % cols).saturating_add_signed(col_step).min(cols - 1);
+        let next = row * cols + col;
+        if next == cell {
+            return true;
+        }
+        let item = self.cursor.path[depth].0;
+        let mut path = self.cursor.path[..depth].to_vec();
+        path.push((item, SlotPart::Cell(next)));
+        self.select_to(Cursor { path, offset: 0 });
+        true
+    }
+
+    pub fn edit_matrix(&mut self, action: MatrixEdit) {
+        let Some((depth, rows, cols, cell)) = self.active_matrix_cell() else {
+            return;
+        };
+        if !action.available(rows, cols) {
+            return;
+        }
+        let (row, col) = (cell / cols, cell % cols);
+        let (new_rows, new_cols, next_row, next_col) = match action {
+            MatrixEdit::InsertRow => (rows + 1, cols, row + 1, col),
+            MatrixEdit::DeleteRow => (rows - 1, cols, row.min(rows - 2), col),
+            MatrixEdit::InsertColumn => (rows, cols + 1, row, col + 1),
+            MatrixEdit::DeleteColumn => (rows, cols - 1, row, col.min(cols - 2)),
+        };
+        let item = self.cursor.path[depth].0;
+        let mut path = self.cursor.path[..depth].to_vec();
+        let Some(MathItem::Matrix {
+            rows: row_count,
+            cols: col_count,
+            cells,
+        }) = self
+            .slot_at_mut(&path)
+            .and_then(|slot| slot.items.get_mut(item))
+        else {
+            return;
+        };
+        let mut resized = vec![MathSlot::default(); new_rows * new_cols];
+        for (index, old_cell) in std::mem::take(cells).into_iter().enumerate() {
+            let (r, c) = (index / cols, index % cols);
+            let (r, c) = match action {
+                MatrixEdit::InsertRow => (r + usize::from(r > row), c),
+                MatrixEdit::DeleteRow if r != row => (r - usize::from(r > row), c),
+                MatrixEdit::InsertColumn => (r, c + usize::from(c > col)),
+                MatrixEdit::DeleteColumn if c != col => (r, c - usize::from(c > col)),
+                _ => continue,
+            };
+            resized[r * new_cols + c] = old_cell;
+        }
+        *row_count = new_rows;
+        *col_count = new_cols;
+        *cells = resized;
+        path.push((item, SlotPart::Cell(next_row * new_cols + next_col)));
+        self.set_cursor(path, 0);
     }
 
     pub fn move_vertical_selection(&mut self, up: bool, extend: bool) {
@@ -733,8 +936,8 @@ impl MathEditor {
                 self.insert_subscript(SubscriptKind::Index);
                 return;
             }
-            '(' if self.selection().is_some() => {
-                let items = self.take_selection().expect("selection in a valid slot");
+            '(' if self.has_selection() => {
+                let items = self.take_selection().unwrap_or_default();
                 self.paste(MathSlot {
                     items: std::iter::once(MathItem::Char('('))
                         .chain(items)
@@ -743,11 +946,11 @@ impl MathEditor {
                 });
                 return;
             }
-            '|' if self.selection().is_some() => {
+            '|' if self.has_selection() => {
                 self.insert_abs();
                 return;
             }
-            '.' if self.selection().is_none() => {
+            '.' if !self.has_selection() => {
                 if self.try_convert_literal_sub_to_range() {
                     return;
                 }
@@ -1470,7 +1673,12 @@ fn parse_expr_slot(source: &str) -> MathSlot {
         chars: trimmed.chars().collect(),
         pos: 0,
     };
-    p.parse_additive()
+    let parsed = p.parse_additive();
+    p.skip_ws();
+    if p.peek().is_some() {
+        return MathSlot::from_chars(trimmed);
+    }
+    parsed
 }
 
 struct SourceParser {
@@ -1744,6 +1952,7 @@ impl SourceParser {
     }
 
     fn parse_matrix_literal(&mut self) -> MathSlot {
+        let start = self.pos - 1;
         let mut rows: Vec<Vec<MathSlot>> = Vec::new();
         let mut current_row: Vec<MathSlot> = Vec::new();
         loop {
@@ -1779,7 +1988,7 @@ impl SourceParser {
         if row_count > 0
             && cols > 0
             && rows.iter().all(|r| r.len() == cols)
-            && row_count * cols <= 64
+            && row_count * cols <= MAX_EDITABLE_MATRIX_CELLS
         {
             let cells = rows.into_iter().flatten().collect();
             return MathSlot {
@@ -1790,7 +1999,13 @@ impl SourceParser {
                 }],
             };
         }
-        MathSlot::from_chars("[]")
+        MathSlot {
+            items: self.chars[start..self.pos]
+                .iter()
+                .copied()
+                .map(MathItem::Char)
+                .collect(),
+        }
     }
 
     fn parse_arg_list(&mut self, sep: char) -> Vec<MathSlot> {
@@ -1971,6 +2186,62 @@ fn unwrap_slot_parens(slot: MathSlot) -> MathSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_row_and_column_edits_keep_cells_and_undo_the_shape() {
+        let mut editor = MathEditor::from_source("[1, 2; 3, sqrt(16)]");
+        let original = editor.root.clone();
+        editor.set_cursor(vec![(0, SlotPart::Cell(0))], 1);
+        assert!(editor.edit(|edit| edit.edit_matrix(MatrixEdit::InsertRow)));
+        assert_eq!(editor.matrix_dimensions(), Some((3, 2)));
+        assert_eq!(editor.cursor.path, vec![(0, SlotPart::Cell(2))]);
+        editor.insert_text("5");
+        editor.move_next_slot(false);
+        editor.insert_text("6");
+        assert_eq!(editor.to_source(), "[1, 2; 5, 6; 3, sqrt(16)]");
+
+        assert!(editor.edit(|edit| edit.edit_matrix(MatrixEdit::DeleteColumn)));
+        assert_eq!(editor.to_source(), "[1; 5; 3]");
+        assert!(!editor.edit(|edit| edit.edit_matrix(MatrixEdit::DeleteColumn)));
+        assert!(editor.undo());
+        assert_eq!(editor.to_source(), "[1, 2; 5, 6; 3, sqrt(16)]");
+        assert!(editor.undo());
+        assert_eq!(editor.root, original);
+        assert!(editor.edit(|edit| edit.edit_matrix(MatrixEdit::DeleteRow)));
+        assert_eq!(editor.to_source(), "[3, sqrt(16)]");
+        assert!(!editor.edit(|edit| edit.edit_matrix(MatrixEdit::DeleteRow)));
+
+        let mut nested = MathEditor::from_source("[[1, 2], 3]");
+        nested.set_cursor(vec![(0, SlotPart::Cell(0)), (0, SlotPart::Cell(0))], 1);
+        assert!(nested.edit(|edit| edit.edit_matrix(MatrixEdit::InsertColumn)));
+        nested.insert_text("9");
+        assert_eq!(nested.to_source(), "[[1, 9, 2], 3]");
+        assert!(nested.edit(|edit| edit.edit_matrix(MatrixEdit::DeleteColumn)));
+        assert_eq!(nested.to_source(), "[[1, 2], 3]");
+    }
+
+    #[test]
+    fn matrix_selection_copies_and_clears_only_the_rectangle() {
+        let mut editor = MathEditor::from_source("[1, 2, 3; 4, 5, 6; 7, 8, 9]");
+        editor.set_cursor(vec![(0, SlotPart::Cell(1))], 0);
+        assert!(editor.move_matrix_selection(0, 1));
+        assert!(editor.move_matrix_selection(1, 0));
+        assert_eq!(editor.selected_items().unwrap().to_source(), "[2, 3; 5, 6]");
+        assert!(editor.edit(MathEditor::delete));
+        assert_eq!(editor.to_source(), "[1, 0, 0; 4, 0, 0; 7, 8, 9]");
+        assert!(editor.undo());
+        assert_eq!(editor.selected_items().unwrap().to_source(), "[2, 3; 5, 6]");
+    }
+
+    #[test]
+    fn matrix_literals_beyond_the_visual_limit_keep_their_source() {
+        let row = std::iter::repeat_n("12", 9).collect::<Vec<_>>().join(", ");
+        let matrix = std::iter::repeat_n(row, 8).collect::<Vec<_>>().join("; ");
+        let source = format!("M := [{matrix}]");
+        let editor = MathEditor::from_source(&source);
+        assert_eq!(editor.to_source(), source);
+        assert!(!editor.root.has_2d_structures());
+    }
 
     #[test]
     fn nested_selection_replaces_and_restores_only_the_numerator() {

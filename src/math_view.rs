@@ -3,8 +3,8 @@ use eframe::egui::{
     Stroke, StrokeKind,
 };
 use list_rs::math_editor::{
-    parse_source_to_slot, BigOpKind, Cursor, MathEditor, MathItem, MathSlot, ProgramCommand,
-    SlotPart, SubscriptKind,
+    parse_source_to_slot, BigOpKind, Cursor, MathEditor, MathItem, MathSlot, MatrixEdit,
+    ProgramCommand, SlotPart, SubscriptKind, MAX_EDITABLE_MATRIX_CELLS,
 };
 
 #[derive(Clone, Copy)]
@@ -381,7 +381,7 @@ pub fn paint_editor(
     let mut hits = Vec::new();
     let mut path = Vec::new();
     let highlight = painter.add(Shape::Noop);
-    let cursor = (show_caret && editor.selection().is_none()).then_some(&editor.cursor);
+    let cursor = (show_caret && !editor.has_selection()).then_some(&editor.cursor);
     paint_slot(
         painter,
         origin.x,
@@ -420,26 +420,44 @@ pub fn paint_editor(
         }
     }
     if show_caret {
-        if let Some((path, range)) = editor.selection() {
-            let boundary = |offset| {
-                hits.iter()
-                    .find(|target| target.path == path && target.offset == offset)
-            };
-            if let (Some(start), Some(end)) = (boundary(range.start), boundary(range.end)) {
-                let rect = Rect::from_min_max(
-                    Pos2::new(start.caret_x, start.rect.top()),
-                    Pos2::new(end.caret_x, end.rect.bottom()),
-                );
-                painter.set(
-                    highlight,
-                    Shape::rect_filled(rect, 2.0, style.accent.gamma_multiply(0.22)),
-                );
-            }
+        if let Some(rect) = selection_rect(editor, &hits) {
+            painter.set(
+                highlight,
+                Shape::rect_filled(rect, 2.0, style.accent.gamma_multiply(0.22)),
+            );
         }
     }
     hits.iter()
         .find(|target| target.path == editor.cursor.path && target.offset == editor.cursor.offset)
         .map(|target| target.rect)
+}
+
+fn selection_rect(editor: &MathEditor, hits: &[HitTarget]) -> Option<Rect> {
+    if let Some(selection) = editor.matrix_selection() {
+        return hits
+            .iter()
+            .filter(|hit| {
+                let Some((&(item, SlotPart::Cell(index)), path)) = hit.path.split_last() else {
+                    return false;
+                };
+                path == selection.path
+                    && item == selection.item
+                    && selection.rows.contains(&(index / selection.stride))
+                    && selection.cols.contains(&(index % selection.stride))
+            })
+            .map(|hit| hit.rect)
+            .reduce(|left, right| left.union(right));
+    }
+    let (path, range) = editor.selection()?;
+    let boundary = |offset| {
+        hits.iter()
+            .find(|target| target.path == path && target.offset == offset)
+    };
+    let (start, end) = (boundary(range.start)?, boundary(range.end)?);
+    Some(Rect::from_min_max(
+        Pos2::new(start.caret_x, start.rect.top()),
+        Pos2::new(end.caret_x, end.rect.bottom()),
+    ))
 }
 
 fn hit_cursor(hits: &[HitTarget], pos: Pos2, allow_outside: bool) -> Option<Cursor> {
@@ -1073,7 +1091,7 @@ pub fn handle_keyboard(ctx: &egui::Context, editor: &mut MathEditor) -> bool {
                 let internal = ctx.data(|data| data.get_temp::<(String, MathSlot)>(clipboard));
                 let slot = match internal {
                     Some((source, slot)) if source == text => slot,
-                    _ => parse_source_to_slot(&text),
+                    _ => csv_matrix(&text).unwrap_or_else(|| parse_source_to_slot(&text)),
                 };
                 changed |= editor.edit(|editor| editor.paste(slot));
             }
@@ -1088,6 +1106,18 @@ pub fn handle_keyboard(ctx: &egui::Context, editor: &mut MathEditor) -> bool {
                         Key::A => editor.select_slot(Vec::new()),
                         Key::Z if !modifiers.shift => changed |= editor.undo(),
                         Key::Y | Key::Z => changed |= editor.redo(),
+                        Key::ArrowLeft if modifiers.shift => {
+                            editor.move_matrix_selection(0, -1);
+                        }
+                        Key::ArrowRight if modifiers.shift => {
+                            editor.move_matrix_selection(0, 1);
+                        }
+                        Key::ArrowUp if modifiers.shift => {
+                            editor.move_matrix_selection(-1, 0);
+                        }
+                        Key::ArrowDown if modifiers.shift => {
+                            editor.move_matrix_selection(1, 0);
+                        }
                         _ => {}
                     }
                     continue;
@@ -1107,6 +1137,53 @@ pub fn handle_keyboard(ctx: &egui::Context, editor: &mut MathEditor) -> bool {
                 }
             }
             _ => {}
+        }
+    }
+    changed
+}
+
+fn csv_matrix(text: &str) -> Option<MathSlot> {
+    if !text.contains('\t') && text.trim().lines().count() < 2 {
+        return None;
+    }
+    let table = list_rs::data_io::parse_csv(text).ok()?;
+    if !table.headers.is_empty() {
+        return None;
+    }
+    if table.values.len() > MAX_EDITABLE_MATRIX_CELLS {
+        return Some(MathSlot::from_chars(&table.matrix_literal().ok()?));
+    }
+    Some(MathSlot {
+        items: vec![MathItem::Matrix {
+            rows: table.rows,
+            cols: table.cols,
+            cells: table
+                .values
+                .iter()
+                .map(|number| MathSlot::from_chars(&number.to_string()))
+                .collect(),
+        }],
+    })
+}
+
+pub fn matrix_edit_menu(ui: &mut egui::Ui, editor: &mut MathEditor) -> bool {
+    let Some((rows, cols)) = editor.matrix_dimensions() else {
+        return false;
+    };
+    let mut changed = false;
+    ui.label(format!("{rows} × {cols}"));
+    for (label, action) in [
+        ("Добавить строку ниже", MatrixEdit::InsertRow),
+        ("Удалить строку", MatrixEdit::DeleteRow),
+        ("Добавить столбец справа", MatrixEdit::InsertColumn),
+        ("Удалить столбец", MatrixEdit::DeleteColumn),
+    ] {
+        if ui
+            .add_enabled(action.available(rows, cols), egui::Button::new(label))
+            .clicked()
+        {
+            changed = editor.edit(|editor| editor.edit_matrix(action));
+            ui.close();
         }
     }
     changed
@@ -1155,6 +1232,16 @@ pub fn palette_buttons(ui: &mut egui::Ui, editor: &mut MathEditor) -> bool {
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
             if response.clicked() {
                 changed |= action.apply(editor);
+            }
+        }
+        if editor.matrix_dimensions().is_some() {
+            if let Some(response) = ui
+                .menu_button("Строки и столбцы", |ui| {
+                    matrix_edit_menu(ui, editor)
+                })
+                .inner
+            {
+                changed |= response;
             }
         }
     });
