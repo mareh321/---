@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubscriptKind {
     Literal,
@@ -443,7 +445,19 @@ pub struct Cursor {
 pub struct MathEditor {
     pub root: MathSlot,
     pub cursor: Cursor,
+    anchor: Option<Cursor>,
+    undo: Vec<EditState>,
+    redo: Vec<EditState>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditState {
+    root: MathSlot,
+    cursor: Cursor,
+    anchor: Option<Cursor>,
+}
+
+const EDIT_HISTORY_LIMIT: usize = 64;
 
 impl MathEditor {
     pub fn empty() -> Self {
@@ -459,7 +473,174 @@ impl MathEditor {
                 path: Vec::new(),
                 offset,
             },
+            ..Self::default()
         }
+    }
+
+    pub fn edit(&mut self, change: impl FnOnce(&mut Self)) -> bool {
+        let before = EditState {
+            root: self.root.clone(),
+            cursor: self.cursor.clone(),
+            anchor: self.anchor.clone(),
+        };
+        change(self);
+        if self.root == before.root {
+            return false;
+        }
+        if self.undo.len() == EDIT_HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(before);
+        self.redo.clear();
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(state) = self.undo.pop() else {
+            return false;
+        };
+        let replaced = self.restore(state);
+        self.redo.push(replaced);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(state) = self.redo.pop() else {
+            return false;
+        };
+        let replaced = self.restore(state);
+        self.undo.push(replaced);
+        true
+    }
+
+    fn restore(&mut self, state: EditState) -> EditState {
+        EditState {
+            root: std::mem::replace(&mut self.root, state.root),
+            cursor: std::mem::replace(&mut self.cursor, state.cursor),
+            anchor: std::mem::replace(&mut self.anchor, state.anchor),
+        }
+    }
+
+    pub fn selection(&self) -> Option<(&[(usize, SlotPart)], Range<usize>)> {
+        let anchor = self.anchor.as_ref()?;
+        let head = &self.cursor;
+        let depth = anchor
+            .path
+            .iter()
+            .zip(&head.path)
+            .take_while(|(left, right)| left == right)
+            .count();
+        // A caret inside a child covers the whole item in the common slot.
+        let bounds = |cursor: &Cursor| match cursor.path.get(depth) {
+            Some(&(index, _)) => (index, index + 1),
+            None => (cursor.offset, cursor.offset),
+        };
+        let (a_start, a_end) = bounds(anchor);
+        let (b_start, b_end) = bounds(head);
+        let range = a_start.min(b_start)..a_end.max(b_end);
+        (!range.is_empty()).then_some((&head.path[..depth], range))
+    }
+
+    pub fn select_to(&mut self, target: Cursor) {
+        if let Some(len) = self.slot_at(&target.path).map(|slot| slot.items.len()) {
+            self.anchor.get_or_insert_with(|| self.cursor.clone());
+            self.cursor = Cursor {
+                offset: target.offset.min(len),
+                ..target
+            };
+        }
+    }
+
+    pub fn select_slot(&mut self, path: Vec<(usize, SlotPart)>) {
+        if let Some(len) = self.slot_at(&path).map(|slot| slot.items.len()) {
+            self.set_cursor(path.clone(), 0);
+            self.select_to(Cursor { path, offset: len });
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    pub fn selected_items(&self) -> Option<MathSlot> {
+        let (path, range) = self.selection()?;
+        let slot = self.slot_at(path)?;
+        Some(MathSlot {
+            items: slot.items[range].to_vec(),
+        })
+    }
+
+    fn take_selection(&mut self) -> Option<Vec<MathItem>> {
+        let selection = self.selection().map(|(path, range)| (path.to_vec(), range));
+        self.clear_selection();
+        let (path, range) = selection?;
+        let slot = self.slot_at_mut(&path)?;
+        let offset = range.start;
+        let items = slot.items.drain(range).collect();
+        self.cursor = Cursor { path, offset };
+        Some(items)
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        self.take_selection().is_some()
+    }
+
+    pub fn paste(&mut self, slot: MathSlot) {
+        if slot.is_empty() {
+            return;
+        }
+        self.take_selection();
+        let offset = self.cursor.offset;
+        let len = slot.items.len();
+        self.current_slot_mut()
+            .items
+            .splice(offset..offset, slot.items);
+        self.cursor.offset += len;
+    }
+
+    pub fn move_horizontal(&mut self, left: bool, extend: bool) {
+        if !extend {
+            if let Some((path, range)) = self.selection() {
+                self.set_cursor(path.to_vec(), if left { range.start } else { range.end });
+            } else {
+                self.clear_selection();
+                if left {
+                    self.move_left();
+                } else {
+                    self.move_right();
+                }
+            }
+            return;
+        }
+
+        self.anchor.get_or_insert_with(|| self.cursor.clone());
+        let len = self
+            .slot_at(&self.cursor.path)
+            .map_or(0, |slot| slot.items.len());
+        match (left, self.cursor.offset) {
+            (true, 1..) => self.cursor.offset -= 1,
+            (false, offset) if offset < len => self.cursor.offset += 1,
+            _ => {
+                if let Some((index, _)) = self.cursor.path.pop() {
+                    self.cursor.offset = index + usize::from(!left);
+                    if let Some((path, range)) = self.selection() {
+                        self.anchor = Some(Cursor {
+                            path: path.to_vec(),
+                            offset: if left { range.end } else { range.start },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn move_vertical_selection(&mut self, up: bool, extend: bool) {
+        if extend {
+            self.anchor.get_or_insert_with(|| self.cursor.clone());
+        } else {
+            self.clear_selection();
+        }
+        self.move_vertical(up);
     }
 
     pub fn to_source(&self) -> String {
@@ -510,6 +691,7 @@ impl MathEditor {
 
     pub fn set_cursor(&mut self, path: Vec<(usize, SlotPart)>, offset: usize) {
         if let Some(len) = self.slot_at(&path).map(|slot| slot.items.len()) {
+            self.clear_selection();
             self.cursor.path = path;
             self.cursor.offset = offset.min(len);
         }
@@ -525,6 +707,7 @@ impl MathEditor {
     }
 
     pub fn insert_raw(&mut self, text: &str) {
+        self.take_selection();
         self.clamp_cursor();
         let mut offset = self.cursor.offset;
         let slot = self.current_slot_mut();
@@ -550,7 +733,21 @@ impl MathEditor {
                 self.insert_subscript(SubscriptKind::Index);
                 return;
             }
-            '.' => {
+            '(' if self.selection().is_some() => {
+                let items = self.take_selection().expect("selection in a valid slot");
+                self.paste(MathSlot {
+                    items: std::iter::once(MathItem::Char('('))
+                        .chain(items)
+                        .chain(std::iter::once(MathItem::Char(')')))
+                        .collect(),
+                });
+                return;
+            }
+            '|' if self.selection().is_some() => {
+                self.insert_abs();
+                return;
+            }
+            '.' if self.selection().is_none() => {
                 if self.try_convert_literal_sub_to_range() {
                     return;
                 }
@@ -561,6 +758,7 @@ impl MathEditor {
             }
             _ => {}
         }
+        self.take_selection();
         let offset = self.cursor.offset;
         let slot = self.current_slot_mut();
         slot.items.insert(offset, MathItem::Char(c));
@@ -632,9 +830,10 @@ impl MathEditor {
 
     pub fn insert_fraction(&mut self) {
         self.clamp_cursor();
+        let selected = self.take_selection();
         let mut offset = self.cursor.offset;
         let slot = self.current_slot_mut();
-        let num_items = take_preceding_atom(slot, &mut offset, true);
+        let num_items = selected.unwrap_or_else(|| take_preceding_atom(slot, &mut offset, true));
         let enter_part = if num_items.is_empty() {
             SlotPart::First
         } else {
@@ -653,9 +852,10 @@ impl MathEditor {
 
     pub fn insert_power(&mut self) {
         self.clamp_cursor();
+        let selected = self.take_selection();
         let mut offset = self.cursor.offset;
         let slot = self.current_slot_mut();
-        let base_items = take_preceding_atom(slot, &mut offset, false);
+        let base_items = selected.unwrap_or_else(|| take_preceding_atom(slot, &mut offset, false));
         let enter_part = if base_items.is_empty() {
             SlotPart::First
         } else {
@@ -674,9 +874,10 @@ impl MathEditor {
 
     pub fn insert_subscript(&mut self, kind: SubscriptKind) {
         self.clamp_cursor();
+        let selected = self.take_selection();
         let mut offset = self.cursor.offset;
         let slot = self.current_slot_mut();
-        let base_items = take_preceding_atom(slot, &mut offset, false);
+        let base_items = selected.unwrap_or_else(|| take_preceding_atom(slot, &mut offset, false));
         let enter_part = if base_items.is_empty() {
             SlotPart::First
         } else {
@@ -696,15 +897,18 @@ impl MathEditor {
 
     pub fn insert_sqrt(&mut self) {
         self.clamp_cursor();
+        let items = self.take_selection().unwrap_or_default();
+        let len = items.len();
         let offset = self.cursor.offset;
         let slot = self.current_slot_mut();
         slot.items
-            .insert(offset, MathItem::Sqrt(MathSlot::default()));
+            .insert(offset, MathItem::Sqrt(MathSlot { items }));
         self.cursor.path.push((offset, SlotPart::First));
-        self.cursor.offset = 0;
+        self.cursor.offset = len;
     }
 
     pub fn insert_matrix(&mut self, rows: usize, cols: usize) {
+        self.take_selection();
         let rows = rows.clamp(1, 8);
         let cols = cols.clamp(1, 8);
         self.clamp_cursor();
@@ -719,15 +923,17 @@ impl MathEditor {
 
     pub fn insert_abs(&mut self) {
         self.clamp_cursor();
+        let items = self.take_selection().unwrap_or_default();
+        let len = items.len();
         let offset = self.cursor.offset;
         let slot = self.current_slot_mut();
-        slot.items
-            .insert(offset, MathItem::Abs(MathSlot::default()));
+        slot.items.insert(offset, MathItem::Abs(MathSlot { items }));
         self.cursor.path.push((offset, SlotPart::First));
-        self.cursor.offset = 0;
+        self.cursor.offset = len;
     }
 
     pub fn insert_big_op(&mut self, kind: BigOpKind) {
+        self.take_selection();
         self.clamp_cursor();
         let offset = self.cursor.offset;
         let slot = self.current_slot_mut();
@@ -745,6 +951,7 @@ impl MathEditor {
     }
 
     pub fn insert_derivative(&mut self) {
+        self.take_selection();
         self.clamp_cursor();
         let offset = self.cursor.offset;
         let slot = self.current_slot_mut();
@@ -760,6 +967,7 @@ impl MathEditor {
     }
 
     pub fn insert_program(&mut self, line_count: usize) {
+        self.take_selection();
         self.clamp_cursor();
         let count = line_count.clamp(1, 32);
         let offset = self.cursor.offset;
@@ -775,6 +983,7 @@ impl MathEditor {
     }
 
     pub fn add_program_line(&mut self) {
+        self.clear_selection();
         self.clamp_cursor();
         for depth in (0..self.cursor.path.len()).rev() {
             let (item_idx, part) = self.cursor.path[depth];
@@ -806,6 +1015,7 @@ impl MathEditor {
     }
 
     pub fn insert_program_command(&mut self, command: ProgramCommand) {
+        self.take_selection();
         self.clamp_cursor();
         let offset = self.cursor.offset;
         self.current_slot_mut().items.insert(
@@ -820,6 +1030,7 @@ impl MathEditor {
     }
 
     pub fn insert_call_template(&mut self, name: &str) {
+        self.take_selection();
         self.clamp_cursor();
         let mut offset = self.cursor.offset;
         let slot = self.current_slot_mut();
@@ -953,6 +1164,7 @@ impl MathEditor {
     }
 
     pub fn move_next_slot(&mut self, reverse: bool) {
+        self.clear_selection();
         self.clamp_cursor();
         let Some((parent_idx, part)) = self.cursor.path.pop() else {
             return;
@@ -980,6 +1192,9 @@ impl MathEditor {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         self.clamp_cursor();
         if self.cursor.offset > 0 {
             let prev_idx = self.cursor.offset - 1;
@@ -1088,6 +1303,9 @@ impl MathEditor {
     }
 
     pub fn delete(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         self.clamp_cursor();
         let len = self.slot_at(&self.cursor.path).map_or(0, |s| s.items.len());
         if self.cursor.offset < len {
@@ -1753,6 +1971,71 @@ fn unwrap_slot_parens(slot: MathSlot) -> MathSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_selection_replaces_and_restores_only_the_numerator() {
+        let mut editor = MathEditor::from_source("(sqrt(9) + 3) / 2 =");
+        let original = editor.root.clone();
+        let path = vec![(0, SlotPart::First)];
+        editor.set_cursor(path.clone(), 0);
+        let length = editor.slot_at(&path).unwrap().items.len();
+        for _ in 0..length {
+            editor.move_horizontal(false, true);
+        }
+        let selected = editor.selected_items().unwrap();
+        assert!(matches!(selected.items[0], MathItem::Sqrt(_)));
+        assert_eq!(editor.selection(), Some((path.as_slice(), 0..length)));
+
+        assert!(editor.edit(|editor| editor.insert_text("10")));
+        assert_eq!(editor.to_source(), "10 / 2 =");
+        assert!(editor.undo());
+        assert_eq!(editor.root, original);
+        assert_eq!(editor.selected_items(), Some(selected));
+        assert!(editor.redo());
+        assert_eq!(editor.to_source(), "10 / 2 =");
+    }
+
+    #[test]
+    fn wrapping_and_cross_slot_selection_keep_structural_items_whole() {
+        let mut editor = MathEditor::from_source("a + b");
+        let original = editor.to_source();
+        for (wrap, expected) in [
+            (
+                MathEditor::insert_fraction as fn(&mut MathEditor),
+                "(a + b) / 2",
+            ),
+            (MathEditor::insert_power, "(a + b)^2"),
+        ] {
+            editor.select_slot(Vec::new());
+            assert!(editor.edit(|editor| {
+                wrap(editor);
+                editor.insert_text("2");
+            }));
+            assert_eq!(editor.to_source(), expected);
+            assert!(editor.undo());
+        }
+        for (wrap, expected) in [
+            (
+                MathEditor::insert_sqrt as fn(&mut MathEditor),
+                "sqrt(a + b)",
+            ),
+            (MathEditor::insert_abs, "abs(a + b)"),
+            (|editor: &mut MathEditor| editor.insert_char('('), "(a + b)"),
+        ] {
+            editor.select_slot(Vec::new());
+            assert!(editor.edit(wrap));
+            assert_eq!(editor.to_source(), expected);
+            assert!(editor.undo());
+            assert_eq!(editor.to_source(), original);
+        }
+
+        let mut fraction = MathEditor::from_source("(sqrt(9) + 3) / 2 =");
+        fraction.set_cursor(vec![(0, SlotPart::First)], 0);
+        fraction.move_vertical_selection(false, true);
+        assert_eq!(fraction.selection(), Some((&[][..], 0..1)));
+        assert!(fraction.edit(MathEditor::delete));
+        assert_eq!(fraction.to_source().trim(), "=");
+    }
     use crate::editing::{export_xml, insert_region, NewRegion};
     use crate::sheet::Sheet;
 

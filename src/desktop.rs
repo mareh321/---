@@ -3161,11 +3161,19 @@ impl Workbench {
                     index_color: INDEX_INK,
                     placeholder_bg: PALE,
                 };
+                if editor.focus {
+                    editor.focus = false;
+                } else if !self.tool_search.is_blocking_sheet(ctx)
+                    && math_view::handle_keyboard(ctx, &mut editor.math)
+                {
+                    editor.draft = editor.math.to_source();
+                    editor.synced_draft = editor.draft.clone();
+                }
                 let metrics =
                     math_view::measure_slot(ui.painter(), &editor.math.root, style.font_size, true);
                 let box_height = (metrics.height() + 22.0).max(58.0);
                 let (box_rect, response) =
-                    ui.allocate_exact_size(vec2(520.0, box_height), Sense::click());
+                    ui.allocate_exact_size(vec2(520.0, box_height), Sense::click_and_drag());
                 ui.painter().rect(
                     box_rect,
                     5.0,
@@ -3173,10 +3181,6 @@ impl Workbench {
                     Stroke::new(1.2_f32, ACCENT),
                     StrokeKind::Inside,
                 );
-                let click_pos = response
-                    .clicked()
-                    .then(|| response.interact_pointer_pos())
-                    .flatten();
                 let origin = Pos2::new(
                     box_rect.left() + 10.0,
                     box_rect.center().y - metrics.height() * 0.5,
@@ -3186,17 +3190,9 @@ impl Workbench {
                     origin,
                     &mut editor.math,
                     style,
-                    click_pos,
+                    Some(&response),
                     true,
                 );
-                if editor.focus {
-                    editor.focus = false;
-                } else if !self.tool_search.is_blocking_sheet(ctx)
-                    && math_view::handle_keyboard(ctx, &mut editor.math)
-                {
-                    editor.draft = editor.math.to_source();
-                    editor.synced_draft = editor.draft.clone();
-                }
                 ui.add_space(4.);
                 ui.label(
                     RichText::new(format!("Запись: {}", editor.draft))
@@ -5943,17 +5939,34 @@ impl Workbench {
         let mut bx = point.x;
         let btn_h = 20.;
         if !*text_mode {
+            use math_view::PaletteAction;
             for (label, tip, action) in [
-                ("a/b", "Вертикальная дробь (/)", 0u8),
-                ("xⁿ", "Степень (^)", 1),
-                ("√x", "Квадратный корень", 4),
-                ("|x|", "Модуль |x|", 6),
-                ("∫", "Интеграл ∫_a^b f", 7),
-                ("∑", "Сумма ∑_a^b f", 8),
-                ("prog", "Программный блок (Shift+Enter: +строка)", 9),
-                ("xₐ", "Индекс имени (. после имени)", 2),
-                ("A[i]", "Индекс массива ([)", 3),
-                ("[2×2]", "Матрица 2×2", 5),
+                ("a/b", "Вертикальная дробь (/)", PaletteAction::Fraction),
+                ("xⁿ", "Степень (^)", PaletteAction::Power),
+                ("√x", "Квадратный корень", PaletteAction::Sqrt),
+                ("|x|", "Модуль |x|", PaletteAction::Abs),
+                (
+                    "∫",
+                    "Интеграл ∫_a^b f",
+                    PaletteAction::BigOp(list_rs::math_editor::BigOpKind::Integral),
+                ),
+                (
+                    "∑",
+                    "Сумма ∑_a^b f",
+                    PaletteAction::BigOp(list_rs::math_editor::BigOpKind::Sum),
+                ),
+                (
+                    "prog",
+                    "Программный блок (Shift+Enter: +строка)",
+                    PaletteAction::Program(2),
+                ),
+                (
+                    "xₐ",
+                    "Индекс имени (. после имени)",
+                    PaletteAction::LiteralSub,
+                ),
+                ("A[i]", "Индекс массива ([)", PaletteAction::IndexSub),
+                ("[2×2]", "Матрица 2×2", PaletteAction::Matrix(2, 2)),
             ] {
                 let w = if label.chars().count() > 3 { 38. } else { 26. };
                 let r = Rect::from_min_size(Pos2::new(bx, bar_y), vec2(w, btn_h));
@@ -5962,19 +5975,10 @@ impl Workbench {
                     .on_hover_text(tip)
                     .clicked()
                 {
-                    match action {
-                        0 => math.insert_fraction(),
-                        1 => math.insert_power(),
-                        2 => math.insert_subscript(list_rs::math_editor::SubscriptKind::Literal),
-                        3 => math.insert_subscript(list_rs::math_editor::SubscriptKind::Index),
-                        4 => math.insert_sqrt(),
-                        5 => math.insert_matrix(2, 2),
-                        6 => math.insert_abs(),
-                        7 => math.insert_big_op(list_rs::math_editor::BigOpKind::Integral),
-                        8 => math.insert_big_op(list_rs::math_editor::BigOpKind::Sum),
-                        _ => math.insert_program(2),
+                    if action.apply(math) {
+                        *text = math.to_source();
+                        insert.error = None;
                     }
-                    *text = math.to_source();
                 }
                 bx += w + 3.;
             }
@@ -6023,6 +6027,13 @@ impl Workbench {
                 && ui.input(|input| input.key_pressed(Key::Enter));
             (field, enter)
         } else {
+            if insert.focus {
+                insert.focus = false;
+            } else if !search_blocks && math_view::handle_keyboard(ui.ctx(), math) {
+                *text = math.to_source();
+                insert.error = None;
+                ui.ctx().request_repaint();
+            }
             let style = math_view::Style {
                 font_size: inline_font_size(zoom),
                 ink: INK,
@@ -6049,12 +6060,8 @@ impl Workbench {
             let response = ui.interact(
                 field,
                 egui::Id::new(("inline_math", self.generation)),
-                Sense::click(),
+                Sense::click_and_drag(),
             );
-            let click_pos = response
-                .clicked()
-                .then(|| response.interact_pointer_pos())
-                .flatten();
             let origin = Pos2::new(field.left() + 8., field.center().y - metrics.height() * 0.5);
             if math.is_empty() {
                 ui.painter().text(
@@ -6070,7 +6077,7 @@ impl Workbench {
                 origin,
                 math,
                 style,
-                click_pos,
+                (!search_blocks).then_some(&response),
                 !search_blocks,
             );
             let position = (math.cursor.clone(), field.size());
@@ -6087,18 +6094,6 @@ impl Workbench {
                 ui.scroll_to_rect(target, None);
             }
             self.last_inline_caret = Some(position);
-            if insert.focus {
-                insert.focus = false;
-            } else if !search_blocks {
-                let cursor = math.cursor.clone();
-                if math_view::handle_keyboard(ui.ctx(), math) {
-                    *text = math.to_source();
-                    insert.error = None;
-                    ui.ctx().request_repaint();
-                } else if math.cursor != cursor {
-                    ui.ctx().request_repaint();
-                }
-            }
             let enter = !search_blocks && ui.input(|input| {
                 input.events.iter().any(|event| {
                     matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift)
@@ -7183,6 +7178,69 @@ mod tests {
             |ctx| app.workspace(ctx),
         );
         assert_eq!(app.document.sheet.display(5).unwrap(), "1.5 MPa");
+    }
+
+    #[test]
+    fn editing_a_nested_numerator_recalculates_the_sheet_and_survives_reopening() {
+        use list_rs::math_editor::{MathItem, SlotPart};
+
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(Worksheet::demo().unwrap());
+        app.document
+            .apply_formula(4, "p := ((sqrt(9) + 3) / 2) * MPa")
+            .unwrap();
+        assert_eq!(app.document.sheet.display(5).unwrap(), "3 MPa");
+        app.start_formula_inline(4);
+
+        let tick = |app: &mut Workbench, events, modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 740.))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| app.workspace(ctx),
+            );
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::CTRL;
+        tick(&mut app, vec![], none);
+        let DraftRegion::Formula { math, .. } = &mut app.insertion.as_mut().unwrap().draft else {
+            panic!("expected an inline formula editor");
+        };
+        let fraction = math
+            .root
+            .items
+            .iter()
+            .position(|item| matches!(item, MathItem::Fraction { .. }))
+            .unwrap();
+        math.select_slot(vec![(fraction, SlotPart::First)]);
+        let original = math.selected_items().unwrap();
+        tick(&mut app, vec![egui::Event::Text("10".into())], none);
+        tick(&mut app, vec![key(Key::Z, ctrl)], ctrl);
+        let DraftRegion::Formula { math, .. } = &app.insertion.as_ref().unwrap().draft else {
+            unreachable!();
+        };
+        assert_eq!(math.selected_items(), Some(original));
+        tick(&mut app, vec![key(Key::Y, ctrl)], ctrl);
+        tick(&mut app, vec![key(Key::Enter, none)], none);
+        assert!(app.insertion.is_none());
+        assert_eq!(app.document.sheet.display(5).unwrap(), "5 MPa");
+
+        let saved = app.document.export().unwrap();
+        let reopened = Worksheet::load(&saved, "Копия".into(), None).unwrap();
+        assert_eq!(reopened.sheet.display(5).unwrap(), "5 MPa");
+        app.undo();
+        assert_eq!(app.document.sheet.display(5).unwrap(), "3 MPa");
     }
 
     #[test]

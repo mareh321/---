@@ -1,8 +1,10 @@
 use eframe::egui::{
-    self, vec2, Color32, Event, FontId, Key, Painter, Pos2, Rect, Stroke, StrokeKind,
+    self, vec2, Color32, Event, FontId, Key, Painter, PointerButton, Pos2, Rect, Response, Shape,
+    Stroke, StrokeKind,
 };
 use list_rs::math_editor::{
-    BigOpKind, Cursor, MathEditor, MathItem, MathSlot, ProgramCommand, SlotPart, SubscriptKind,
+    parse_source_to_slot, BigOpKind, Cursor, MathEditor, MathItem, MathSlot, ProgramCommand,
+    SlotPart, SubscriptKind,
 };
 
 #[derive(Clone, Copy)]
@@ -60,8 +62,8 @@ pub enum PaletteAction {
 }
 
 impl PaletteAction {
-    pub fn apply(&self, editor: &mut MathEditor) {
-        match *self {
+    pub fn apply(&self, editor: &mut MathEditor) -> bool {
+        editor.edit(|editor| match *self {
             Self::Fraction => editor.insert_fraction(),
             Self::Power => editor.insert_power(),
             Self::LiteralSub => editor.insert_subscript(SubscriptKind::Literal),
@@ -76,7 +78,7 @@ impl PaletteAction {
             Self::Matrix(r, c) => editor.insert_matrix(r, c),
             Self::Call(name) => editor.insert_call_template(name),
             Self::Raw(text) => editor.insert_raw(text),
-        }
+        })
     }
 }
 
@@ -371,14 +373,15 @@ pub fn paint_editor(
     origin: Pos2,
     editor: &mut MathEditor,
     style: Style,
-    click_pos: Option<Pos2>,
+    response: Option<&Response>,
     show_caret: bool,
 ) -> Option<Rect> {
     let m = measure_slot(painter, &editor.root, style.font_size, true);
     let baseline = origin.y + m.ascent;
     let mut hits = Vec::new();
     let mut path = Vec::new();
-    let cursor = show_caret.then_some(&editor.cursor);
+    let highlight = painter.add(Shape::Noop);
+    let cursor = (show_caret && editor.selection().is_none()).then_some(&editor.cursor);
     paint_slot(
         painter,
         origin.x,
@@ -391,30 +394,82 @@ pub fn paint_editor(
         &mut hits,
         true,
     );
-    if let Some(pos) = click_pos {
-        let mut best: Option<(&HitTarget, usize, f32)> = None;
-        for target in &hits {
-            if target.rect.expand(4.0).contains(pos) {
-                let dist = (pos.x - target.caret_x).abs();
-                let depth = target.path.len();
-                let better = match best {
-                    None => true,
-                    Some((_, best_depth, best_dist)) => {
-                        depth > best_depth || (depth == best_depth && dist < best_dist)
-                    }
-                };
-                if better {
-                    best = Some((target, depth, dist));
-                }
+    if let Some(response) = response {
+        let shift = response.ctx.input(|input| input.modifiers.shift);
+        if response.drag_started_by(PointerButton::Primary) && !shift {
+            let start = response.ctx.input(|input| input.pointer.press_origin());
+            if let Some(start) = start.and_then(|pos| hit_cursor(&hits, pos, false)) {
+                editor.set_cursor(start.path, start.offset);
             }
         }
-        if let Some((target, _, _)) = best {
-            editor.set_cursor(target.path.clone(), target.offset);
+        let dragging = response.dragged_by(PointerButton::Primary)
+            || response.drag_stopped_by(PointerButton::Primary);
+        if let Some(target) = response
+            .interact_pointer_pos()
+            .filter(|_| dragging || response.clicked())
+            .and_then(|pos| hit_cursor(&hits, pos, dragging))
+        {
+            if dragging || shift {
+                editor.select_to(target);
+            } else if response.double_clicked() {
+                editor.select_slot(target.path);
+            } else {
+                editor.set_cursor(target.path, target.offset);
+            }
+            response.ctx.request_repaint();
+        }
+    }
+    if show_caret {
+        if let Some((path, range)) = editor.selection() {
+            let boundary = |offset| {
+                hits.iter()
+                    .find(|target| target.path == path && target.offset == offset)
+            };
+            if let (Some(start), Some(end)) = (boundary(range.start), boundary(range.end)) {
+                let rect = Rect::from_min_max(
+                    Pos2::new(start.caret_x, start.rect.top()),
+                    Pos2::new(end.caret_x, end.rect.bottom()),
+                );
+                painter.set(
+                    highlight,
+                    Shape::rect_filled(rect, 2.0, style.accent.gamma_multiply(0.22)),
+                );
+            }
         }
     }
     hits.iter()
         .find(|target| target.path == editor.cursor.path && target.offset == editor.cursor.offset)
         .map(|target| target.rect)
+}
+
+fn hit_cursor(hits: &[HitTarget], pos: Pos2, allow_outside: bool) -> Option<Cursor> {
+    let horizontal = |target: &HitTarget| (pos.x - target.caret_x).abs();
+    let inside = |padding| {
+        hits.iter()
+            .filter(|target| target.rect.expand(padding).contains(pos))
+            .min_by(|a, b| {
+                b.path
+                    .len()
+                    .cmp(&a.path.len())
+                    .then_with(|| horizontal(a).total_cmp(&horizontal(b)))
+            })
+    };
+    let target = inside(0.0).or_else(|| inside(4.0)).or_else(|| {
+        if allow_outside {
+            let distance = |target: &HitTarget| {
+                let y = pos.y.clamp(target.rect.top(), target.rect.bottom());
+                (pos.y - y).hypot(horizontal(target))
+            };
+            hits.iter()
+                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        } else {
+            None
+        }
+    })?;
+    Some(Cursor {
+        path: target.path.clone(),
+        offset: target.offset,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -995,14 +1050,32 @@ fn draw_caret(painter: &Painter, x: f32, baseline: f32, font_size: f32, color: C
 
 pub fn handle_keyboard(ctx: &egui::Context, editor: &mut MathEditor) -> bool {
     let events = ctx.input(|i| i.events.clone());
+    let clipboard = egui::Id::new("formula_clipboard");
     let mut changed = false;
     for event in events {
         match event {
-            Event::Text(text) | Event::Paste(text) => {
-                if !text.is_empty() {
-                    editor.insert_text(&text);
-                    changed = true;
+            Event::Copy | Event::Cut => {
+                if let Some(slot) = editor.selected_items() {
+                    let source = slot.to_source();
+                    ctx.copy_text(source.clone());
+                    ctx.data_mut(|data| data.insert_temp(clipboard, (source, slot)));
+                    if event == Event::Cut {
+                        changed |= editor.edit(|editor| {
+                            editor.delete_selection();
+                        });
+                    }
                 }
+            }
+            Event::Text(text) if !text.is_empty() => {
+                changed |= editor.edit(|editor| editor.insert_text(&text));
+            }
+            Event::Paste(text) if !text.trim().is_empty() => {
+                let internal = ctx.data(|data| data.get_temp::<(String, MathSlot)>(clipboard));
+                let slot = match internal {
+                    Some((source, slot)) if source == text => slot,
+                    _ => parse_source_to_slot(&text),
+                };
+                changed |= editor.edit(|editor| editor.paste(slot));
             }
             Event::Key {
                 key,
@@ -1011,25 +1084,24 @@ pub fn handle_keyboard(ctx: &egui::Context, editor: &mut MathEditor) -> bool {
                 ..
             } => {
                 if modifiers.ctrl || modifiers.command {
+                    match key {
+                        Key::A => editor.select_slot(Vec::new()),
+                        Key::Z if !modifiers.shift => changed |= editor.undo(),
+                        Key::Y | Key::Z => changed |= editor.redo(),
+                        _ => {}
+                    }
                     continue;
                 }
                 match key {
-                    Key::ArrowLeft => editor.move_left(),
-                    Key::ArrowRight => editor.move_right(),
-                    Key::ArrowUp => editor.move_up(),
-                    Key::ArrowDown => editor.move_down(),
+                    Key::ArrowLeft => editor.move_horizontal(true, modifiers.shift),
+                    Key::ArrowRight => editor.move_horizontal(false, modifiers.shift),
+                    Key::ArrowUp => editor.move_vertical_selection(true, modifiers.shift),
+                    Key::ArrowDown => editor.move_vertical_selection(false, modifiers.shift),
                     Key::Tab => editor.move_next_slot(modifiers.shift),
-                    Key::Backspace => {
-                        editor.backspace();
-                        changed = true;
-                    }
-                    Key::Delete => {
-                        editor.delete();
-                        changed = true;
-                    }
+                    Key::Backspace => changed |= editor.edit(MathEditor::backspace),
+                    Key::Delete => changed |= editor.edit(MathEditor::delete),
                     Key::Enter if modifiers.shift => {
-                        editor.add_program_line();
-                        changed = true;
+                        changed |= editor.edit(MathEditor::add_program_line);
                     }
                     _ => {}
                 }
@@ -1082,10 +1154,104 @@ pub fn palette_buttons(ui: &mut egui::Ui, editor: &mut MathEditor) -> bool {
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
             if response.clicked() {
-                action.apply(editor);
-                changed = true;
+                changed |= action.apply(editor);
             }
         }
     });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_numerator_then_cut_paste_replace_and_undo() {
+        let ctx = egui::Context::default();
+        let mut editor = MathEditor::from_source("(sqrt(9) + 3) / 2 =");
+        let original = editor.to_source();
+        let origin = Pos2::new(28., 23.);
+        let style = Style {
+            font_size: 24.,
+            ink: Color32::BLACK,
+            accent: Color32::BLUE,
+            muted: Color32::GRAY,
+            index_color: Color32::BLUE,
+            placeholder_bg: Color32::WHITE,
+        };
+        let tick = |editor: &mut MathEditor, events, modifiers| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 400.))),
+                    events,
+                    modifiers,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        handle_keyboard(ctx, editor);
+                        let (_, response) =
+                            ui.allocate_exact_size(vec2(400., 100.), egui::Sense::click_and_drag());
+                        paint_editor(ui.painter(), origin, editor, style, Some(&response), true);
+                    });
+                },
+            )
+        };
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let none = egui::Modifiers::NONE;
+        let _ = tick(&mut editor, vec![], none);
+
+        // The numerator's left boundary precedes the radical. Its right boundary
+        // follows the last digit, safely above the fraction's horizontal rule.
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let numerator = editor.slot_at(&[(0, SlotPart::First)]).unwrap();
+        let num = measure_slot(&painter, numerator, sub_font(style.font_size, 0.90), true);
+        let start = origin + vec2(2., num.ascent);
+        let end = start + vec2(num.width + 3., 0.);
+        let _ = tick(
+            &mut editor,
+            vec![Event::PointerMoved(start), pointer(start, true)],
+            none,
+        );
+        let _ = tick(&mut editor, vec![Event::PointerMoved(end)], none);
+        let _ = tick(&mut editor, vec![pointer(end, false)], none);
+        let selected = editor
+            .selected_items()
+            .expect("drag should select the numerator");
+        assert_eq!(selected.to_source(), "sqrt(9) + 3");
+
+        let output = tick(&mut editor, vec![Event::Cut], none);
+        assert!(output
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::CopyText(selected.to_source())));
+        assert!(editor.selected_items().is_none());
+        let _ = tick(&mut editor, vec![Event::Paste(selected.to_source())], none);
+        assert_eq!(editor.to_source(), original);
+        assert_eq!(editor.slot_at(&[(0, SlotPart::First)]), Some(&selected));
+
+        editor.select_slot(vec![(0, SlotPart::First)]);
+        let _ = tick(&mut editor, vec![Event::Text("10".into())], none);
+        assert_eq!(editor.to_source(), "10 / 2 =");
+        let ctrl = egui::Modifiers::CTRL;
+        let _ = tick(
+            &mut editor,
+            vec![Event::Key {
+                key: Key::Z,
+                physical_key: Some(Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+            ctrl,
+        );
+        assert_eq!(editor.to_source(), original);
+        let _ = tick(&mut editor, vec![Event::Paste("sqrt(16)".into())], none);
+        assert_eq!(editor.to_source(), "sqrt(16) / 2 =");
+    }
 }
