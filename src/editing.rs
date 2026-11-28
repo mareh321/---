@@ -3266,6 +3266,24 @@ fn portable_matrix_xml(xml: &str, node: Xml<'_, '_>) -> Calc<String> {
     patch(markup, changes)
 }
 
+fn clipboard_fragment(markup: &str, node: Xml<'_, '_>) -> Calc<String> {
+    let end = find_open_tag_end(markup).ok_or("некорректный тег буфера")?;
+    let mut opening = markup[..end].to_owned();
+    if node.lookup_namespace_uri(None).is_none() {
+        opening = set_xml_attr(&opening, "xmlns", "");
+    }
+    for namespace in node.namespaces() {
+        match namespace.name() {
+            Some("xml") => {}
+            Some(prefix) => {
+                opening = set_xml_attr(&opening, &format!("xmlns:{prefix}"), namespace.uri());
+            }
+            None => opening = set_xml_attr(&opening, "xmlns", namespace.uri()),
+        }
+    }
+    Ok(opening + &markup[end..])
+}
+
 pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -3299,10 +3317,10 @@ pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
             let definition = elements(styles).find(|&part| {
                 named(part, WS, "textStyle") && part.attribute("name") == Some(name)
             })?;
-            Some((name.to_owned(), xml[definition.range()].to_owned()))
+            Some((name, definition))
         });
         raw.push(ClipboardRegion {
-            xml: portable_matrix_xml(xml, node)?,
+            xml: clipboard_fragment(&portable_matrix_xml(xml, node)?, node)?,
             rel_left: left,
             rel_top: top,
             old_left: left,
@@ -3315,7 +3333,12 @@ pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
                 .map(|s| (s, options_map.get(id).cloned().unwrap_or_default())),
             plot3d: plot3d_map.get(id).cloned(),
             image: image_map.get(id).cloned(),
-            text_style,
+            text_style: text_style
+                .map(|(name, definition)| {
+                    clipboard_fragment(&xml[definition.range()], definition)
+                        .map(|markup| (name.to_owned(), markup))
+                })
+                .transpose()?,
         });
     }
     if raw.is_empty() {
@@ -3328,6 +3351,43 @@ pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
         item.rel_top -= min_top;
     }
     Ok(raw)
+}
+
+pub const REGION_CLIPBOARD_HEADER: &str = "List-rs regions v1";
+
+pub fn encode_region_clipboard(items: &[ClipboardRegion]) -> Calc<String> {
+    let (xml, _) = paste_regions(crate::BLANK, items, 0., 0.)?;
+    if xml.len() > 32 * 1024 * 1024 {
+        return Err("Регионы превышают допустимый размер буфера".into());
+    }
+    Ok(format!("{REGION_CLIPBOARD_HEADER}\n{xml}"))
+}
+
+pub fn decode_region_clipboard(text: &str) -> Calc<Vec<ClipboardRegion>> {
+    let (header, xml) = text
+        .split_once('\n')
+        .ok_or("В буфере нет регионов «Листа»")?;
+    if header.trim_end_matches('\r') != REGION_CLIPBOARD_HEADER || xml.len() > 32 * 1024 * 1024 {
+        return Err("Неверный формат регионов в буфере".into());
+    }
+    let doc = document(xml)?;
+    let regions = elements(doc.root_element())
+        .find(|&node| named(node, WS, "regions"))
+        .ok_or("В буфере нет регионов «Листа»")?;
+    if regions
+        .descendants()
+        .any(|node| named(node, WS, "reference") || named(node, WS, "include"))
+    {
+        return Err("Подключения к файлам вставляются через буфер листа".into());
+    }
+    let ids: Vec<_> = elements(regions)
+        .filter(|&node| named(node, WS, "region"))
+        .filter_map(|node| node.attribute("region-id").map(str::to_owned))
+        .collect();
+    if ids.is_empty() {
+        return Err("В буфере нет регионов «Листа»".into());
+    }
+    copy_regions(xml, &ids)
 }
 
 pub fn paste_regions(

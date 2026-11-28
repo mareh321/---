@@ -142,6 +142,41 @@ impl RichText {
         self.body = new_body.to_owned();
     }
 
+    pub fn replace_matches(&mut self, query: &str, replacement: &str, all: bool) -> usize {
+        if query.is_empty() || query == replacement {
+            return 0;
+        }
+        let mut updated = Self::plain("", self.initial);
+        updated.alignment = self.alignment;
+        let mut last_byte = 0;
+        let mut last_char = 0;
+        let mut count = 0;
+        let removed_chars = query.chars().count();
+        for (byte, _) in self.body.match_indices(query) {
+            let unchanged = &self.body[last_byte..byte];
+            let start = last_char + unchanged.chars().count();
+            updated.body.push_str(unchanged);
+            updated
+                .formats
+                .extend_from_slice(&self.formats[last_char..start]);
+            updated.push(replacement, self.format_at(start));
+            last_byte = byte + query.len();
+            last_char = start + removed_chars;
+            count += 1;
+            if !all {
+                break;
+            }
+        }
+        if count > 0 {
+            updated.body.push_str(&self.body[last_byte..]);
+            updated
+                .formats
+                .extend_from_slice(&self.formats[last_char..]);
+            *self = updated;
+        }
+        count
+    }
+
     pub fn runs(&self) -> Vec<(&str, TextFormat)> {
         let mut runs = Vec::new();
         let mut start = 0;

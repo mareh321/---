@@ -1201,6 +1201,30 @@ struct ResizeDrag {
 struct RegionSearch {
     query: String,
     focused: bool,
+    mode: SheetSearchMode,
+    feedback: Option<String>,
+}
+
+#[derive(Default)]
+enum SheetSearchMode {
+    #[default]
+    Find,
+    Replace(String),
+    Page(usize),
+}
+
+enum SheetSearchAction {
+    Select(usize),
+    Replace(bool),
+    Page(f32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SheetPaste {
+    Auto,
+    Text,
+    Table,
+    Image,
 }
 
 struct MarqueeState {
@@ -1257,6 +1281,7 @@ struct Workbench {
     drag: Option<DragState>,
     resize_drag: Option<ResizeDrag>,
     region_search: Option<RegionSearch>,
+    jump_page: Option<f32>,
     marquee: Option<MarqueeState>,
     show_palette: bool,
     ribbon_expanded: bool,
@@ -1326,6 +1351,7 @@ impl Workbench {
             drag: None,
             resize_drag: None,
             region_search: None,
+            jump_page: None,
             marquee: None,
             show_palette: true,
             ribbon_expanded: false,
@@ -1424,6 +1450,7 @@ impl Workbench {
         self.marquee = None;
         self.resize_drag = None;
         self.region_search = None;
+        self.jump_page = None;
         self.error = None;
         self.file_stamp = self.document.path.as_deref().and_then(file_stamp);
         self.last_watch_check = Instant::now();
@@ -1617,18 +1644,23 @@ impl Workbench {
         }
     }
 
-    fn remove_selected(&mut self, cut: bool) {
+    fn copy_selection(&self) -> Calc<(Vec<editing::ClipboardRegion>, String)> {
+        let items = editing::copy_regions(&self.document.export()?, &self.selected_ids)?;
+        if items.len() != self.selected_ids.len() {
+            return Err("Не удалось скопировать все выбранные регионы".into());
+        }
+        let payload = editing::encode_region_clipboard(&items)?;
+        Ok((items, payload))
+    }
+
+    fn remove_selected(&mut self, cut: bool, ctx: &egui::Context) {
         if self.selected_ids.is_empty() {
             return;
         }
         let ids = self.selected_ids.clone();
         let cut_items = if cut {
-            match editing::copy_regions(&self.document.xml, &ids) {
-                Ok(items) if items.len() == ids.len() => Some(items),
-                Ok(_) => {
-                    self.error = Some("Не удалось скопировать все выбранные регионы".into());
-                    return;
-                }
+            match self.copy_selection() {
+                Ok(data) => Some(data),
                 Err(error) => {
                     self.error = Some(error);
                     return;
@@ -1646,8 +1678,9 @@ impl Workbench {
                 self.entry.clear();
                 self.details.clear();
                 self.error = None;
-                self.status = if let Some(items) = cut_items {
+                self.status = if let Some((items, payload)) = cut_items {
                     self.clipboard = items;
+                    ctx.copy_text(payload);
                     format!("Вырезано регионов: {}", ids.len())
                 } else {
                     format!("Удалено регионов: {}", ids.len())
@@ -1657,22 +1690,23 @@ impl Workbench {
         }
     }
 
-    fn copy_selected(&mut self) {
+    fn copy_selected(&mut self, ctx: &egui::Context) {
         if self.selected_ids.is_empty() {
             return;
         }
-        match editing::copy_regions(&self.document.xml, &self.selected_ids) {
-            Ok(items) if !items.is_empty() => {
+        match self.copy_selection() {
+            Ok((items, payload)) => {
                 let count = items.len();
                 self.clipboard = items;
+                ctx.copy_text(payload);
                 self.error = None;
                 self.status = format!("Скопировано регионов: {count}");
             }
-            Ok(_) => {}
             Err(error) => self.error = Some(error),
         }
     }
 
+    #[cfg(test)]
     fn paste_clipboard(&mut self) {
         if self.clipboard.is_empty() {
             return;
@@ -1691,22 +1725,163 @@ impl Workbench {
         if self.clipboard.is_empty() {
             return;
         }
-        let snap = self.document.snapshot();
+        let before = self.document.snapshot();
         match self
             .document
             .paste_regions(&self.clipboard, target.x, target.y)
         {
-            Ok(new_ids) => {
-                self.record_undo(snap);
-                let count = new_ids.len();
-                self.selected_ids = new_ids;
-                self.sync_selection_from_ids();
-                self.caret = None;
-                self.error = None;
-                self.status = format!("Вставлено регионов: {count}");
-            }
+            Ok(ids) => self.finish_region_paste(before, ids),
             Err(error) => self.error = Some(error),
         }
+    }
+
+    fn finish_region_paste(&mut self, before: SheetSnapshot, ids: Vec<String>) {
+        let count = ids.len();
+        self.record_undo(before);
+        self.selected_ids = ids;
+        self.sync_selection_from_ids();
+        self.caret = None;
+        self.error = None;
+        self.status = format!("Вставлено регионов: {count}");
+    }
+
+    fn insert_pasted_region(&mut self, at: Pos2, region: editing::NewRegion<'_>) -> Calc<()> {
+        let before = self.document.snapshot();
+        let index = self.document.insert(at, region)?;
+        self.finish_region_paste(
+            before,
+            vec![self.document.sheet.regions[index].source_id.clone()],
+        );
+        self.jump = Some(index);
+        Ok(())
+    }
+
+    fn paste_system_text(&mut self, text: &str, at: Pos2, mode: SheetPaste) -> Calc<()> {
+        if text.trim().is_empty() {
+            return Err("В буфере нет текста для вставки".into());
+        }
+        if mode == SheetPaste::Auto && text.lines().next() == Some(editing::REGION_CLIPBOARD_HEADER)
+        {
+            let regions = editing::decode_region_clipboard(text)?;
+            let before = self.document.snapshot();
+            let ids = self.document.paste_regions(&regions, at.x, at.y)?;
+            self.finish_region_paste(before, ids);
+            return Ok(());
+        }
+        let looks_tabular =
+            text.contains('\t') || (text.lines().count() > 1 && text.contains([',', ';']));
+        let table = if mode == SheetPaste::Table {
+            Some(data_io::parse_csv(text)?)
+        } else if mode == SheetPaste::Auto && looks_tabular {
+            data_io::parse_csv(text).ok()
+        } else {
+            None
+        };
+        if let Some(table) = table {
+            let name = std::iter::once("Data".to_owned())
+                .chain((2..).map(|number| format!("Data{number}")))
+                .find(|name| {
+                    !self
+                        .document
+                        .sheet
+                        .regions
+                        .iter()
+                        .any(|region| region.label == *name)
+                })
+                .expect("worksheet contains finitely many names");
+            let formula = table.to_formula(&name)?;
+            self.insert_pasted_region(at, editing::NewRegion::Formula(&formula))
+        } else {
+            self.insert_pasted_region(at, editing::NewRegion::Text(text))
+        }
+    }
+
+    fn paste_system_clipboard(&mut self, at: Pos2, mode: SheetPaste) {
+        let result = (|| {
+            let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+            if mode != SheetPaste::Image {
+                match clipboard.get_text() {
+                    Ok(text) if !text.trim().is_empty() => {
+                        return self.paste_system_text(&text, at, mode)
+                    }
+                    Err(error) if mode != SheetPaste::Auto => return Err(error.to_string()),
+                    _ => {}
+                }
+                if mode != SheetPaste::Auto {
+                    return Err("В буфере нет текста для вставки".into());
+                }
+            }
+            let image = clipboard.get_image().map_err(|error| error.to_string())?;
+            let spec = clipboard_image_spec(image)?;
+            self.insert_pasted_region(at, editing::NewRegion::Image(&spec))
+        })();
+        if let Err(error) = result {
+            self.error = Some(format!(
+                "Не удалось вставить из системного буфера · {error}"
+            ));
+        }
+    }
+
+    fn special_paste_menu(&mut self, ui: &mut egui::Ui, at: Pos2) {
+        for (label, mode) in [
+            ("Текст", SheetPaste::Text),
+            ("Таблица CSV/TSV", SheetPaste::Table),
+            ("Изображение", SheetPaste::Image),
+        ] {
+            if ui.button(label).clicked() {
+                self.paste_system_clipboard(at, mode);
+                ui.close();
+            }
+        }
+        if ui
+            .add_enabled(
+                !self.clipboard.is_empty(),
+                egui::Button::new("Регионы из буфера листа"),
+            )
+            .clicked()
+        {
+            self.paste_clipboard_at(at);
+            ui.close();
+        }
+    }
+
+    fn route_sheet_clipboard(&mut self, ctx: &egui::Context) -> bool {
+        let event = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .find(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)
+                    )
+                })
+                .cloned()
+        });
+        match event {
+            Some(egui::Event::Copy) => self.copy_selected(ctx),
+            Some(egui::Event::Cut) => self.remove_selected(true, ctx),
+            Some(egui::Event::Paste(text)) => {
+                let at = self.position_for_insert();
+                if let Err(error) = self.paste_system_text(&text, at, SheetPaste::Auto) {
+                    self.error = Some(error);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn select_all_regions(&mut self) {
+        self.selected_ids = self
+            .region_search_results("")
+            .into_iter()
+            .map(|index| self.document.sheet.regions[index].source_id.clone())
+            .collect();
+        if !self.selected_ids.is_empty() {
+            self.caret = None;
+        }
+        self.sync_selection_from_ids();
     }
 
     fn move_selected_to(&mut self, moves: &[(String, f32, f32)]) {
@@ -1857,21 +2032,133 @@ impl Workbench {
             .collect()
     }
 
+    fn replace_visible_text(&mut self, query: &str, replacement: &str, all: bool) -> Calc<usize> {
+        if query.is_empty() || query == replacement {
+            return Ok(0);
+        }
+        let mut xml = self.document.xml.clone();
+        let mut count = 0;
+        for index in self.region_search_results("") {
+            let region = &self.document.sheet.regions[index];
+            let Some(text) = region.text.as_deref().filter(|text| text.contains(query)) else {
+                continue;
+            };
+            if region.visual.graphical || region.is_page_break() || region.label == "Ссылка" {
+                continue;
+            }
+            if region.visual.rich_text.is_none() && region.visual.text_format.is_none() {
+                continue;
+            }
+            let limit = if all { usize::MAX } else { 1 };
+            let matches = text.match_indices(query).take(limit).count();
+            let retained = text.len() - matches * query.len();
+            if retained.saturating_add(matches.saturating_mul(replacement.len())) > 24_000 {
+                return Err("После замены текст региона превышает 24 000 байт".into());
+            }
+            let id = &region.source_id;
+            let style = editing::TextStyle::from_heading_level(region.visual.heading);
+            if let Some(mut rich) = region.visual.rich_text.clone() {
+                count += rich.replace_matches(query, replacement, all);
+                xml = editing::replace_rich_text_region(&xml, id, &rich, style)?;
+            } else {
+                count += matches;
+                xml = editing::replace_text_region(
+                    &xml,
+                    id,
+                    &text.replacen(query, replacement, limit),
+                    style,
+                )?;
+            }
+            if !all {
+                break;
+            }
+        }
+        if count > 0 {
+            let candidate = self.document.rebuild(&xml, None)?;
+            let before = self.document.snapshot();
+            self.document = candidate;
+            self.record_undo(before);
+            self.sync_selection_from_ids();
+            self.error = None;
+            self.status = format!("Заменено совпадений: {count}");
+        }
+        Ok(count)
+    }
+
+    fn open_sheet_search(&mut self, mode: SheetSearchMode) {
+        if self.insertion.is_none() {
+            self.region_search = Some(RegionSearch {
+                mode,
+                ..RegionSearch::default()
+            });
+        }
+    }
+
     fn region_search_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut search) = self.region_search.take() else {
             return;
         };
         let response = egui::Modal::new(egui::Id::new("find_region")).show(ctx, |ui| {
             ui.set_width(390.);
-            ui.heading("Найти регион");
+            if let SheetSearchMode::Page(number) = &mut search.mode {
+                ui.heading("Перейти на страницу");
+                let pages = report::compute_pages(
+                    &self.document.sheet,
+                    self.document.page_settings.page_height,
+                );
+                ui.add(egui::DragValue::new(number).range(1..=pages.len()));
+                return ui
+                    .button("Перейти")
+                    .clicked()
+                    .then(|| SheetSearchAction::Page(pages[*number - 1].top_y));
+            }
+            let replacing = matches!(search.mode, SheetSearchMode::Replace(_));
+            ui.heading(if replacing {
+                "Заменить текст"
+            } else {
+                "Найти регион"
+            });
             let field = ui.add(
                 TextEdit::singleline(&mut search.query)
-                    .hint_text("Формула, текст или #ID региона")
+                    .hint_text(if replacing {
+                        "Текст с учётом регистра"
+                    } else {
+                        "Формула, текст или #ID региона"
+                    })
                     .desired_width(f32::INFINITY),
             );
             if !search.focused {
                 field.request_focus();
                 search.focused = true;
+            }
+            if let SheetSearchMode::Replace(replacement) = &mut search.mode {
+                ui.add(
+                    TextEdit::singleline(replacement)
+                        .hint_text("Заменить на")
+                        .desired_width(f32::INFINITY),
+                );
+                let enabled = !search.query.is_empty();
+                let action = ui
+                    .horizontal(|ui| {
+                        if ui
+                            .add_enabled(enabled, egui::Button::new("Заменить первое"))
+                            .clicked()
+                        {
+                            Some(SheetSearchAction::Replace(false))
+                        } else if ui
+                            .add_enabled(enabled, egui::Button::new("Заменить все"))
+                            .clicked()
+                        {
+                            Some(SheetSearchAction::Replace(true))
+                        } else {
+                            None
+                        }
+                    })
+                    .inner;
+                if let Some(feedback) = &search.feedback {
+                    ui.label(feedback);
+                }
+                return action;
             }
             let results = self.region_search_results(&search.query);
             if results.is_empty() {
@@ -1913,14 +2200,32 @@ impl Workbench {
             {
                 target = results.first().copied();
             }
-            target
+            target.map(SheetSearchAction::Select)
         });
-        if let Some(index) = response.inner {
-            self.select(index);
-            self.jump = Some(index);
-            ctx.request_repaint();
-        } else if !response.should_close() {
-            self.region_search = Some(search);
+        match response.inner {
+            Some(SheetSearchAction::Select(index)) => {
+                self.select(index);
+                self.jump = Some(index);
+                ctx.request_repaint();
+            }
+            Some(SheetSearchAction::Page(top)) => {
+                self.jump = None;
+                self.jump_page = Some(top);
+                ctx.request_repaint();
+            }
+            Some(SheetSearchAction::Replace(all)) => {
+                if let SheetSearchMode::Replace(replacement) = &search.mode {
+                    search.feedback = Some(
+                        match self.replace_visible_text(&search.query, replacement, all) {
+                            Ok(count) => format!("Заменено совпадений: {count}"),
+                            Err(error) => error,
+                        },
+                    );
+                }
+                self.region_search = Some(search);
+            }
+            None if !response.should_close() => self.region_search = Some(search),
+            None => {}
         }
     }
 
@@ -2031,7 +2336,7 @@ impl Workbench {
                 .events
                 .iter()
                 .filter_map(|event| match event {
-                    egui::Event::Text(text) | egui::Event::Paste(text) => Some(text.as_str()),
+                    egui::Event::Text(text) => Some(text.as_str()),
                     _ => None,
                 })
                 .collect::<String>()
@@ -3945,7 +4250,31 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.region_search = Some(RegionSearch::default());
+                            self.open_sheet_search(SheetSearchMode::Find);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.insertion.is_none(),
+                                egui::Button::new("Заменить текст… (Ctrl+H)"),
+                            )
+                            .clicked()
+                        {
+                            self.open_sheet_search(SheetSearchMode::Replace(String::new()));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.insertion.is_none(),
+                                egui::Button::new("Перейти на страницу… (Ctrl+G)"),
+                            )
+                            .clicked()
+                        {
+                            self.open_sheet_search(SheetSearchMode::Page(1));
+                            ui.close();
+                        }
+                        if ui.button("Выделить все регионы (Ctrl+A)").clicked() {
+                            self.select_all_regions();
                             ui.close();
                         }
                         if ui
@@ -3955,7 +4284,7 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.remove_selected(true);
+                            self.remove_selected(true, ctx);
                             ui.close();
                         }
                         if ui
@@ -3965,18 +4294,27 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.copy_selected();
+                            self.copy_selected(ctx);
                             ui.close();
                         }
                         if ui
                             .add_enabled(
-                                !self.clipboard.is_empty(),
+                                self.insertion.is_none(),
                                 egui::Button::new("Вставить (Ctrl+V)"),
                             )
                             .clicked()
                         {
-                            self.paste_clipboard();
+                            self.paste_system_clipboard(
+                                self.position_for_insert(),
+                                SheetPaste::Auto,
+                            );
                             ui.close();
+                        }
+                        if self.insertion.is_none() {
+                            let at = self.position_for_insert();
+                            ui.menu_button("Специальная вставка", |ui| {
+                                self.special_paste_menu(ui, at)
+                            });
                         }
                         if ui
                             .add_enabled(
@@ -3985,7 +4323,7 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.remove_selected(false);
+                            self.remove_selected(false, ctx);
                             ui.close();
                         }
                         ui.separator();
@@ -4311,19 +4649,19 @@ impl Workbench {
                     ui.separator();
                     let selected = !self.selected_ids.is_empty();
                     if button(ui, Icon::Cut, "Вырезать регионы (Ctrl+X)", selected) {
-                        self.remove_selected(true);
+                        self.remove_selected(true, ctx);
                     }
                     if button(ui, Icon::Copy, "Копировать регионы (Ctrl+C)", selected)
                     {
-                        self.copy_selected();
+                        self.copy_selected(ctx);
                     }
                     if button(
                         ui,
                         Icon::Paste,
-                        "Вставить регионы (Ctrl+V)",
-                        !self.clipboard.is_empty(),
+                        "Вставить из системного буфера",
+                        ready && self.insertion.is_none(),
                     ) {
-                        self.paste_clipboard();
+                        self.paste_system_clipboard(self.position_for_insert(), SheetPaste::Auto);
                     }
                     ui.separator();
                     if button(
@@ -5213,7 +5551,6 @@ impl Workbench {
             .region_id
             .as_deref()
             .and_then(|id| self.document.by_id(id).ok());
-        let can_paste = !self.clipboard.is_empty();
         if ui
             .add_enabled(index.is_some(), egui::Button::new("Вырезать"))
             .clicked()
@@ -5221,7 +5558,7 @@ impl Workbench {
             ui.close();
             if let Some(index) = index {
                 self.select_for_menu(index);
-                self.remove_selected(true);
+                self.remove_selected(true, ui.ctx());
             }
             return;
         }
@@ -5232,18 +5569,18 @@ impl Workbench {
             ui.close();
             if let Some(index) = index {
                 self.select_for_menu(index);
-                self.copy_selected();
+                self.copy_selected(ui.ctx());
             }
             return;
         }
-        if ui
-            .add_enabled(can_paste, egui::Button::new("Вставить"))
-            .clicked()
-        {
+        if ui.button("Вставить").clicked() {
             ui.close();
-            self.paste_clipboard_at(menu.at);
+            self.paste_system_clipboard(menu.at, SheetPaste::Auto);
             return;
         }
+        ui.menu_button("Специальная вставка", |ui| {
+            self.special_paste_menu(ui, menu.at)
+        });
         ui.separator();
 
         let Some(index) = index else {
@@ -5335,7 +5672,7 @@ impl Workbench {
         {
             ui.close();
             self.select_for_menu(index);
-            self.remove_selected(false);
+            self.remove_selected(false, ui.ctx());
         }
     }
 
@@ -5354,6 +5691,13 @@ impl Workbench {
             ui.set_opacity(1.);
         }
         let (page, _) = ui.allocate_exact_size(self.paper_size(ui, zoom, viewport), Sense::hover());
+        if let Some(top) = self.jump_page.take() {
+            let y = page.top() + (top - self.document.origin.y + 26.) * zoom;
+            ui.scroll_to_rect(
+                Rect::from_min_size(Pos2::new(ui.clip_rect().left(), y), vec2(1., 1.)),
+                Some(Align::Min),
+            );
+        }
         let painter = ui.painter();
         painter.rect_filled(page, 0., PAPER);
         if self.show_grid {
@@ -6687,6 +7031,39 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
+fn clipboard_image_spec(data: arboard::ImageData<'_>) -> Calc<editing::ImageSpec> {
+    use image::ImageEncoder;
+
+    let (width, height) = (data.width, data.height);
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || data.bytes.len() != width * height * 4
+    {
+        return Err("Неверный размер изображения из буфера".into());
+    }
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &data.bytes,
+            width as u32,
+            height as u32,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|error| error.to_string())?;
+    if png.len() > 4 * 1024 * 1024 {
+        return Err("Размер изображения превышает 4 МБ".into());
+    }
+    Ok(editing::ImageSpec {
+        name: "Изображение из буфера".into(),
+        mime: "image/png".into(),
+        width: width as u32,
+        height: height as u32,
+        data_base64: editing::encode_base64(&png),
+    })
+}
+
 fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
@@ -6781,10 +7158,21 @@ impl eframe::App for Workbench {
             && self.area_dialog.is_none()
             && self.load.is_none();
         if no_modal {
-            if self.insertion.is_none()
-                && ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F))
-            {
-                self.region_search = Some(RegionSearch::default());
+            if let Some(mode) = ctx.input(|i| {
+                if !i.modifiers.ctrl || i.modifiers.shift {
+                    return None;
+                }
+                if i.key_pressed(Key::F) {
+                    Some(SheetSearchMode::Find)
+                } else if i.key_pressed(Key::H) {
+                    Some(SheetSearchMode::Replace(String::new()))
+                } else if i.key_pressed(Key::G) {
+                    Some(SheetSearchMode::Page(1))
+                } else {
+                    None
+                }
+            }) {
+                self.open_sheet_search(mode);
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K)) {
                 self.show_palette = true;
@@ -6818,21 +7206,23 @@ impl eframe::App for Workbench {
                 && !self.tool_search.is_blocking_sheet(ctx)
                 && !egui::Popup::is_id_open(ctx, self.sheet_menu_id())
             {
-                if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::Z)) {
+                if self.route_sheet_clipboard(ctx) {
+                    ctx.request_repaint();
+                } else if ctx
+                    .input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::A))
+                {
+                    self.select_all_regions();
+                } else if ctx
+                    .input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::Z))
+                {
                     self.undo();
                 } else if ctx.input(|i| {
                     i.modifiers.ctrl
                         && (i.key_pressed(Key::Y) || (i.modifiers.shift && i.key_pressed(Key::Z)))
                 }) {
                     self.redo();
-                } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::X)) {
-                    self.remove_selected(true);
-                } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::C)) {
-                    self.copy_selected();
-                } else if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::V)) {
-                    self.paste_clipboard();
                 } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                    self.remove_selected(false);
+                    self.remove_selected(false, ctx);
                 }
             }
             if !self.tool_search.is_blocking_sheet(ctx) && ctx.input(|i| i.key_pressed(Key::F2)) {
@@ -7859,7 +8249,7 @@ mod tests {
         assert_eq!(app.document.xml, before);
         assert!(app.undo_stack.is_empty());
 
-        app.copy_selected();
+        app.copy_selected(&ctx);
         tick(
             &mut app,
             vec![egui::Event::Key {
@@ -8048,6 +8438,166 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_events_transfer_selected_regions_to_another_workbench() {
+        let ctx = egui::Context::default();
+        let mut source = Workbench::new(&ctx, None).unwrap();
+        let input = source
+            .document
+            .insert(Pos2::new(30., 70.), editing::NewRegion::Formula("a := 2"))
+            .unwrap();
+        source.document.update_input(input, Some(9.)).unwrap();
+        let note = source
+            .document
+            .insert(
+                Pos2::new(150., 100.),
+                editing::NewRegion::Text("Отметка буфера"),
+            )
+            .unwrap();
+        let note_id = source.document.sheet.regions[note].source_id.clone();
+        let bold = TextFormat {
+            bold: true,
+            ..TextFormat::for_heading(0)
+        };
+        let xml = editing::format_text_region(&source.document.xml, &note_id, bold).unwrap();
+        source.document = source.document.rebuild(&xml, None).unwrap();
+        source.select(input);
+        source.toggle_select(note);
+        source
+            .document
+            .insert(
+                Pos2::new(30., 180.),
+                editing::NewRegion::Text("Не выбранный регион"),
+            )
+            .unwrap();
+
+        let output = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Copy],
+                ..Default::default()
+            },
+            |ctx| assert!(source.route_sheet_clipboard(ctx)),
+        );
+        let payload = output
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!payload.contains("Не выбранный регион"));
+
+        let other_ctx = egui::Context::default();
+        let mut target = Workbench::new(&other_ctx, None).unwrap();
+        target.caret = Some(Pos2::new(260., 180.));
+        let _ = other_ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Paste(payload)],
+                ..Default::default()
+            },
+            |ctx| assert!(target.route_sheet_clipboard(ctx)),
+        );
+        assert!(target.error.is_none(), "{:?}", target.error);
+        assert_eq!(target.document.sheet.regions.len(), 2);
+        assert_eq!(target.document.sheet.input_value(0), Some(9.));
+        let input = &target.document.sheet.regions[0].visual;
+        let note = &target.document.sheet.regions[1].visual;
+        assert_eq!((input.left, input.top), (260., 180.));
+        assert_eq!((note.left, note.top), (380., 210.));
+        assert_eq!(note.text_format, Some(bold));
+        target.undo();
+        assert!(target.document.sheet.regions.is_empty());
+    }
+
+    #[test]
+    fn replacing_visible_text_keeps_individual_styles_and_is_undoable() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let note = app
+            .document
+            .insert(Pos2::new(25., 15.), editing::NewRegion::Text("тест и тест"))
+            .unwrap();
+        let id = app.document.sheet.regions[note].source_id.clone();
+        let mut rich = StyledText::plain("тест и тест", TextFormat::for_heading(0));
+        rich.apply(0..4, |format| format.bold = true);
+        rich.apply(7..11, |format| format.italic = true);
+        let xml = editing::replace_rich_text_region(
+            &app.document.xml,
+            &id,
+            &rich,
+            editing::TextStyle::Normal,
+        )
+        .unwrap();
+        app.document = app.document.rebuild(&xml, None).unwrap();
+        app.document
+            .insert(Pos2::new(25., 200.), editing::NewRegion::Text("тест скрыт"))
+            .unwrap();
+        let area = app.document.insert_area("Скрытый", 150., 250.).unwrap();
+        app.document.toggle_area(&area).unwrap();
+        let before = app.document.xml.clone();
+        assert!(app
+            .replace_visible_text("тест", &"x".repeat(24_000), true)
+            .is_err());
+        assert_eq!(app.document.xml, before);
+        assert_eq!(
+            app.replace_visible_text("тест", "проверка", true).unwrap(),
+            2
+        );
+        let replaced = app.document.sheet.regions[note]
+            .visual
+            .rich_text
+            .as_ref()
+            .unwrap();
+        assert_eq!(replaced.body, "проверка и проверка");
+        assert!(replaced.format_at(0).bold);
+        assert!(replaced.format_at(11).italic);
+        assert_eq!(
+            app.document.sheet.regions[1].text.as_deref(),
+            Some("тест скрыт")
+        );
+        app.undo();
+        assert_eq!(app.document.xml, before);
+    }
+
+    #[test]
+    fn special_paste_preserves_text_tables_and_transparent_images() {
+        use std::borrow::Cow;
+
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let data = "11,12\n21,22";
+        app.paste_system_text(data, Pos2::new(20., 10.), SheetPaste::Text)
+            .unwrap();
+        app.paste_system_text(data, Pos2::new(20., 100.), SheetPaste::Table)
+            .unwrap();
+        assert_eq!(app.document.sheet.regions[0].text.as_deref(), Some(data));
+        assert_eq!(
+            app.document.sheet.region_real_matrix(1),
+            Some((2, 2, vec![11., 12., 21., 22.]))
+        );
+        assert!(app
+            .paste_system_text("x,y", Pos2::new(20., 180.), SheetPaste::Table)
+            .is_err());
+
+        let pixels = vec![240, 25, 50, 255, 10, 40, 80, 52];
+        let spec = clipboard_image_spec(arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: Cow::Borrowed(&pixels),
+        })
+        .unwrap();
+        app.insert_pasted_region(Pos2::new(20., 200.), editing::NewRegion::Image(&spec))
+            .unwrap();
+        let saved = app.document.export().unwrap();
+        let reopened = Worksheet::load(&saved, "Копия".into(), None).unwrap();
+        let image = &reopened.images[&2];
+        assert_eq!((image.width, image.height), (2, 1));
+        let png = editing::decode_base64(&image.data_base64).unwrap();
+        assert_eq!(decode_png_rgba(&png), Some((2, 1, pixels)));
+    }
+
+    #[test]
     fn aligning_a_group_updates_positions_and_undo_restores_them() {
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
@@ -8077,11 +8627,11 @@ mod tests {
             .insert(Pos2::new(12., 20.), editing::NewRegion::Formula("x := 10"))
             .unwrap();
         app.select(idx);
-        app.copy_selected();
+        app.copy_selected(&ctx);
         app.paste_clipboard();
         assert_eq!(app.document.sheet.regions.len(), 2);
 
-        app.remove_selected(false);
+        app.remove_selected(false, &ctx);
         assert_eq!(app.document.sheet.regions.len(), 1);
 
         app.undo();
@@ -8877,7 +9427,7 @@ mod tests {
             .insert(Pos2::new(12., 12.), editing::NewRegion::Formula("x := 2"))
             .unwrap();
         app.select(index);
-        app.remove_selected(true);
+        app.remove_selected(true, &ctx);
         assert!(app.document.sheet.regions.is_empty());
         assert_eq!(app.clipboard.len(), 1);
 
