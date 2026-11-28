@@ -1148,6 +1148,61 @@ struct DragState {
     moved: bool,
 }
 
+impl DragState {
+    fn update(&mut self, pointer: Pos2, zoom: f32) {
+        let requested = (pointer - self.start_pointer) / zoom;
+        self.moved |= requested.length() > 2.;
+        let (min, max) = self.origins.iter().fold(
+            (
+                egui::Vec2::splat(f32::NEG_INFINITY),
+                egui::Vec2::splat(f32::INFINITY),
+            ),
+            |(min, max), (_, left, top)| {
+                let from = vec2(*left, *top);
+                (
+                    min.max(-from),
+                    max.min(egui::Vec2::splat(editing::MAX_REGION_COORDINATE) - from),
+                )
+            },
+        );
+        let axis = |requested: f32, lower: f32, upper: f32| {
+            if requested == 0. || lower > upper {
+                0.
+            } else {
+                requested.clamp(lower, upper)
+            }
+        };
+        self.delta_sheet = vec2(
+            axis(requested.x, min.x, max.x),
+            axis(requested.y, min.y, max.y),
+        );
+    }
+
+    fn destinations(self) -> Vec<(String, f32, f32)> {
+        if !self.moved || self.delta_sheet == egui::Vec2::ZERO {
+            return Vec::new();
+        }
+        self.origins
+            .into_iter()
+            .map(|(id, left, top)| (id, left + self.delta_sheet.x, top + self.delta_sheet.y))
+            .collect()
+    }
+}
+
+const SHEET_ROW_HEIGHT: f32 = 30.;
+
+struct ResizeDrag {
+    id: String,
+    start_size: egui::Vec2,
+    start_pointer: Pos2,
+}
+
+#[derive(Default)]
+struct RegionSearch {
+    query: String,
+    focused: bool,
+}
+
 struct MarqueeState {
     start: Pos2,
     current: Pos2,
@@ -1200,6 +1255,8 @@ struct Workbench {
     redo_stack: Vec<SheetSnapshot>,
     clipboard: Vec<editing::ClipboardRegion>,
     drag: Option<DragState>,
+    resize_drag: Option<ResizeDrag>,
+    region_search: Option<RegionSearch>,
     marquee: Option<MarqueeState>,
     show_palette: bool,
     ribbon_expanded: bool,
@@ -1267,6 +1324,8 @@ impl Workbench {
             redo_stack: Vec::new(),
             clipboard: Vec::new(),
             drag: None,
+            resize_drag: None,
+            region_search: None,
             marquee: None,
             show_palette: true,
             ribbon_expanded: false,
@@ -1363,6 +1422,8 @@ impl Workbench {
         self.redo_stack.clear();
         self.drag = None;
         self.marquee = None;
+        self.resize_drag = None;
+        self.region_search = None;
         self.error = None;
         self.file_stamp = self.document.path.as_deref().and_then(file_stamp);
         self.last_watch_check = Instant::now();
@@ -1661,6 +1722,205 @@ impl Workbench {
                 self.status = format!("Перемещено регионов: {}", moves.len());
             }
             Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn shift_sheet_row(&mut self, top: f32, insert: bool) {
+        let change = editing::shift_sheet_rows(&self.document.xml, top, SHEET_ROW_HEIGHT, insert)
+            .and_then(|xml| {
+                if xml == self.document.xml {
+                    return Ok(None);
+                }
+                self.document.rebuild(&xml, None).map(Some)
+            });
+        match change {
+            Ok(Some(candidate)) => {
+                let before = self.document.snapshot();
+                self.document = candidate;
+                self.record_undo(before);
+                self.sync_selection_from_ids();
+                self.error = None;
+                self.status = if insert {
+                    "Добавлена строка листа"
+                } else {
+                    "Удалена пустая строка"
+                }
+                .into();
+            }
+            Ok(None) => {
+                self.error = None;
+                self.status = "Ниже строки нет регионов или границ областей".into();
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn separate_selected_overlaps(&mut self) {
+        if self.selected_ids.len() < 2 {
+            return;
+        }
+        const GAP: f32 = 8.;
+        let (mut moving, mut occupied): (Vec<_>, Vec<_>) = self
+            .document
+            .sheet
+            .regions
+            .iter()
+            .filter(|region| !region.imported && !region.is_page_break())
+            .map(|region| {
+                let v = &region.visual;
+                let rect =
+                    Rect::from_min_size(Pos2::new(v.left, v.top), vec2(v.width, v.height.max(23.)));
+                (&region.source_id, rect)
+            })
+            .partition(|(id, _)| self.selected_ids.contains(id));
+        moving.sort_by(|(_, a), (_, b)| {
+            a.top()
+                .total_cmp(&b.top())
+                .then_with(|| a.left().total_cmp(&b.left()))
+        });
+        let mut moves = Vec::new();
+        for (id, original) in moving {
+            let mut rect = original;
+            loop {
+                let next = occupied
+                    .iter()
+                    .map(|(_, rect)| rect)
+                    .filter(|other| other.intersect(rect).is_positive())
+                    .map(|other| other.bottom() + GAP)
+                    .max_by(f32::total_cmp);
+                let Some(top) = next else { break };
+                if top > editing::MAX_REGION_COORDINATE {
+                    self.error = Some("Недостаточно места ниже выделенных регионов".into());
+                    return;
+                }
+                rect = rect.translate(vec2(0., top - rect.top()));
+            }
+            if rect != original {
+                moves.push((id.clone(), rect.left(), rect.top()));
+            }
+            occupied.push((id, rect));
+        }
+        if moves.is_empty() {
+            self.error = None;
+            self.status = "Выделенные регионы не перекрываются".into();
+        } else {
+            self.move_selected_to(&moves);
+        }
+    }
+
+    fn resize_selected_region(&mut self, id: &str, size: egui::Vec2) {
+        let changed = editing::resize_region(&self.document.xml, id, size.x, size.y)
+            .and_then(|xml| self.document.rebuild(&xml, None));
+        match changed {
+            Ok(candidate) => {
+                let before = self.document.snapshot();
+                self.document = candidate;
+                self.record_undo(before);
+                self.sync_selection_from_ids();
+                self.error = None;
+                self.status = "Размер региона изменён".into();
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn region_search_results(&self, query: &str) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        self.document
+            .sheet
+            .regions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, region)| {
+                let top = region.visual.top;
+                let hidden = self
+                    .document
+                    .areas
+                    .iter()
+                    .any(|area| area.collapsed && top >= area.top && top <= area.bottom);
+                if region.imported || hidden {
+                    return None;
+                }
+                let matches = if let Some(id) = query.strip_prefix('#') {
+                    region.source_id.eq_ignore_ascii_case(id.trim())
+                } else {
+                    query.is_empty()
+                        || region.label.to_lowercase().contains(&query)
+                        || region.visual.formula.to_lowercase().contains(&query)
+                        || region
+                            .text
+                            .as_ref()
+                            .is_some_and(|text| text.to_lowercase().contains(&query))
+                };
+                matches.then_some(index)
+            })
+            .collect()
+    }
+
+    fn region_search_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut search) = self.region_search.take() else {
+            return;
+        };
+        let response = egui::Modal::new(egui::Id::new("find_region")).show(ctx, |ui| {
+            ui.set_width(390.);
+            ui.heading("Найти регион");
+            let field = ui.add(
+                TextEdit::singleline(&mut search.query)
+                    .hint_text("Формула, текст или #ID региона")
+                    .desired_width(f32::INFINITY),
+            );
+            if !search.focused {
+                field.request_focus();
+                search.focused = true;
+            }
+            let results = self.region_search_results(&search.query);
+            if results.is_empty() {
+                ui.label("Совпадений среди видимых регионов нет");
+            }
+            let mut target = None;
+            egui::ScrollArea::vertical().max_height(260.).show_rows(
+                ui,
+                24.,
+                results.len(),
+                |ui, rows| {
+                    for row in rows {
+                        let index = results[row];
+                        let region = &self.document.sheet.regions[index];
+                        let preview = region
+                            .text
+                            .as_deref()
+                            .filter(|text| !text.trim().is_empty())
+                            .or_else(|| {
+                                (!region.visual.formula.is_empty())
+                                    .then_some(region.visual.formula.as_str())
+                            })
+                            .unwrap_or(&region.label);
+                        let preview = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if ui
+                            .add(
+                                egui::Button::new(format!("#{}  {preview}", region.source_id))
+                                    .truncate(),
+                            )
+                            .clicked()
+                        {
+                            target = Some(index);
+                        }
+                    }
+                },
+            );
+            if (field.has_focus() || field.lost_focus())
+                && ui.input(|input| input.key_pressed(Key::Enter))
+            {
+                target = results.first().copied();
+            }
+            target
+        });
+        if let Some(index) = response.inner {
+            self.select(index);
+            self.jump = Some(index);
+            ctx.request_repaint();
+        } else if !response.should_close() {
+            self.region_search = Some(search);
         }
     }
 
@@ -3680,6 +3940,16 @@ impl Workbench {
                         ui.separator();
                         if ui
                             .add_enabled(
+                                self.insertion.is_none(),
+                                egui::Button::new("Найти регион… (Ctrl+F)"),
+                            )
+                            .clicked()
+                        {
+                            self.region_search = Some(RegionSearch::default());
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
                                 !self.selected_ids.is_empty(),
                                 egui::Button::new("Вырезать (Ctrl+X)"),
                             )
@@ -4775,6 +5045,75 @@ impl Workbench {
         position.max(Pos2::ZERO)
     }
 
+    fn resize_handle(&mut self, ui: &mut egui::Ui, zoom: f32, regions: &[(usize, Rect)]) -> bool {
+        let target = self
+            .selected
+            .filter(|_| self.selected_ids.len() == 1 && self.insertion.is_none())
+            .and_then(|index| regions.iter().find(|(i, _)| *i == index).copied());
+        let Some((index, rect)) = target else {
+            self.resize_drag = None;
+            return false;
+        };
+        let region = &self.document.sheet.regions[index];
+        let plot =
+            self.document.plots.contains_key(&index) || self.document.plots3d.contains_key(&index);
+        let text = region.text.is_some()
+            && !region.visual.graphical
+            && !region.is_page_break()
+            && region.label != "Ссылка";
+        if !plot && !text && !self.document.images.contains_key(&index) {
+            self.resize_drag = None;
+            return false;
+        }
+        let id = region.source_id.clone();
+        let min_width = if region.text.is_some() { 80. } else { 240. };
+        let min_size = vec2(min_width, if plot { 120. } else { 23. });
+        let handle = Rect::from_center_size(rect.right_bottom() - vec2(5., 5.), vec2(12., 12.));
+        let response = ui
+            .interact(
+                handle,
+                egui::Id::new(("resize_region", self.generation, &id)),
+                Sense::drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeNwSe)
+            .on_hover_text("Изменить размер региона");
+        ui.painter().rect_filled(handle.shrink(2.), 2., ACCENT);
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(start_pointer) = ui.input(|input| input.pointer.press_origin()) {
+                self.resize_drag = Some(ResizeDrag {
+                    id: id.clone(),
+                    start_size: rect.size() / zoom,
+                    start_pointer,
+                });
+            }
+        }
+        let Some(drag) = self.resize_drag.as_ref().filter(|drag| drag.id == id) else {
+            return false;
+        };
+        let pointer = ui
+            .input(|input| input.pointer.latest_pos())
+            .unwrap_or(drag.start_pointer);
+        let delta = (pointer - drag.start_pointer) / zoom;
+        let size = (drag.start_size + delta)
+            .max(min_size)
+            .min(egui::Vec2::splat(editing::MAX_REGION_COORDINATE));
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+        ui.painter().rect_stroke(
+            Rect::from_min_size(rect.min, size * zoom),
+            2.,
+            Stroke::new(1_f32, ACCENT),
+            StrokeKind::Inside,
+        );
+        if !ui.input(|input| input.pointer.primary_down()) {
+            if delta.length() >= 1. && size != drag.start_size {
+                self.resize_selected_region(&id, size);
+            }
+            self.resize_drag = None;
+            ui.ctx().request_repaint();
+        }
+        true
+    }
+
     fn sheet_menu_id(&self) -> egui::Id {
         egui::Id::new(("sheet_context_menu", self.generation))
     }
@@ -4792,6 +5131,7 @@ impl Workbench {
             || self.load.is_some()
             || self.editor.is_some()
             || self.table_editor.is_some()
+            || self.region_search.is_some()
             || self.page_dialog.is_some()
             || self.area_dialog.is_some()
             || self.animation.is_some()
@@ -4910,6 +5250,15 @@ impl Workbench {
             ui.menu_button("Вставить регион", |ui| {
                 self.insert_region_menu(ui, Some(menu.at))
             });
+            if ui.button("Вставить пустую строку").clicked() {
+                ui.close();
+                self.shift_sheet_row(menu.at.y, true);
+                return;
+            }
+            if ui.button("Удалить пустую строку").clicked() {
+                ui.close();
+                self.shift_sheet_row(menu.at.y, false);
+            }
             return;
         };
         let group = self.is_selected_index(index) && self.selected_ids.len() > 1;
@@ -4924,6 +5273,11 @@ impl Workbench {
                     self.align_selected(false);
                 }
             });
+            if ui.button("Раздвинуть перекрытия вниз").clicked() {
+                ui.close();
+                self.separate_selected_overlaps();
+                return;
+            }
         } else if self.document.plots.contains_key(&index) {
             if ui.button("Формат…").clicked() {
                 ui.close();
@@ -5055,11 +5409,7 @@ impl Workbench {
         }
         if let Some(drag) = &mut self.drag {
             if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
-                let delta = (pos - drag.start_pointer) / zoom;
-                if delta.length() > 2.0 {
-                    drag.moved = true;
-                }
-                drag.delta_sheet = delta;
+                drag.update(pos, zoom);
             }
         }
         let mut next: Option<(usize, bool)> = None;
@@ -5725,7 +6075,11 @@ impl Workbench {
                 next = Some((index, ctrl_held));
             }
         }
-        if let Some((index, start_pos)) = drag_start {
+        let resizing = !zoom_selecting && self.resize_handle(ui, zoom, &screen_rects);
+        if resizing {
+            self.drag = None;
+        }
+        if let Some((index, start_pos)) = drag_start.filter(|_| !resizing) {
             if !self.is_selected_index(index) {
                 self.select(index);
             }
@@ -5738,34 +6092,27 @@ impl Workbench {
                     Some((id.clone(), v.left, v.top))
                 })
                 .collect();
-            self.drag = Some(DragState {
+            let mut drag = DragState {
                 ids: self.selected_ids.clone(),
                 origins,
-                start_pointer: start_pos,
+                start_pointer: ui.input(|i| i.pointer.press_origin()).unwrap_or(start_pos),
                 delta_sheet: egui::Vec2::ZERO,
                 moved: false,
-            });
+            };
+            drag.update(start_pos, zoom);
+            self.drag = Some(drag);
         }
         if self.drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             if let Some(drag) = self.drag.take() {
-                if drag.moved {
-                    let moves: Vec<_> = drag
-                        .origins
-                        .into_iter()
-                        .map(|(id, left, top)| {
-                            (
-                                id,
-                                (left + drag.delta_sheet.x).max(0.),
-                                (top + drag.delta_sheet.y).max(0.),
-                            )
-                        })
-                        .collect();
+                let moves = drag.destinations();
+                if !moves.is_empty() {
                     self.move_selected_to(&moves);
                     ui.ctx().request_repaint();
                 }
             }
         }
         if self.drag.is_none()
+            && !resizing
             && self.insertion.is_none()
             && sheet_response.drag_started_by(egui::PointerButton::Primary)
         {
@@ -5819,7 +6166,11 @@ impl Workbench {
                 }
             }
             ui.ctx().request_repaint();
-        } else if self.insertion.is_none() && self.drag.is_none() && sheet_response.clicked() {
+        } else if !resizing
+            && self.insertion.is_none()
+            && self.drag.is_none()
+            && sheet_response.clicked()
+        {
             if let Some(click) = sheet_response.interact_pointer_pos() {
                 self.caret = Some(self.sheet_position(page, zoom, click));
                 self.selected = None;
@@ -6425,10 +6776,16 @@ impl eframe::App for Workbench {
         let no_modal = self.pending.is_none()
             && self.editor.is_none()
             && self.table_editor.is_none()
+            && self.region_search.is_none()
             && self.page_dialog.is_none()
             && self.area_dialog.is_none()
             && self.load.is_none();
         if no_modal {
+            if self.insertion.is_none()
+                && ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::F))
+            {
+                self.region_search = Some(RegionSearch::default());
+            }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K)) {
                 self.show_palette = true;
                 self.tool_search.request_focus(ctx);
@@ -6451,7 +6808,10 @@ impl eframe::App for Workbench {
         self.toolbar(ctx);
         self.format_bar(ctx);
         self.tool_ribbon_panel(ctx);
-        if no_modal && !self.chart_zoom.as_ref().is_some_and(|zoom| zoom.selecting) {
+        if no_modal
+            && self.region_search.is_none()
+            && !self.chart_zoom.as_ref().is_some_and(|zoom| zoom.selecting)
+        {
             self.route_sheet_typing(ctx);
             if self.insertion.is_none()
                 && !ctx.wants_keyboard_input()
@@ -6512,6 +6872,7 @@ impl eframe::App for Workbench {
                 self.pending = None;
             }
         } else {
+            self.region_search_dialog(ctx);
             self.formula_dialog(ctx);
             self.table_dialog(ctx);
             self.page_setup_dialog(ctx);
@@ -7522,6 +7883,168 @@ mod tests {
         assert!((pasted.top - menu.at.y).abs() <= 0.1);
         app.undo();
         assert_eq!(app.document.xml, before);
+    }
+
+    #[test]
+    fn sheet_rows_preserve_area_membership_and_reject_cutting_regions() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let input = app
+            .document
+            .insert(Pos2::new(12., 20.), editing::NewRegion::Formula("a := 2"))
+            .unwrap();
+        let input_id = app.document.sheet.regions[input].source_id.clone();
+        let dependent = app
+            .document
+            .insert(Pos2::new(12., 120.), editing::NewRegion::Formula("a + 5 ="))
+            .unwrap();
+        let dependent_id = app.document.sheet.regions[dependent].source_id.clone();
+        app.document.insert_area("Расчёт", 105., 200.).unwrap();
+        app.document
+            .update_input(app.document.by_id(&input_id).unwrap(), Some(9.))
+            .unwrap();
+
+        let original = app.document.xml.clone();
+        app.shift_sheet_row(22., true);
+        assert!(app.error.is_some());
+        app.shift_sheet_row(115., false);
+        assert!(app.error.is_some());
+        assert_eq!(app.document.xml, original);
+        assert!(app.undo_stack.is_empty());
+
+        app.shift_sheet_row(60., true);
+        let shifted = app.document.by_id(&dependent_id).unwrap();
+        assert_eq!(app.document.sheet.regions[shifted].visual.top, 150.);
+        assert_eq!(app.document.sheet.display(shifted).unwrap(), "14");
+        assert_eq!(
+            (app.document.areas[0].top, app.document.areas[0].bottom),
+            (135., 230.)
+        );
+        let saved = app.document.export().unwrap();
+        let reopened = Worksheet::load(&saved, "Копия".into(), None).unwrap();
+        assert_eq!(
+            reopened.sheet.regions[reopened.by_id(&dependent_id).unwrap()]
+                .visual
+                .top,
+            150.
+        );
+        assert_eq!(reopened.areas[0].top, 135.);
+
+        app.shift_sheet_row(60., false);
+        assert_eq!(app.document.xml, original);
+        app.undo();
+        assert_eq!(
+            app.document.sheet.regions[app.document.by_id(&dependent_id).unwrap()]
+                .visual
+                .top,
+            150.
+        );
+        app.undo();
+        assert_eq!(app.document.xml, original);
+    }
+
+    #[test]
+    fn group_drag_clamps_one_delta_and_overlaps_get_a_single_undo_step() {
+        let mut drag = DragState {
+            ids: vec!["left".into(), "right".into()],
+            origins: vec![("left".into(), 10., 20.), ("right".into(), 60., 35.)],
+            start_pointer: Pos2::new(200., 200.),
+            delta_sheet: egui::Vec2::ZERO,
+            moved: false,
+        };
+        drag.update(Pos2::new(140., 150.), 2.);
+        assert_eq!(
+            drag.destinations(),
+            vec![("left".into(), 0., 0.), ("right".into(), 50., 15.)]
+        );
+
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (y, text) in [(15., "Первый"), (18., "Второй"), (46., "Препятствие")]
+        {
+            app.document
+                .insert(Pos2::new(12., y), editing::NewRegion::Text(text))
+                .unwrap();
+        }
+        let original = app.document.xml.clone();
+        app.select(0);
+        app.toggle_select(1);
+        app.separate_selected_overlaps();
+        let regions = &app.document.sheet.regions;
+        assert_eq!(regions[0].text.as_deref(), Some("Первый"));
+        assert_eq!(regions[1].text.as_deref(), Some("Препятствие"));
+        assert_eq!(regions[1].visual.top, 46.);
+        assert_eq!(regions[2].text.as_deref(), Some("Второй"));
+        assert!(regions[2].visual.top >= 46. + regions[1].visual.height);
+        assert_eq!(app.undo_stack.len(), 1);
+        app.undo();
+        assert_eq!(app.document.xml, original);
+    }
+
+    #[test]
+    fn region_search_and_resize_use_the_saved_geometry() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let note = app
+            .document
+            .insert(
+                Pos2::new(40., 90.),
+                editing::NewRegion::Text("Контрольная отметка"),
+            )
+            .unwrap();
+        app.document
+            .insert(Pos2::new(40., 180.), editing::NewRegion::Formula("a := 5"))
+            .unwrap();
+        let id = app.document.sheet.regions[note].source_id.clone();
+        assert_eq!(app.region_search_results("ОТМЕТКА"), vec![note]);
+        assert_eq!(app.region_search_results(&format!("#{id}")), vec![note]);
+        assert!(app.region_search_results("нет совпадений").is_empty());
+
+        app.select(note);
+        let rect = Rect::from_min_size(Pos2::new(20., 30.), app.document.rects[note].size());
+        let tick = |app: &mut Workbench, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.resize_handle(ui, 1., &[(note, rect)]);
+                    });
+                },
+            );
+        };
+        let start = rect.right_bottom() - vec2(5., 5.);
+        let end = start + vec2(35., 28.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        tick(&mut app, vec![]);
+        tick(
+            &mut app,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        tick(&mut app, vec![egui::Event::PointerMoved(end)]);
+        tick(&mut app, vec![button(end, false)]);
+        let visual = &app.document.sheet.regions[note].visual;
+        assert_eq!((visual.left, visual.top), (40., 90.));
+        assert_eq!(
+            vec2(visual.width, visual.height),
+            rect.size() + vec2(35., 28.)
+        );
+        let saved = app.document.export().unwrap();
+        let reopened = Worksheet::load(&saved, "Копия".into(), None).unwrap();
+        assert_eq!(
+            reopened.rects[reopened.by_id(&id).unwrap()].size(),
+            rect.size() + vec2(35., 28.)
+        );
+        app.undo();
+        assert_eq!(app.document.rects[note].size(), rect.size());
     }
 
     #[test]

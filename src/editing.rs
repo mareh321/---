@@ -3004,6 +3004,8 @@ fn parse_coord(node: Xml<'_, '_>, key: &str) -> Option<f32> {
         .filter(|n| n.is_finite())
 }
 
+pub const MAX_REGION_COORDINATE: f32 = 1_000_000.;
+
 pub fn move_regions(xml: &str, moves: &[(String, f32, f32)]) -> Calc<String> {
     if moves.is_empty() {
         return Ok(xml.into());
@@ -3013,10 +3015,7 @@ pub fn move_regions(xml: &str, moves: &[(String, f32, f32)]) -> Calc<String> {
         if !(left.is_finite() && top.is_finite()) {
             return Err("неверная позиция на листе".into());
         }
-        targets.insert(
-            id.as_str(),
-            (left.clamp(0., 1_000_000.), top.clamp(0., 1_000_000.)),
-        );
+        targets.insert(id.as_str(), (*left, *top));
     }
     let doc = document(xml)?;
     let container = elements(doc.root_element())
@@ -3035,6 +3034,13 @@ pub fn move_regions(xml: &str, moves: &[(String, f32, f32)]) -> Calc<String> {
         let open_end = find_open_tag_end(region_xml).ok_or("некорректный тег region")?;
         let old_left = parse_coord(node, "left").unwrap_or(0.);
         let old_top = parse_coord(node, "top").unwrap_or(0.);
+        let clamp_changed = |next: f32, old: f32| {
+            if next == old {
+                old
+            } else {
+                next.clamp(0., MAX_REGION_COORDINATE)
+            }
+        };
         let old_align_x = parse_coord(node, "align-x");
         let old_align_y = parse_coord(node, "align-y");
         let updated = rewrite_region_open_tag(
@@ -3044,17 +3050,107 @@ pub fn move_regions(xml: &str, moves: &[(String, f32, f32)]) -> Calc<String> {
             old_top,
             old_align_x,
             old_align_y,
-            new_left,
-            new_top,
+            clamp_changed(new_left, old_left),
+            clamp_changed(new_top, old_top),
         )?;
         edits.push((range.start..range.start + open_end, updated));
     }
     patch(xml, edits)
 }
 
+pub fn shift_sheet_rows(xml: &str, top: f32, height: f32, insert: bool) -> Calc<String> {
+    let bottom = top + height;
+    if !top.is_finite() || top < 0. || !bottom.is_finite() || bottom <= top {
+        return Err("неверные границы строки листа".into());
+    }
+    let doc = document(xml)?;
+    let root = doc.root_element();
+    let regions = elements(root)
+        .find(|&node| named(node, WS, "regions"))
+        .ok_or("лист без блока regions")?;
+    let limit = if insert { top } else { bottom };
+    let delta = if insert { height } else { -height };
+    let mut edits = Vec::new();
+    for node in elements(regions).filter(|&node| named(node, WS, "region")) {
+        let old_top = parse_coord(node, "top").unwrap_or(0.);
+        let old_bottom = old_top + parse_coord(node, "height").unwrap_or(26.).max(23.);
+        if old_top < limit && old_bottom > top {
+            return Err(if insert {
+                "Проведите строку между регионами"
+            } else {
+                "В удаляемой полосе есть регион"
+            }
+            .into());
+        }
+        if old_top < limit {
+            continue;
+        }
+        let new_top = old_top + delta;
+        if !new_top.is_finite() || new_top > 2_000_000. {
+            return Err("регион выйдет за границу листа".into());
+        }
+        let range = node.range();
+        let end =
+            range.start + find_open_tag_end(&xml[range.clone()]).ok_or("неверный тег региона")?;
+        let opening = set_xml_attr(&xml[range.start..end], "top", &new_top.to_string());
+        let opening = if let Some(align_y) = parse_coord(node, "align-y") {
+            set_xml_attr(&opening, "align-y", &(align_y + delta).to_string())
+        } else {
+            opening
+        };
+        edits.push((range.start..end, opening));
+    }
+    if let Some(data) = elements(root).find(|&node| named(node, WS, "pointReleaseData")) {
+        let remove_band = |y: f32| {
+            if y >= bottom {
+                y - height
+            } else if y > top {
+                top
+            } else {
+                y
+            }
+        };
+        for node in elements(data).filter(|&node| named(node, LIST_NS, "area")) {
+            let start = parse_coord(node, "top").unwrap_or(0.);
+            let end = parse_coord(node, "bottom")
+                .unwrap_or(start + 120.)
+                .max(start + 20.);
+            let (new_start, new_end) = if insert {
+                (
+                    start + if start >= top { height } else { 0. },
+                    end + if end > top { height } else { 0. },
+                )
+            } else {
+                (remove_band(start), remove_band(end))
+            };
+            if (new_start, new_end) == (start, end) {
+                continue;
+            }
+            if new_end - new_start < 20. || !new_end.is_finite() || new_end > 2_000_000. {
+                return Err("Измените строку так, чтобы сохранить границы области".into());
+            }
+            let range = node.range();
+            let end = range.start
+                + find_open_tag_end(&xml[range.clone()]).ok_or("неверный тег области")?;
+            let opening = set_xml_attr(&xml[range.start..end], "top", &new_start.to_string());
+            let opening = set_xml_attr(&opening, "bottom", &new_end.to_string());
+            edits.push((range.start..end, opening));
+        }
+    }
+    patch(xml, edits)
+}
+
 pub fn grow_formula_region(xml: &str, id: &str, width: f32, height: f32) -> Calc<String> {
-    if !width.is_finite() || !height.is_finite() {
-        return Err("неверный размер формулы".into());
+    set_region_size(xml, id, width, height, true)
+}
+
+pub fn resize_region(xml: &str, id: &str, width: f32, height: f32) -> Calc<String> {
+    set_region_size(xml, id, width, height, false)
+}
+
+fn set_region_size(xml: &str, id: &str, width: f32, height: f32, grow: bool) -> Calc<String> {
+    if !width.is_finite() || !height.is_finite() || (!grow && (width <= 0. || height <= 0.)) {
+        return Err("неверный размер региона".into());
     }
     let doc = document(xml)?;
     let region = elements(doc.root_element())
@@ -3063,11 +3159,16 @@ pub fn grow_formula_region(xml: &str, id: &str, width: f32, height: f32) -> Calc
             elements(container)
                 .find(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(id))
         })
-        .ok_or("не найдена формула на листе")?;
-    let width = width.ceil().max(parse_coord(region, "width").unwrap_or(0.));
-    let height = height
-        .ceil()
-        .max(parse_coord(region, "height").unwrap_or(0.));
+        .ok_or("не найден регион на листе")?;
+    let dimension = |name, size: f32| {
+        if grow {
+            size.ceil().max(parse_coord(region, name).unwrap_or(0.))
+        } else {
+            size.ceil()
+        }
+    };
+    let width = dimension("width", width);
+    let height = dimension("height", height);
     let range = region.range();
     let end = range.start + find_open_tag_end(&xml[range.clone()]).ok_or("неверный тег региона")?;
     let opening = set_xml_attr(&xml[range.start..end], "width", &width.to_string());
