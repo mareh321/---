@@ -308,12 +308,14 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
             let _ = write!(svg, "<line x1=\"{right:.1}\" y1=\"{top:.1}\" x2=\"{right:.1}\" y2=\"{bottom:.1}\" stroke=\"#90a2aa\"/>");
         }
         let [min, max] = y2;
+        let [r, g, b] = secondary.grid_color;
+        let grid_color = format!("#{r:02x}{g:02x}{b:02x}");
         let count = secondary.divisions.clamp(1, 20);
         for i in 0..=count {
             let r = f64::from(i) / f64::from(count);
             let y = bottom - r * gh;
             if secondary.grid {
-                let _ = write!(svg, "<line x1=\"{left:.1}\" y1=\"{y:.1}\" x2=\"{right:.1}\" y2=\"{y:.1}\" stroke=\"#dce7f5\" stroke-dasharray=\"4 4\"/>");
+                let _ = write!(svg, "<line x1=\"{left:.1}\" y1=\"{y:.1}\" x2=\"{right:.1}\" y2=\"{y:.1}\" stroke=\"{grid_color}\" stroke-dasharray=\"4 4\"/>");
             }
             if axis_visible {
                 let _ = write!(svg, "<line x1=\"{right:.1}\" y1=\"{y:.1}\" x2=\"{:.1}\" y2=\"{y:.1}\" stroke=\"#90a2aa\"/>", right + 3.);
@@ -1034,6 +1036,7 @@ mod tests {
                 max: Some(10000.),
                 logarithmic: true,
                 grid: true,
+                grid_color: [12, 84, 176],
                 divisions: 2,
                 label: "Нагрузка & момент".into(),
                 ..Default::default()
@@ -1059,7 +1062,8 @@ mod tests {
         assert_eq!(ticks, ["100", "1000", "1.0e4", "Нагрузка & момент"]);
         assert!(y2
             .children()
-            .any(|n| n.attribute("stroke-dasharray").is_some()));
+            .any(|n| n.attribute("stroke-dasharray").is_some()
+                && n.attribute("stroke") == Some("#0c54b0")));
         let lines: Vec<_> = xml
             .descendants()
             .filter(|n| n.has_tag_name("polyline"))

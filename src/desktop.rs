@@ -6745,6 +6745,7 @@ mod tests {
             max: Some(1000.),
             logarithmic: true,
             grid: true,
+            grid_color: [12, 84, 176],
             numbers: false,
             divisions: 7,
             label: "Давление".into(),

@@ -423,6 +423,8 @@ impl Draft {
                         ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.y2.logarithmic, "Логарифмическая");
                             ui.checkbox(&mut self.y2.grid, "Линии сетки");
+                            ui.color_edit_button_srgb(&mut self.y2.grid_color)
+                                .on_hover_text("Цвет линий сетки Y2");
                             ui.checkbox(&mut self.y2.numbers, "Нумерация");
                         });
                         ui.horizontal_wrapped(|ui| {
@@ -1014,6 +1016,10 @@ pub fn draw(
         secondary: y2.is_some(),
     };
 
+    let y2_grid_color = y2.map_or(line, |axis| {
+        let [r, g, b] = axis.grid_color;
+        Color32::from_rgb(r, g, b)
+    });
     for (axis, (divisions, show_grid, show_numbers)) in [
         (
             appearance.divisions[0],
@@ -1046,7 +1052,7 @@ pub fn draw(
                     if show_grid {
                         painter.extend(Shape::dashed_line(
                             &[Pos2::new(grid.left(), y), Pos2::new(grid.right(), y)],
-                            Stroke::new(1_f32, line),
+                            Stroke::new(1_f32, y2_grid_color),
                             4.,
                             3.,
                         ));

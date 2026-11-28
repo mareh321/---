@@ -1417,6 +1417,7 @@ pub struct SecondaryAxis {
     pub max: Option<f64>,
     pub logarithmic: bool,
     pub grid: bool,
+    pub grid_color: [u8; 3],
     pub numbers: bool,
     pub divisions: u8,
     pub label: String,
@@ -1429,11 +1430,16 @@ impl Default for SecondaryAxis {
             max: None,
             logarithmic: false,
             grid: false,
+            grid_color: Self::DEFAULT_GRID_COLOR,
             numbers: true,
             divisions: 4,
             label: String::new(),
         }
     }
+}
+
+impl SecondaryAxis {
+    pub const DEFAULT_GRID_COLOR: [u8; 3] = [220, 231, 245];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1636,6 +1642,10 @@ impl ChartOptions {
             if y2.grid {
                 out.push_str(" grid-y2=\"true\"");
             }
+            if y2.grid_color != SecondaryAxis::DEFAULT_GRID_COLOR {
+                let [r, g, b] = y2.grid_color;
+                out.push_str(&format!(" grid-y2-color=\"{r:02x}{g:02x}{b:02x}\""));
+            }
             if !y2.numbers {
                 out.push_str(" numbers-y2=\"false\"");
             }
@@ -1675,6 +1685,13 @@ impl ChartOptions {
                 max: opt_f64("y2-max"),
                 logarithmic: node.attribute("log-y2") == Some("true"),
                 grid: node.attribute("grid-y2") == Some("true"),
+                grid_color: node
+                    .attribute("grid-y2-color")
+                    .filter(|text| text.len() == 6 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|text| u32::from_str_radix(text, 16).ok())
+                    .map_or(SecondaryAxis::DEFAULT_GRID_COLOR, |color| {
+                        [(color >> 16) as u8, (color >> 8) as u8, color as u8]
+                    }),
                 numbers: node.attribute("numbers-y2") != Some("false"),
                 divisions: node
                     .attribute("divisions-y2")
@@ -3730,6 +3747,7 @@ mod tests {
             max: Some(10_000.),
             logarithmic: true,
             grid: true,
+            grid_color: [12, 84, 176],
             numbers: false,
             divisions: 8,
             label: "Нагрузка & момент".into(),
@@ -3739,6 +3757,17 @@ mod tests {
         let edited = set_chart_defaults(&edited, &options).unwrap();
         let reopened = export_xml(&edited, true).unwrap();
         assert!(reopened.contains(" y2=\"true\""));
+        assert!(reopened.contains(" grid-y2-color=\"0c54b0\""));
+        let legacy_color = reopened.replace(" grid-y2-color=\"0c54b0\"", "");
+        let malformed_color =
+            reopened.replace("grid-y2-color=\"0c54b0\"", "grid-y2-color=\"wrong!\"");
+        for xml in [legacy_color, malformed_color] {
+            let actual = chart_options(&xml).unwrap();
+            assert_eq!(
+                actual[&id].y2.as_ref().unwrap().grid_color,
+                SecondaryAxis::DEFAULT_GRID_COLOR,
+            );
+        }
         assert_eq!(chart_options(&reopened).unwrap()[&id], options);
         assert_eq!(chart_defaults(&reopened).unwrap(), Some(options.clone()));
         assert!(options.trace_uses_y2(1, false));
