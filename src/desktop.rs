@@ -2731,6 +2731,13 @@ impl Workbench {
                     if ok || !editing_chart {
                         return;
                     }
+                    if let (Some(index), DraftRegion::Chart(draft)) =
+                        (insert.replace_chart, &mut insert.draft)
+                    {
+                        if let Some(plot) = self.document.plots.get(&index) {
+                            draft.remember_applied_format(&plot.options);
+                        }
+                    }
                     insert.error = None;
                 }
                 Err(error) => insert.error = Some(error),
@@ -6732,6 +6739,7 @@ mod tests {
         app.replace(Worksheet::chart_example().unwrap());
         let index = *app.document.plots.keys().next().unwrap();
         let mut options = app.document.plots[&index].options.clone();
+        options.y2_enabled = true;
         options.y2 = Some(editing::SecondaryAxis {
             min: Some(0.1),
             max: Some(1000.),
@@ -6759,6 +6767,54 @@ mod tests {
             chart_view::Viewport::default()
         );
         assert!(reopened.build_html_report().contains("Давление"));
+
+        app.replace(reopened);
+        options.y2_enabled = false;
+        app.edit_chart(index);
+        let mut insert = app.insertion.take().unwrap();
+        let DraftRegion::Chart(draft) = &mut insert.draft else {
+            unreachable!()
+        };
+        draft.set_format(&options);
+        draft.save_defaults = true;
+        app.commit_insert(&insert, None).unwrap();
+
+        let xml = app.document.export().unwrap();
+        let reopened = Worksheet::load(&xml, "Скрытая ось".into(), None).unwrap();
+        assert_eq!(reopened.plots[&index].options, options);
+        assert_eq!(reopened.chart_defaults.as_ref(), Some(&options));
+        assert!(reopened.plots[&index]
+            .options
+            .secondary_axis(false)
+            .is_none());
+        assert!(!reopened.build_html_report().contains("Давление"));
+
+        app.replace(reopened);
+        app.apply_tool_action(tool_ribbon::ToolAction::ChartXY);
+        let insert = app.insertion.take().unwrap();
+        let DraftRegion::Chart(draft) = insert.draft else {
+            unreachable!()
+        };
+        assert_eq!(draft.options().unwrap(), options);
+    }
+
+    #[test]
+    fn chart_secondary_axis_undo_restores_initial_settings() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(Worksheet::chart_example().unwrap());
+        let index = *app.document.plots.keys().next().unwrap();
+        let mut options = app.document.plots[&index].options.clone();
+        options.y2_enabled = true;
+        options.y2 = Some(editing::SecondaryAxis::default());
+        options.appearance.traces[1].secondary_y = true;
+        app.edit_chart(index);
+        let mut insert = app.insertion.take().unwrap();
+        let DraftRegion::Chart(draft) = &mut insert.draft else {
+            unreachable!()
+        };
+        draft.set_format(&options);
+        app.commit_insert(&insert, None).unwrap();
         app.undo();
         assert!(app.document.plots[&index].options.y2.is_none());
         assert!(!app.document.plots[&index].options.appearance.traces[1].secondary_y);

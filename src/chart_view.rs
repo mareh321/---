@@ -201,6 +201,7 @@ pub struct Draft {
     y_label: String,
     show_y2: bool,
     y2: SecondaryAxis,
+    committed_y2: Option<SecondaryAxis>,
     y2_min: String,
     y2_max: String,
     appearance: ChartAppearance,
@@ -233,6 +234,7 @@ impl Default for Draft {
             y_label: String::new(),
             show_y2: false,
             y2: SecondaryAxis::default(),
+            committed_y2: None,
             y2_min: String::new(),
             y2_max: String::new(),
             appearance: Default::default(),
@@ -333,10 +335,15 @@ impl Draft {
         self.y_max = options.y_max.map(|v| v.to_string()).unwrap_or_default();
         self.x_label = options.x_label.clone();
         self.y_label = options.y_label.clone();
-        self.show_y2 = options.y2.is_some();
+        self.show_y2 = options.y2_enabled;
         self.y2 = options.y2.clone().unwrap_or_default();
+        self.remember_applied_format(options);
         self.y2_min = self.y2.min.map(|v| v.to_string()).unwrap_or_default();
         self.y2_max = self.y2.max.map(|v| v.to_string()).unwrap_or_default();
+    }
+
+    pub fn remember_applied_format(&mut self, options: &ChartOptions) {
+        self.committed_y2 = options.y2.clone();
     }
 
     pub fn toggle_help(&mut self) {
@@ -381,7 +388,7 @@ impl Draft {
             ChartTab::Axes => {
                 if self.mode != DraftMode::Polar {
                     ui.checkbox(&mut self.show_y2, "Вторая ось Y2")
-                        .on_hover_text("Назначьте нужные кривые оси Y2 на вкладке «Трассировка».");
+                        .on_hover_text("Назначьте кривые на вкладке «Трассировка». При выключении настройки Y2 сохраняются.");
                 }
                 for (i, (name, log, min, max)) in [
                     ("X", &mut self.log_x, &mut self.x_min, &mut self.x_max),
@@ -696,7 +703,7 @@ impl Draft {
         if log_y && (y_min.is_some_and(|v| v <= 0.) || y_max.is_some_and(|v| v <= 0.)) {
             return Err("Для логарифмической шкалы Y пределы должны быть > 0".into());
         }
-        let y2 = if self.show_y2 && self.mode != DraftMode::Polar {
+        let parse_y2 = || -> Calc<SecondaryAxis> {
             let min = opt(&self.y2_min)?;
             let max = opt(&self.y2_max)?;
             if matches!((min, max), (Some(a), Some(b)) if a >= b) {
@@ -705,14 +712,20 @@ impl Draft {
             if self.y2.logarithmic && [min, max].into_iter().flatten().any(|v| v <= 0.) {
                 return Err("Для логарифмической шкалы Y2 пределы должны быть > 0".into());
             }
-            Some(SecondaryAxis {
+            Ok(SecondaryAxis {
                 min,
                 max,
                 label: self.y2.label.trim().into(),
                 ..self.y2.clone()
             })
-        } else {
-            None
+        };
+        let y2 = match parse_y2() {
+            Ok(axis) => {
+                (self.show_y2 || self.committed_y2.is_some() || axis != SecondaryAxis::default())
+                    .then_some(axis)
+            }
+            Err(error) if self.show_y2 && self.mode != DraftMode::Polar => return Err(error),
+            Err(_) => self.committed_y2.clone(),
         };
         Ok(ChartOptions {
             log_x,
@@ -726,6 +739,7 @@ impl Draft {
             y_max,
             x_label: self.x_label.trim().into(),
             y_label: self.y_label.trim().into(),
+            y2_enabled: self.show_y2 && y2.is_some(),
             y2,
             appearance: self.appearance.clone(),
         })
@@ -1664,6 +1678,51 @@ mod tests {
     }
 
     #[test]
+    fn chart_draft_preserves_last_applied_secondary_axis_when_hidden() {
+        let mut draft = Draft::default();
+        assert_eq!(draft.options().unwrap(), ChartOptions::default());
+        draft.show_y2 = true;
+        draft.y2_min = "0.1".into();
+        draft.y2_max = "1000".into();
+        draft.y2.logarithmic = true;
+        draft.y2.label = "Давление".into();
+        draft.appearance.traces[1].secondary_y = true;
+        let enabled = draft.options().unwrap();
+        draft.remember_applied_format(&enabled);
+
+        draft.show_y2 = false;
+        draft.y2_min = "0.2".into();
+        let disabled = draft.options().unwrap();
+        assert!(!disabled.y2_enabled);
+        assert_eq!(disabled.y2.as_ref().unwrap().min, Some(0.2));
+        draft.remember_applied_format(&disabled);
+
+        draft.y2_max = "0.1".into();
+        draft.show_legend = false;
+        let options = draft.options().unwrap();
+        assert!(!options.show_legend);
+        assert!(!options.y2_enabled);
+        assert_eq!(options.y2, disabled.y2);
+        assert!(options.appearance.traces[1].secondary_y);
+        draft.show_y2 = true;
+        assert!(draft.options().is_err());
+
+        draft.mode = DraftMode::Polar;
+        let polar = draft.options().unwrap();
+        assert!(polar.y2_enabled);
+        assert_eq!(polar.y2, disabled.y2);
+        assert!(polar.secondary_axis(true).is_none());
+
+        let mut reopened = Draft::default();
+        reopened.set_format(&disabled);
+        assert_eq!(reopened.options().unwrap(), disabled);
+        reopened.show_y2 = true;
+        let reenabled = reopened.options().unwrap();
+        assert_eq!(reenabled.secondary_axis(false), disabled.y2.as_ref());
+        assert!(reenabled.appearance.traces[1].secondary_y);
+    }
+
+    #[test]
     fn chart_uses_independent_y2_bounds_in_drawing_tracing_and_zoom() {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(516., 347.));
@@ -1678,6 +1737,7 @@ mod tests {
             show_legend: false,
             x_min: Some(0.),
             x_max: Some(8.),
+            y2_enabled: true,
             y2: Some(SecondaryAxis {
                 logarithmic: true,
                 label: "Правая шкала".into(),

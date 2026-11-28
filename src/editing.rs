@@ -1449,6 +1449,8 @@ pub struct ChartOptions {
     pub y_max: Option<f64>,
     pub x_label: String,
     pub y_label: String,
+    pub y2_enabled: bool,
+    /// Retained when the right-hand axis is hidden.
     pub y2: Option<SecondaryAxis>,
     pub appearance: ChartAppearance,
 }
@@ -1467,6 +1469,7 @@ impl Default for ChartOptions {
             y_max: None,
             x_label: String::new(),
             y_label: String::new(),
+            y2_enabled: false,
             y2: None,
             appearance: ChartAppearance::default(),
         }
@@ -1475,7 +1478,7 @@ impl Default for ChartOptions {
 
 impl ChartOptions {
     pub fn secondary_axis(&self, is_polar: bool) -> Option<&SecondaryAxis> {
-        self.y2.as_ref().filter(|_| !is_polar)
+        self.y2.as_ref().filter(|_| self.y2_enabled && !is_polar)
     }
 
     pub fn trace_uses_y2(&self, series: usize, is_polar: bool) -> bool {
@@ -1616,7 +1619,11 @@ impl ChartOptions {
             out.push_str(&format!(" y-label=\"{}\"", escape(self.y_label.trim())));
         }
         if let Some(y2) = &self.y2 {
-            out.push_str(" y2=\"true\"");
+            out.push_str(if self.y2_enabled {
+                " y2=\"true\""
+            } else {
+                " y2=\"false\""
+            });
             if let Some(value) = y2.min {
                 out.push_str(&format!(" y2-min=\"{value}\""));
             }
@@ -1649,6 +1656,7 @@ impl ChartOptions {
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| v.is_finite())
         };
+        let y2_enabled = node.attribute("y2") == Some("true");
         Self {
             log_x: node.attribute("log-x") == Some("true"),
             log_y: node.attribute("log-y") == Some("true"),
@@ -1661,7 +1669,8 @@ impl ChartOptions {
             y_max: opt_f64("y-max"),
             x_label: node.attribute("x-label").unwrap_or_default().into(),
             y_label: node.attribute("y-label").unwrap_or_default().into(),
-            y2: (node.attribute("y2") == Some("true")).then(|| SecondaryAxis {
+            y2_enabled,
+            y2: matches!(node.attribute("y2"), Some("true" | "false")).then(|| SecondaryAxis {
                 min: opt_f64("y2-min"),
                 max: opt_f64("y2-max"),
                 logarithmic: node.attribute("log-y2") == Some("true"),
@@ -3710,10 +3719,12 @@ mod tests {
         };
         let (legacy, id) = insert_region(blank, 12., 20., NewRegion::Chart(&spec)).unwrap();
         let original = chart_options(&legacy).unwrap().remove(&id).unwrap();
+        assert!(!original.y2_enabled);
         assert!(original.y2.is_none());
         assert!(!original.trace_uses_y2(1, false));
 
         let mut options = original;
+        options.y2_enabled = true;
         options.y2 = Some(SecondaryAxis {
             min: Some(100.),
             max: Some(10_000.),
@@ -3727,22 +3738,34 @@ mod tests {
         let edited = replace_chart_with_options(&legacy, &id, &spec, &options).unwrap();
         let edited = set_chart_defaults(&edited, &options).unwrap();
         let reopened = export_xml(&edited, true).unwrap();
+        assert!(reopened.contains(" y2=\"true\""));
         assert_eq!(chart_options(&reopened).unwrap()[&id], options);
         assert_eq!(chart_defaults(&reopened).unwrap(), Some(options.clone()));
         assert!(options.trace_uses_y2(1, false));
         assert!(!options.trace_uses_y2(0, false));
         assert!(!options.trace_uses_y2(1, true));
 
-        options.y2 = None;
+        options.y2_enabled = false;
         let disabled = replace_chart_with_options(&reopened, &id, &spec, &options).unwrap();
+        let disabled = set_chart_defaults(&disabled, &options).unwrap();
+        let disabled = export_xml(&disabled, true).unwrap();
+        assert_eq!(disabled.matches(" y2=\"false\"").count(), 2);
+        assert_eq!(chart_defaults(&disabled).unwrap(), Some(options.clone()));
         let disabled = &chart_options(&disabled).unwrap()[&id];
         assert_eq!(disabled, &options);
+        assert!(disabled.y2.is_some());
+        assert!(disabled.secondary_axis(false).is_none());
         assert!(!disabled.trace_uses_y2(1, false));
+        let mut reenabled = disabled.clone();
+        reenabled.y2_enabled = true;
+        assert_eq!(reenabled.secondary_axis(false), options.y2.as_ref());
+        assert!(reenabled.trace_uses_y2(1, false));
     }
 
     #[test]
     fn mapped_axes_bounds_use_valid_samples_from_their_own_series() {
         let mut options = ChartOptions {
+            y2_enabled: true,
             y2: Some(SecondaryAxis {
                 logarithmic: true,
                 max: Some(0.01),

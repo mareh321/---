@@ -1028,6 +1028,7 @@ mod tests {
             x_max: Some(10.),
             y_min: Some(0.),
             y_max: Some(10.),
+            y2_enabled: true,
             y2: Some(SecondaryAxis {
                 min: Some(100.),
                 max: Some(10000.),
@@ -1071,7 +1072,7 @@ mod tests {
         );
 
         assert!(!render(&options, true).contains("chart-y2"));
-        options.y2 = None;
+        options.y2_enabled = false;
         assert!(!render(&options, false).contains("chart-y2"));
     }
 
