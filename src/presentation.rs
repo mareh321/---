@@ -43,7 +43,19 @@ impl RegionVisual {
             .unwrap_or_default();
         self.heading = text_heading(style);
         self.text_format = region_text_format(text);
-        if self.text_format.is_none() {
+        if self.text_format.is_some() {
+            return paragraphs
+                .iter()
+                .map(|paragraph| {
+                    paragraph
+                        .children()
+                        .filter(|node| node.is_text())
+                        .filter_map(|node| node.text())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        } else {
             self.rich_text = crate::rich_text::RichText::from_xml(text);
             if let Some(rich) = &self.rich_text {
                 return rich.body.clone();

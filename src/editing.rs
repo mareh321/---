@@ -2505,6 +2505,14 @@ impl TextStyle {
             Self::Heading2 => "Heading 2",
         }
     }
+
+    pub fn heading_level(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Heading1 => 1,
+            Self::Heading2 => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3222,7 +3230,7 @@ pub struct ClipboardRegion {
     pub chart: Option<(ChartSpec, ChartOptions)>,
     pub plot3d: Option<Plot3dSpec>,
     pub image: Option<ImageSpec>,
-    text_style: Option<(String, String)>,
+    text_styles: Vec<(String, String)>,
 }
 
 fn portable_matrix_xml(xml: &str, node: Xml<'_, '_>) -> Calc<String> {
@@ -3308,17 +3316,26 @@ pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
         }
         let left = parse_coord(node, "left").unwrap_or(0.);
         let top = parse_coord(node, "top").unwrap_or(0.);
-        let text_style = styles.and_then(|styles| {
-            let text = elements(node).find(|&part| named(part, WS, "text"))?;
-            let name = elements(text).next()?.attribute("style")?;
-            if !name.contains(FORMAT_STYLE_SEPARATOR) {
-                return None;
+        let mut text_styles = Vec::new();
+        if let (Some(styles), Some(text)) =
+            (styles, elements(node).find(|&part| named(part, WS, "text")))
+        {
+            let names: std::collections::HashSet<_> = elements(text)
+                .filter_map(|p| p.attribute("style"))
+                .filter(|name| name.contains(FORMAT_STYLE_SEPARATOR))
+                .collect();
+            for definition in elements(styles).filter(|&part| named(part, WS, "textStyle")) {
+                if let Some(name) = definition
+                    .attribute("name")
+                    .filter(|name| names.contains(name))
+                {
+                    text_styles.push((
+                        name.to_owned(),
+                        clipboard_fragment(&xml[definition.range()], definition)?,
+                    ));
+                }
             }
-            let definition = elements(styles).find(|&part| {
-                named(part, WS, "textStyle") && part.attribute("name") == Some(name)
-            })?;
-            Some((name, definition))
-        });
+        }
         raw.push(ClipboardRegion {
             xml: clipboard_fragment(&portable_matrix_xml(xml, node)?, node)?,
             rel_left: left,
@@ -3333,12 +3350,7 @@ pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
                 .map(|s| (s, options_map.get(id).cloned().unwrap_or_default())),
             plot3d: plot3d_map.get(id).cloned(),
             image: image_map.get(id).cloned(),
-            text_style: text_style
-                .map(|(name, definition)| {
-                    clipboard_fragment(&xml[definition.range()], definition)
-                        .map(|markup| (name.to_owned(), markup))
-                })
-                .transpose()?,
+            text_styles,
         });
     }
     if raw.is_empty() {
@@ -3445,14 +3457,14 @@ pub fn paste_regions(
         new_ids.push(id);
     }
     let mut edits = Vec::new();
-    if items.iter().any(|item| item.text_style.is_some()) {
+    if items.iter().any(|item| !item.text_styles.is_empty()) {
         let styles = text_styles(root).ok_or("на целевом листе нет таблицы текстовых стилей")?;
         let mut names: std::collections::HashSet<_> = elements(styles)
             .filter_map(|style| style.attribute("name"))
             .collect();
         let definitions: Vec<_> = items
             .iter()
-            .filter_map(|item| item.text_style.as_ref())
+            .flat_map(|item| &item.text_styles)
             .filter(|(name, _)| names.insert(name.as_str()))
             .map(|(_, markup)| markup.as_str())
             .collect();
@@ -3792,13 +3804,9 @@ pub fn replace_rich_text_region(
     style: TextStyle,
 ) -> Calc<String> {
     let plain = replace_text_region(xml, region_id, &rich.body, style)?;
-    let neutral = TextFormat {
-        alignment: rich.alignment,
-        ..TextFormat::for_heading(0)
-    };
-    let plain = format_text_region(&plain, region_id, neutral)?;
     let doc = document(&plain)?;
-    let region = elements(doc.root_element())
+    let root = doc.root_element();
+    let region = elements(root)
         .find(|&node| named(node, WS, "regions"))
         .and_then(|regions| {
             elements(regions).find(|&node| {
@@ -3809,20 +3817,33 @@ pub fn replace_rich_text_region(
     let text = elements(region)
         .find(|&node| named(node, WS, "text"))
         .ok_or("не найден текст")?;
-    let paragraph = elements(text).next().ok_or("не найден абзац")?;
-    let style = paragraph.attribute("style").unwrap_or("Normal");
-    let mut parts = vec![String::new()];
-    let mut largest = neutral.size;
-    for (run, format) in rich.runs() {
-        largest = largest.max(format.size);
-        for (index, line) in run.split('\n').enumerate() {
-            if index > 0 {
-                parts.push(String::new());
-            }
-            if line.is_empty() {
-                continue;
-            }
-            let mut body = escape(line);
+    let styles = text_styles(root).ok_or("на листе нет таблицы текстовых стилей")?;
+    let mut names: std::collections::HashSet<String> = elements(styles)
+        .filter_map(|node| node.attribute("name").map(str::to_owned))
+        .collect();
+    let mut definitions = String::new();
+    let mut paragraphs = String::new();
+    let mut largest = 10;
+    for paragraph in rich.paragraphs() {
+        // The paragraph identifies its role. Its character spans can then set
+        // formatting without inheriting a bold heading from the worksheet.
+        let base = paragraph.format.style.xmcd_name();
+        let style = format!("{base}{FORMAT_STYLE_SEPARATOR}Arial 10 normal normal false)");
+        if names.insert(style.clone()) {
+            definitions.push_str(&format!(
+                r#"<textStyle xmlns="{WS}" name="{}"><blockAttr/><inlineAttr font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false" line-through="false" vertical-align="baseline"/></textStyle>"#,
+                escape(&style),
+            ));
+        }
+        paragraphs.push_str(&format!(
+            r#"<p style="{}" text-align="{}" xml:space="preserve">"#,
+            escape(&style),
+            paragraph.format.alignment.name(),
+        ));
+        largest = largest.max(TextFormat::for_heading(paragraph.format.style.heading_level()).size);
+        for (run, format) in paragraph.runs {
+            largest = largest.max(format.size);
+            let mut body = escape(run);
             for (tag, enabled) in [
                 ("u", format.underline),
                 ("i", format.italic),
@@ -3832,26 +3853,14 @@ pub fn replace_rich_text_region(
                     body = format!("<{tag}>{body}</{tag}>");
                 }
             }
-            parts
-                .last_mut()
-                .expect("paragraph exists")
-                .push_str(&format!(
-                    "<f family=\"{}\" charset=\"0\" size=\"{}\">{body}</f>",
-                    format.font.name(),
-                    format.size,
-                ));
+            paragraphs.push_str(&format!(
+                r#"<f family="{}" charset="0" size="{}">{body}</f>"#,
+                format.font.name(),
+                format.size,
+            ));
         }
+        paragraphs.push_str("</p>");
     }
-    let paragraphs: String = parts
-        .into_iter()
-        .map(|body| {
-            format!(
-                "<p style=\"{}\" text-align=\"{}\">{body}</p>",
-                escape(style),
-                rich.alignment.name(),
-            )
-        })
-        .collect();
     let range = text.range();
     let markup = &plain[range.clone()];
     let start = range.start + find_open_tag_end(markup).ok_or("не найдено начало текста")?;
@@ -3865,13 +3874,14 @@ pub fn replace_rich_text_region(
         "height",
         &height.to_string(),
     );
-    patch(
-        &plain,
-        vec![
-            (region_range.start..region_end, region_opening),
-            (start..end, paragraphs),
-        ],
-    )
+    let mut changes = vec![
+        (region_range.start..region_end, region_opening),
+        (start..end, paragraphs),
+    ];
+    if !definitions.is_empty() {
+        changes.push(append_child(&plain, styles, &definitions));
+    }
+    patch(&plain, changes)
 }
 
 pub fn read_page_settings(xml: &str) -> Calc<PageSettings> {

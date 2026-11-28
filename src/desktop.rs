@@ -15,7 +15,7 @@ use list_rs::{
     editing::{TextAlignment, TextFont, TextFormat},
     math_editor::{parse_source_to_slot, Cursor, MathEditor},
     number, read_xml, report,
-    rich_text::RichText as StyledText,
+    rich_text::{ParagraphFormat, RichText as StyledText},
     sheet::Sheet,
     Calc,
 };
@@ -142,13 +142,13 @@ fn text_font_family(font: TextFont, bold: bool, italic: bool) -> FontFamily {
     FontFamily::Name(Arc::from(format!("{}-{bold}-{italic}", font.name())))
 }
 
-fn append_rich_text(
+fn append_text_runs<'a>(
     job: &mut egui::text::LayoutJob,
-    rich: &StyledText,
+    runs: impl IntoIterator<Item = (&'a str, TextFormat)>,
     color: Color32,
     scale: f32,
 ) {
-    for (text, format) in rich.runs() {
+    for (text, format) in runs {
         let font = FontId::new(
             f32::from(format.size) * scale,
             text_font_family(format.font, format.bold, format.italic),
@@ -168,6 +168,37 @@ fn append_rich_text(
                 ..Default::default()
             },
         );
+    }
+}
+
+fn paragraph_format_controls(ui: &mut egui::Ui, format: &mut ParagraphFormat) {
+    ui.label("Абзац");
+    let styles = [
+        (editing::TextStyle::Normal, "Обычный"),
+        (editing::TextStyle::Heading1, "Заголовок 1"),
+        (editing::TextStyle::Heading2, "Заголовок 2"),
+    ];
+    egui::ComboBox::from_id_salt("paragraph_style")
+        .selected_text(styles[usize::from(format.style.heading_level())].1)
+        .show_ui(ui, |ui| {
+            for (style, label) in styles {
+                ui.selectable_value(&mut format.style, style, label);
+            }
+        });
+    for (alignment, label) in [
+        (TextAlignment::Left, "Слева"),
+        (TextAlignment::Center, "По центру"),
+        (TextAlignment::Right, "Справа"),
+    ] {
+        ui.selectable_value(&mut format.alignment, alignment, label);
+    }
+}
+
+fn paragraph_anchor(rect: Rect, alignment: TextAlignment) -> (f32, Align) {
+    match alignment {
+        TextAlignment::Left => (rect.left(), Align::Min),
+        TextAlignment::Center => (rect.center().x, Align::Center),
+        TextAlignment::Right => (rect.right(), Align::Max),
     }
 }
 
@@ -2356,17 +2387,18 @@ impl Workbench {
         if region.visual.graphical || region.is_page_break() || region.label == "Ссылка" {
             return;
         }
+        let style = editing::TextStyle::from_heading_level(region.visual.heading);
         self.insertion = Some(Insertion {
             at: self.position_for_insert(),
             draft: DraftRegion::Text {
                 body: body.clone(),
-                style: editing::TextStyle::from_heading_level(region.visual.heading),
+                style,
                 replace_region: Some(index),
                 rich: region.visual.rich_text.clone().or_else(|| {
                     region
                         .visual
                         .text_format
-                        .map(|format| StyledText::plain(body, format))
+                        .map(|format| StyledText::with_style(body, style, format))
                 }),
                 rich_active: region.visual.rich_text.is_some(),
                 selection: None,
@@ -3161,35 +3193,18 @@ impl Workbench {
                     ..
                 } => {
                     ui.heading("Текст на листе");
-                    let previous = *style;
-                    ui.horizontal(|ui| {
-                        ui.label("Стиль:");
-                        ui.selectable_value(style, editing::TextStyle::Normal, "Обычный");
-                        ui.selectable_value(style, editing::TextStyle::Heading1, "Заголовок 1");
-                        ui.selectable_value(style, editing::TextStyle::Heading2, "Заголовок 2");
-                    });
-                    if previous != *style && !*rich_active {
-                        *rich = Some(StyledText::plain(
-                            body,
-                            TextFormat::for_heading(match style {
-                                editing::TextStyle::Normal => 0,
-                                editing::TextStyle::Heading1 => 1,
-                                editing::TextStyle::Heading2 => 2,
-                            }),
-                        ));
-                    }
                     ui.add_space(4.);
                     let mut layout = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
                         let color = ui.visuals().text_color();
                         let mut job = egui::text::LayoutJob::default();
                         job.wrap.max_width = width;
-                        if let Some(rich) = rich.as_ref().filter(|_| *rich_active) {
+                        if let Some(rich) = rich.as_ref() {
                             if rich.body == buffer.as_str() {
-                                append_rich_text(&mut job, rich, color, 1.2);
+                                append_text_runs(&mut job, rich.runs(), color, 1.2);
                             } else {
                                 let mut preview = rich.clone();
                                 preview.sync(buffer.as_str());
-                                append_rich_text(&mut job, &preview, color, 1.2);
+                                append_text_runs(&mut job, preview.runs(), color, 1.2);
                             }
                         } else {
                             job.append(
@@ -3204,6 +3219,7 @@ impl Workbench {
                         .desired_width(435.)
                         .desired_rows(5)
                         .char_limit(24_000)
+                        .lock_focus(true)
                         .hint_text("Введите текст")
                         .layouter(&mut layout)
                         .show(ui);
@@ -3212,11 +3228,30 @@ impl Workbench {
                         insert.focus = false;
                     }
                     if field.response.has_focus() {
-                        *selection = field.cursor_range.filter(|range| !range.is_empty());
+                        *selection = field.cursor_range;
                     }
                     if let Some(rich) = rich {
                         rich.sync(body);
-                        let selected = selection.map(|range| range.as_sorted_char_range());
+                        let mut restore_selection = false;
+                        let range = selection
+                            .map(|range| range.as_sorted_char_range())
+                            .unwrap_or(0..0);
+                        let before = rich.paragraph_format_at(range.start);
+                        let mut paragraph = before;
+                        ui.horizontal_wrapped(|ui| paragraph_format_controls(ui, &mut paragraph));
+                        if before != paragraph {
+                            rich.apply_paragraph_format(range.clone(), |format| {
+                                if before.style != paragraph.style {
+                                    format.style = paragraph.style;
+                                }
+                                if before.alignment != paragraph.alignment {
+                                    format.alignment = paragraph.alignment;
+                                }
+                            });
+                            *rich_active = true;
+                            restore_selection = true;
+                        }
+                        let selected = (!range.is_empty()).then_some(range);
                         ui.add_enabled_ui(selected.is_some(), |ui| {
                             if let Some(range) = selected {
                                 let before = rich.format_at(range.start);
@@ -3241,13 +3276,22 @@ impl Workbench {
                                         }
                                     });
                                     *rich_active = true;
-                                    field.state.cursor.set_char_range(*selection);
-                                    field.state.store(ui.ctx(), field.response.id);
-                                    field.response.request_focus();
+                                    restore_selection = true;
                                 }
                             } else {
                                 ui.label("Выделите фрагмент текста для форматирования");
                             }
+                        });
+                        if restore_selection {
+                            field.state.cursor.set_char_range(*selection);
+                            field.state.store(ui.ctx(), field.response.id);
+                            field.response.request_focus();
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(style, editing::TextStyle::Normal, "Обычный");
+                            ui.selectable_value(style, editing::TextStyle::Heading1, "Заголовок 1");
+                            ui.selectable_value(style, editing::TextStyle::Heading2, "Заголовок 2");
                         });
                     }
                 }
@@ -6226,62 +6270,45 @@ impl Workbench {
                         next = Some((index, ctrl_held));
                     }
                 } else {
-                    let mut anchor = rect.min;
-                    let alignment = region
-                        .visual
-                        .rich_text
-                        .as_ref()
-                        .map(|rich| rich.alignment)
-                        .or_else(|| region.visual.text_format.map(|format| format.alignment));
-                    let galley = if let Some(alignment) = alignment {
+                    let mut galleys = Vec::new();
+                    let mut text_height = 0.;
+                    if let Some(rich) = &region.visual.rich_text {
+                        for paragraph in rich.paragraphs() {
+                            let (x, align) = paragraph_anchor(rect, paragraph.format.alignment);
+                            let heading = paragraph.format.style.heading_level();
+                            let paragraph_color = if heading > 0 { INK } else { MUTED };
+                            let mut job = egui::text::LayoutJob::default();
+                            job.wrap.max_width = rect.width().max(1.);
+                            job.halign = align;
+                            append_text_runs(&mut job, paragraph.runs, paragraph_color, zoom);
+                            let galley = ui.painter().layout_job(job);
+                            let height = if paragraph.text.is_empty() {
+                                f32::from(TextFormat::for_heading(heading).size) * zoom * 1.2
+                            } else {
+                                galley.rect.height()
+                            };
+                            galleys.push((Pos2::new(x, rect.top() + text_height), galley));
+                            text_height += height;
+                        }
+                    } else if let Some(format) = region.visual.text_format {
+                        let (x, align) = paragraph_anchor(rect, format.alignment);
                         let mut job = egui::text::LayoutJob::default();
                         job.wrap.max_width = rect.width().max(1.);
-                        job.halign = match alignment {
-                            TextAlignment::Left => Align::Min,
-                            TextAlignment::Center => {
-                                anchor.x = rect.center().x;
-                                Align::Center
-                            }
-                            TextAlignment::Right => {
-                                anchor.x = rect.right();
-                                Align::Max
-                            }
-                        };
-                        if let Some(rich) = &region.visual.rich_text {
-                            append_rich_text(&mut job, rich, color, zoom);
-                        } else if let Some(format) = region.visual.text_format {
-                            job.append(
-                                text,
-                                0.,
-                                egui::TextFormat {
-                                    font_id: FontId::new(
-                                        f32::from(format.size) * zoom,
-                                        text_font_family(format.font, format.bold, format.italic),
-                                    ),
-                                    color,
-                                    underline: if format.underline {
-                                        Stroke::new(zoom, color)
-                                    } else {
-                                        Stroke::NONE
-                                    },
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        ui.painter().layout_job(job)
+                        job.halign = align;
+                        append_text_runs(&mut job, [(text.as_str(), format)], color, zoom);
+                        let galley = ui.painter().layout_job(job);
+                        text_height = galley.rect.height();
+                        galleys.push((Pos2::new(x, rect.top()), galley));
                     } else {
-                        ui.painter().layout(
+                        let galley = ui.painter().layout(
                             text.clone(),
                             FontId::proportional(size * zoom),
                             color,
                             rect.width().max(60.),
-                        )
-                    };
-                    let text_height = if alignment.is_some() {
-                        galley.rect.height()
-                    } else {
-                        galley.rect.height().min(40. * zoom)
-                    };
+                        );
+                        text_height = galley.rect.height().min(40. * zoom);
+                        galleys.push((rect.min, galley));
+                    }
                     let area = Rect::from_min_size(
                         rect.min,
                         vec2(rect.width(), rect.height().max(text_height)),
@@ -6289,9 +6316,10 @@ impl Workbench {
                     if selected {
                         ui.painter().rect_filled(area, 4., PALE);
                     }
-                    ui.painter()
-                        .with_clip_rect(area)
-                        .galley(anchor, galley, color);
+                    let clipped = ui.painter().with_clip_rect(area);
+                    for (anchor, galley) in galleys {
+                        clipped.galley(anchor, galley, color);
+                    }
                     let response = ui.interact(
                         area,
                         egui::Id::new((self.generation, index)),
@@ -8976,6 +9004,75 @@ mod tests {
         assert!(html.contains("Стр. 1 из 2"));
         assert!(html.contains("Стр. 2 из 2"));
         assert!(html.contains("<svg class=\"chart-svg\""));
+    }
+
+    #[test]
+    fn mixed_paragraph_styles_survive_xmcd_clipboard_and_report() {
+        use editing::TextStyle;
+
+        let mut document = Worksheet::blank().unwrap();
+        let original = "Расчёт балки\nМатериал\tСталь\nСверено инженером\n";
+        let mut rich = StyledText::plain(original, TextFormat::for_heading(0));
+        rich.apply_paragraph_format(0..0, |format| format.style = TextStyle::Heading1);
+        let middle = "Расчёт балки\n".chars().count();
+        rich.apply_paragraph_format(middle..middle, |format| {
+            format.alignment = TextAlignment::Center;
+        });
+        let last = "Расчёт балки\nМатериал\tСталь\n".chars().count();
+        rich.apply_paragraph_format(last..last, |format| {
+            format.style = TextStyle::Heading2;
+            format.alignment = TextAlignment::Right;
+        });
+        rich.apply(last..last + 7, |format| format.italic = true);
+
+        let index = document
+            .insert(Pos2::new(12., 20.), editing::NewRegion::Text(original))
+            .unwrap();
+        let id = document.sheet.regions[index].source_id.clone();
+        let edited =
+            editing::replace_rich_text_region(&document.xml, &id, &rich, TextStyle::Normal)
+                .unwrap();
+        let reopened = Worksheet::load(&edited, "Копия".into(), None).unwrap();
+        let imported = reopened.sheet.regions[index]
+            .visual
+            .rich_text
+            .as_ref()
+            .unwrap();
+        assert_eq!(imported.body, original);
+        let formats: Vec<_> = imported.paragraphs().map(|p| p.format).collect();
+        assert_eq!(
+            formats,
+            rich.paragraphs().map(|p| p.format).collect::<Vec<_>>()
+        );
+        assert!(imported.format_at(last).italic);
+
+        let items = editing::copy_regions(&edited, &[id]).unwrap();
+        let portable = editing::encode_region_clipboard(&items).unwrap();
+        let items = editing::decode_region_clipboard(&portable).unwrap();
+        let (pasted, _) = editing::paste_regions(list_rs::BLANK, &items, 30., 35.).unwrap();
+        let pasted = Worksheet::load(&pasted, "Буфер".into(), None).unwrap();
+        let cloned = pasted.sheet.regions[0].visual.rich_text.as_ref().unwrap();
+        assert_eq!(cloned.body, original);
+        assert_eq!(
+            cloned.paragraphs().map(|p| p.format).collect::<Vec<_>>(),
+            formats
+        );
+
+        let html = report::render_html_report(
+            "Проверка",
+            &reopened.sheet,
+            &HashMap::new(),
+            &reopened.page_settings,
+            None,
+        );
+        assert!(html.contains(
+            r#"<h1 class="txt" style="white-space:pre-wrap;tab-size:4;text-align:left">"#
+        ));
+        assert!(html.contains(
+            r#"<h2 class="txt" style="white-space:pre-wrap;tab-size:4;text-align:right">"#
+        ));
+        assert!(html.contains("text-align:center"));
+        assert!(html.contains("Материал\tСталь"));
     }
 
     #[test]
