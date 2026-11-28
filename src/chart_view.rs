@@ -204,6 +204,7 @@ pub struct Draft {
     committed_y2: Option<SecondaryAxis>,
     y2_min: String,
     y2_max: String,
+    y2_marker_inputs: [String; 2],
     appearance: ChartAppearance,
     pub tab: ChartTab,
     pub save_defaults: bool,
@@ -237,6 +238,7 @@ impl Default for Draft {
             committed_y2: None,
             y2_min: String::new(),
             y2_max: String::new(),
+            y2_marker_inputs: Default::default(),
             appearance: Default::default(),
             tab: ChartTab::Data,
             save_defaults: false,
@@ -340,6 +342,10 @@ impl Draft {
         self.remember_applied_format(options);
         self.y2_min = self.y2.min.map(|v| v.to_string()).unwrap_or_default();
         self.y2_max = self.y2.max.map(|v| v.to_string()).unwrap_or_default();
+        self.y2_marker_inputs = self
+            .y2
+            .marker_values
+            .map(|value| value.map(|v| v.to_string()).unwrap_or_default());
     }
 
     pub fn remember_applied_format(&mut self, options: &ChartOptions) {
@@ -432,6 +438,20 @@ impl Draft {
                             field(ui, "Макс", &mut self.y2_max, 76.);
                             ui.label("Делений");
                             ui.add(egui::DragValue::new(&mut self.y2.divisions).range(1..=20));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut self.y2.show_markers, "Показывать метки");
+                            ui.add_enabled_ui(self.y2.show_markers, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.color_edit_button_srgb(&mut self.y2.marker_color)
+                                        .on_hover_text("Цвет меток Y2");
+                                    for (input, label) in
+                                        self.y2_marker_inputs.iter_mut().zip(["1", "2"])
+                                    {
+                                        field(ui, label, input, 60.);
+                                    }
+                                });
+                            });
                         });
                     });
                 }
@@ -714,9 +734,27 @@ impl Draft {
             if self.y2.logarithmic && [min, max].into_iter().flatten().any(|v| v <= 0.) {
                 return Err("Для логарифмической шкалы Y2 пределы должны быть > 0".into());
             }
+            let mut marker_values = [None; 2];
+            for (i, input) in self.y2_marker_inputs.iter().enumerate() {
+                marker_values[i] = match opt(input) {
+                    Ok(value) => value,
+                    Err(_) if !self.y2.show_markers => self
+                        .committed_y2
+                        .as_ref()
+                        .and_then(|axis| axis.marker_values[i]),
+                    Err(error) => return Err(format!("Метка Y2 №{}: {error}", i + 1)),
+                };
+            }
+            if self.y2.logarithmic
+                && self.y2.show_markers
+                && marker_values.iter().flatten().any(|&value| value <= 0.)
+            {
+                return Err("Для логарифмической шкалы Y2 метки должны быть > 0".into());
+            }
             Ok(SecondaryAxis {
                 min,
                 max,
+                marker_values,
                 label: self.y2.label.trim().into(),
                 ..self.y2.clone()
             })
@@ -1075,6 +1113,21 @@ pub fn draw(
                     ink,
                 );
             }
+        }
+    }
+    if let Some(axis) = y2 {
+        let [r, g, b] = axis.marker_color;
+        let color = Color32::from_rgb(r, g, b);
+        for (value, fraction) in axis.visible_markers(bounds[2]) {
+            let y = egui::lerp(grid.y_range(), 1. - fraction as f32);
+            painter.hline(grid.x_range(), y, Stroke::new(1_f32, color));
+            painter.text(
+                Pos2::new(grid.right() - 4., (y - 2.).max(grid.top() + 12.)),
+                Align2::RIGHT_BOTTOM,
+                appearance.tick(value),
+                FontId::proportional(10.),
+                color,
+            );
         }
     }
     if !title.is_empty() {
@@ -1726,6 +1779,29 @@ mod tests {
         let reenabled = reopened.options().unwrap();
         assert_eq!(reenabled.secondary_axis(false), disabled.y2.as_ref());
         assert!(reenabled.appearance.traces[1].secondary_y);
+    }
+
+    #[test]
+    fn secondary_axis_marker_inputs_allow_blank_and_validate_logarithmic_levels() {
+        let mut draft = Draft::default();
+        draft.show_y2 = true;
+        draft.y2.logarithmic = true;
+        draft.y2.show_markers = true;
+        draft.y2_marker_inputs = ["0".into(), String::new()];
+        assert!(draft.options().is_err());
+        draft.y2_marker_inputs[0] = "100,5".into();
+        let options = draft.options().unwrap();
+        assert_eq!(
+            options.y2.as_ref().unwrap().marker_values,
+            [Some(100.5), None]
+        );
+        draft.set_format(&options);
+        draft.y2.show_markers = false;
+        draft.y2_marker_inputs[0] = "bad".into();
+        let axis = draft.options().unwrap().y2.unwrap();
+        assert!(!axis.show_markers);
+        assert_eq!(axis.marker_values, [Some(100.5), None]);
+        assert_eq!(axis.visible_markers([1., 3.]).count(), 0);
     }
 
     #[test]

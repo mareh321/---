@@ -331,6 +331,16 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
                 );
             }
         }
+        let [r, g, b] = secondary.marker_color;
+        let marker_color = format!("#{r:02x}{g:02x}{b:02x}");
+        for (value, fraction) in secondary.visible_markers(y2) {
+            let y = bottom - fraction * gh;
+            let _ = write!(
+                svg,
+                "<g class=\"chart-y2-marker\"><line x1=\"{left:.1}\" y1=\"{y:.1}\" x2=\"{right:.1}\" y2=\"{y:.1}\" stroke=\"{marker_color}\"/><text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"10\" fill=\"{marker_color}\">{}</text></g>",
+                right - 4., (y - 3.).max(top + 10.), escape_html(&format.tick(value)),
+            );
+        }
         if !secondary.label.is_empty() {
             let _ = write!(svg, "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\" font-size=\"11\" fill=\"#2f4651\">{}</text>",
                 w - 6., top - 4., escape_html(&secondary.label));
@@ -1037,6 +1047,9 @@ mod tests {
                 logarithmic: true,
                 grid: true,
                 grid_color: [12, 84, 176],
+                show_markers: true,
+                marker_values: [Some(10.), Some(1000.)],
+                marker_color: [174, 60, 5],
                 divisions: 2,
                 label: "Нагрузка & момент".into(),
                 ..Default::default()
@@ -1060,6 +1073,15 @@ mod tests {
             .unwrap();
         let ticks: Vec<_> = y2.children().filter_map(|n| n.text()).collect();
         assert_eq!(ticks, ["100", "1000", "1.0e4", "Нагрузка & момент"]);
+        let markers: Vec<_> = y2
+            .children()
+            .filter(|n| n.attribute("class") == Some("chart-y2-marker"))
+            .collect();
+        assert_eq!(markers.len(), 1);
+        assert!(markers[0]
+            .children()
+            .any(|n| n.attribute("stroke") == Some("#ae3c05")));
+        assert!(markers[0].children().any(|n| n.text() == Some("1000")));
         assert!(y2
             .children()
             .any(|n| n.attribute("stroke-dasharray").is_some()

@@ -6746,9 +6746,12 @@ mod tests {
             logarithmic: true,
             grid: true,
             grid_color: [12, 84, 176],
+            show_markers: true,
+            marker_values: [Some(1.), Some(100.)],
             numbers: false,
             divisions: 7,
             label: "Давление".into(),
+            ..Default::default()
         });
         options.appearance.traces[1].secondary_y = true;
         app.edit_chart(index);

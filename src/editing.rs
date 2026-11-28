@@ -1418,6 +1418,9 @@ pub struct SecondaryAxis {
     pub logarithmic: bool,
     pub grid: bool,
     pub grid_color: [u8; 3],
+    pub show_markers: bool,
+    pub marker_values: [Option<f64>; 2],
+    pub marker_color: [u8; 3],
     pub numbers: bool,
     pub divisions: u8,
     pub label: String,
@@ -1431,6 +1434,9 @@ impl Default for SecondaryAxis {
             logarithmic: false,
             grid: false,
             grid_color: Self::DEFAULT_GRID_COLOR,
+            show_markers: false,
+            marker_values: [None; 2],
+            marker_color: Self::DEFAULT_MARKER_COLOR,
             numbers: true,
             divisions: 4,
             label: String::new(),
@@ -1440,6 +1446,24 @@ impl Default for SecondaryAxis {
 
 impl SecondaryAxis {
     pub const DEFAULT_GRID_COLOR: [u8; 3] = [220, 231, 245];
+    pub const DEFAULT_MARKER_COLOR: [u8; 3] = [185, 54, 54];
+
+    /// Visible marker positions as fractions measured upwards from the bottom of the plot.
+    pub fn visible_markers(&self, [min, max]: [f64; 2]) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.marker_values
+            .iter()
+            .take(if self.show_markers { 2 } else { 0 })
+            .flatten()
+            .filter_map(move |&value| {
+                let mapped = if self.logarithmic {
+                    value.log10()
+                } else {
+                    value
+                };
+                (mapped.is_finite() && min <= mapped && mapped <= max && max > min)
+                    .then(|| (value, (mapped - min) / (max - min)))
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1646,6 +1670,18 @@ impl ChartOptions {
                 let [r, g, b] = y2.grid_color;
                 out.push_str(&format!(" grid-y2-color=\"{r:02x}{g:02x}{b:02x}\""));
             }
+            if y2.show_markers {
+                out.push_str(" show-markers-y2=\"true\"");
+            }
+            for (i, value) in y2.marker_values.iter().enumerate() {
+                if let Some(value) = value.filter(|v| v.is_finite()) {
+                    out.push_str(&format!(" y2-marker-{}=\"{value}\"", i + 1));
+                }
+            }
+            if y2.marker_color != SecondaryAxis::DEFAULT_MARKER_COLOR {
+                let [r, g, b] = y2.marker_color;
+                out.push_str(&format!(" y2-marker-color=\"{r:02x}{g:02x}{b:02x}\""));
+            }
             if !y2.numbers {
                 out.push_str(" numbers-y2=\"false\"");
             }
@@ -1667,6 +1703,14 @@ impl ChartOptions {
                 .filter(|v| v.is_finite())
         };
         let y2_enabled = node.attribute("y2") == Some("true");
+        let color = |attr, default| {
+            node.attribute(attr)
+                .filter(|text| text.len() == 6 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|text| u32::from_str_radix(text, 16).ok())
+                .map_or(default, |rgb| {
+                    [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]
+                })
+        };
         Self {
             log_x: node.attribute("log-x") == Some("true"),
             log_y: node.attribute("log-y") == Some("true"),
@@ -1685,13 +1729,10 @@ impl ChartOptions {
                 max: opt_f64("y2-max"),
                 logarithmic: node.attribute("log-y2") == Some("true"),
                 grid: node.attribute("grid-y2") == Some("true"),
-                grid_color: node
-                    .attribute("grid-y2-color")
-                    .filter(|text| text.len() == 6 && text.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .and_then(|text| u32::from_str_radix(text, 16).ok())
-                    .map_or(SecondaryAxis::DEFAULT_GRID_COLOR, |color| {
-                        [(color >> 16) as u8, (color >> 8) as u8, color as u8]
-                    }),
+                grid_color: color("grid-y2-color", SecondaryAxis::DEFAULT_GRID_COLOR),
+                show_markers: node.attribute("show-markers-y2") == Some("true"),
+                marker_values: [opt_f64("y2-marker-1"), opt_f64("y2-marker-2")],
+                marker_color: color("y2-marker-color", SecondaryAxis::DEFAULT_MARKER_COLOR),
                 numbers: node.attribute("numbers-y2") != Some("false"),
                 divisions: node
                     .attribute("divisions-y2")
@@ -3748,6 +3789,9 @@ mod tests {
             logarithmic: true,
             grid: true,
             grid_color: [12, 84, 176],
+            show_markers: true,
+            marker_values: [Some(200.), Some(1500.)],
+            marker_color: [174, 60, 5],
             numbers: false,
             divisions: 8,
             label: "Нагрузка & момент".into(),
