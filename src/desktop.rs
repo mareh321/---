@@ -15,7 +15,7 @@ use list_rs::{
     editing::{TextAlignment, TextFont, TextFormat},
     math_editor::{parse_source_to_slot, Cursor, MathEditor},
     number, read_xml, report,
-    rich_text::{ParagraphFormat, RichText as StyledText},
+    rich_text::{ParagraphFormat, ParagraphList, RichText as StyledText},
     sheet::Sheet,
     Calc,
 };
@@ -171,7 +171,10 @@ fn append_text_runs<'a>(
     }
 }
 
-fn paragraph_format_controls(ui: &mut egui::Ui, format: &mut ParagraphFormat) {
+fn paragraph_format_controls(
+    ui: &mut egui::Ui,
+    format: &mut ParagraphFormat,
+) -> Option<ParagraphList> {
     ui.label("Абзац");
     let styles = [
         (editing::TextStyle::Normal, "Обычный"),
@@ -192,6 +195,26 @@ fn paragraph_format_controls(ui: &mut egui::Ui, format: &mut ParagraphFormat) {
     ] {
         ui.selectable_value(&mut format.alignment, alignment, label);
     }
+    let lists = [
+        (ParagraphList::None, "Без списка"),
+        (ParagraphList::Bulleted, "Маркированный"),
+        (ParagraphList::Numbered, "Нумерованный"),
+    ];
+    let mut selected = None;
+    egui::ComboBox::from_id_salt("paragraph_list")
+        .selected_text(match format.list {
+            ParagraphList::None => "Без списка",
+            ParagraphList::Bulleted => "Маркированный",
+            ParagraphList::Numbered => "Нумерованный",
+        })
+        .show_ui(ui, |ui| {
+            for (list, label) in lists {
+                if ui.selectable_label(format.list == list, label).clicked() {
+                    selected = Some(list);
+                }
+            }
+        });
+    selected
 }
 
 fn paragraph_anchor(rect: Rect, alignment: TextAlignment) -> (f32, Align) {
@@ -3238,14 +3261,19 @@ impl Workbench {
                             .unwrap_or(0..0);
                         let before = rich.paragraph_format_at(range.start);
                         let mut paragraph = before;
-                        ui.horizontal_wrapped(|ui| paragraph_format_controls(ui, &mut paragraph));
-                        if before != paragraph {
+                        let list = ui
+                            .horizontal_wrapped(|ui| paragraph_format_controls(ui, &mut paragraph))
+                            .inner;
+                        if before != paragraph || list.is_some() {
                             rich.apply_paragraph_format(range.clone(), |format| {
                                 if before.style != paragraph.style {
                                     format.style = paragraph.style;
                                 }
                                 if before.alignment != paragraph.alignment {
                                     format.alignment = paragraph.alignment;
+                                }
+                                if let Some(list) = list {
+                                    format.list = list;
                                 }
                             });
                             *rich_active = true;
@@ -6274,11 +6302,40 @@ impl Workbench {
                     let mut text_height = 0.;
                     if let Some(rich) = &region.visual.rich_text {
                         for paragraph in rich.paragraphs() {
-                            let (x, align) = paragraph_anchor(rect, paragraph.format.alignment);
                             let heading = paragraph.format.style.heading_level();
                             let paragraph_color = if heading > 0 { INK } else { MUTED };
+                            let mut body_rect = rect;
+                            let marker = match paragraph.format.list {
+                                ParagraphList::None => None,
+                                ParagraphList::Bulleted => Some("•".to_owned()),
+                                ParagraphList::Numbered => Some(format!("{}.", paragraph.number)),
+                            };
+                            if let Some(marker) = marker {
+                                let format = paragraph
+                                    .runs
+                                    .first()
+                                    .map_or(TextFormat::for_heading(heading), |(_, format)| {
+                                        *format
+                                    });
+                                let font = FontId::new(
+                                    f32::from(format.size) * zoom,
+                                    text_font_family(format.font, format.bold, format.italic),
+                                );
+                                let marker =
+                                    ui.painter().layout_no_wrap(marker, font, paragraph_color);
+                                let indent = (marker.rect.width() + 9. * zoom)
+                                    .max(24. * zoom)
+                                    .min((rect.width() - 1.).max(0.));
+                                galleys.push((
+                                    Pos2::new(rect.left(), rect.top() + text_height),
+                                    marker,
+                                ));
+                                body_rect.min.x += indent;
+                            }
+                            let (x, align) =
+                                paragraph_anchor(body_rect, paragraph.format.alignment);
                             let mut job = egui::text::LayoutJob::default();
-                            job.wrap.max_width = rect.width().max(1.);
+                            job.wrap.max_width = body_rect.width().max(1.);
                             job.halign = align;
                             append_text_runs(&mut job, paragraph.runs, paragraph_color, zoom);
                             let galley = ui.painter().layout_job(job);
@@ -9073,6 +9130,65 @@ mod tests {
         ));
         assert!(html.contains("text-align:center"));
         assert!(html.contains("Материал\tСталь"));
+    }
+
+    #[test]
+    fn lists_keep_their_items_and_restart_after_a_plain_paragraph() {
+        let mut doc = Worksheet::blank().unwrap();
+        let body = "Сталь\nБетон\nПроверить\nСверить\nПримечание\nПодписать";
+        let mut rich = StyledText::plain(body, TextFormat::for_heading(0));
+        let mut start = 0;
+        for (line, list) in body.lines().zip([
+            ParagraphList::Bulleted,
+            ParagraphList::Bulleted,
+            ParagraphList::Numbered,
+            ParagraphList::Numbered,
+            ParagraphList::None,
+            ParagraphList::Numbered,
+        ]) {
+            rich.apply_paragraph_format(start..start, |format| format.list = list);
+            start += line.chars().count() + 1;
+        }
+        rich.sync(&body.replace("Сверить", "Сверить\nУточнить"));
+        let index = doc
+            .insert(Pos2::new(12., 20.), editing::NewRegion::Text(body))
+            .unwrap();
+        let id = doc.sheet.regions[index].source_id.clone();
+        let xml =
+            editing::replace_rich_text_region(&doc.xml, &id, &rich, editing::TextStyle::Normal)
+                .unwrap();
+        let items = editing::copy_regions(&xml, &[id]).unwrap();
+        let payload = editing::encode_region_clipboard(&items).unwrap();
+        let items = editing::decode_region_clipboard(&payload).unwrap();
+        let (copy, _) = editing::paste_regions(list_rs::BLANK, &items, 12., 20.).unwrap();
+        let reopened = Worksheet::load(&copy, "Списки".into(), None).unwrap();
+        let text = reopened.sheet.regions[0].visual.rich_text.as_ref().unwrap();
+        assert_eq!(text.body, rich.body);
+        assert_eq!(
+            text.paragraphs()
+                .map(|p| (p.format.list, p.number))
+                .collect::<Vec<_>>(),
+            [
+                (ParagraphList::Bulleted, 0),
+                (ParagraphList::Bulleted, 0),
+                (ParagraphList::Numbered, 1),
+                (ParagraphList::Numbered, 2),
+                (ParagraphList::Numbered, 3),
+                (ParagraphList::None, 0),
+                (ParagraphList::Numbered, 1)
+            ],
+        );
+        let html = report::render_html_report(
+            "Списки",
+            &reopened.sheet,
+            &HashMap::new(),
+            &reopened.page_settings,
+            None,
+        );
+        assert_eq!(html.matches("<ul ").count(), 1);
+        assert_eq!(html.matches("<ol ").count(), 2);
+        assert_eq!(html.matches("<li>").count(), 6);
+        assert!(html.contains("</li></ul><ol "));
     }
 
     #[test]

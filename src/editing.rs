@@ -1971,7 +1971,7 @@ impl ImageSpec {
     }
 }
 
-const LIST_NS: &str = "urn:list-rs:worksheet";
+pub(crate) const LIST_NS: &str = "urn:list-rs:worksheet";
 
 fn document(xml: &str) -> Calc<Document<'_>> {
     Document::parse_with_options(
@@ -2669,6 +2669,7 @@ pub(crate) fn region_text_format(text: Xml<'_, '_>) -> Option<TextFormat> {
     let read = |p| {
         if !named(p, WS, "p")
             || elements(p).next().is_some()
+            || p.attribute((LIST_NS, "list")).is_some()
             || p.attribute("style").unwrap_or("Normal") != style
         {
             return None;
@@ -3836,10 +3837,14 @@ pub fn replace_rich_text_region(
             ));
         }
         paragraphs.push_str(&format!(
-            r#"<p style="{}" text-align="{}" xml:space="preserve">"#,
+            r#"<p style="{}" text-align="{}" xml:space="preserve""#,
             escape(&style),
             paragraph.format.alignment.name(),
         ));
+        if let Some(list) = paragraph.format.list.xml_value() {
+            paragraphs.push_str(&format!(r#" xmlns:ls="{LIST_NS}" ls:list="{list}""#));
+        }
+        paragraphs.push('>');
         largest = largest.max(TextFormat::for_heading(paragraph.format.style.heading_level()).size);
         for (run, format) in paragraph.runs {
             largest = largest.max(format.size);

@@ -797,7 +797,26 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                 if region.visual.graphical {
                     let _ = write!(html, "<div class=\"chart-err\">{}</div>", escape_html(text));
                 } else if let Some(rich) = &region.visual.rich_text {
+                    use crate::rich_text::ParagraphList;
+                    let mut current_list = None;
                     for paragraph in rich.paragraphs() {
+                        let list = match paragraph.format.list {
+                            ParagraphList::None => None,
+                            ParagraphList::Bulleted => Some("ul"),
+                            ParagraphList::Numbered => Some("ol"),
+                        };
+                        if current_list != list {
+                            if let Some(tag) = current_list {
+                                let _ = write!(html, "</{tag}>");
+                            }
+                            if let Some(tag) = list {
+                                let _ = write!(html, r#"<{tag} style="padding-inline-start:2em">"#);
+                            }
+                            current_list = list;
+                        }
+                        if list.is_some() {
+                            html.push_str("<li>");
+                        }
                         let tag = match paragraph.format.style.heading_level() {
                             1 => "h1",
                             2 => "h2",
@@ -827,6 +846,12 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                                 escape_html(text)
                             );
                         }
+                        let _ = write!(html, "</{tag}>");
+                        if list.is_some() {
+                            html.push_str("</li>");
+                        }
+                    }
+                    if let Some(tag) = current_list {
                         let _ = write!(html, "</{tag}>");
                     }
                 } else if let Some(format) = region.visual.text_format {

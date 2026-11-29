@@ -1,5 +1,5 @@
 use crate::editing::{
-    paragraph_text_format, text_heading, TextAlignment, TextFont, TextFormat, TextStyle,
+    paragraph_text_format, text_heading, TextAlignment, TextFont, TextFormat, TextStyle, LIST_NS,
 };
 use crate::parse::{elements, named, Xml};
 use std::ops::Range;
@@ -18,12 +18,32 @@ pub struct RichText {
 pub struct ParagraphFormat {
     pub style: TextStyle,
     pub alignment: TextAlignment,
+    pub list: ParagraphList,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParagraphList {
+    #[default]
+    None,
+    Bulleted,
+    Numbered,
+}
+
+impl ParagraphList {
+    pub(crate) fn xml_value(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Bulleted => Some("bulleted"),
+            Self::Numbered => Some("numbered"),
+        }
+    }
 }
 
 pub struct RichParagraph<'a> {
     pub format: ParagraphFormat,
     pub text: &'a str,
     pub runs: Vec<(&'a str, TextFormat)>,
+    pub number: usize,
 }
 
 impl RichText {
@@ -37,7 +57,8 @@ impl RichText {
             paragraphs: vec![
                 ParagraphFormat {
                     style,
-                    alignment: format.alignment
+                    alignment: format.alignment,
+                    list: ParagraphList::None,
                 };
                 body.matches('\n').count() + 1
             ],
@@ -65,6 +86,12 @@ impl RichText {
             let paragraph_format = ParagraphFormat {
                 style,
                 alignment: format.alignment,
+                list: match paragraph.attribute((LIST_NS, "list")) {
+                    None => ParagraphList::None,
+                    Some("bulleted") => ParagraphList::Bulleted,
+                    Some("numbered") => ParagraphList::Numbered,
+                    _ => return None,
+                },
             };
             rich.paragraphs.push(paragraph_format);
             let start = rich.body.len();
@@ -235,10 +262,24 @@ impl RichText {
             .filter(|&&c| c == '\n')
             .count();
         let format = self.paragraphs[paragraph];
-        self.paragraphs.splice(
-            paragraph + 1..paragraph + 1 + removed,
-            std::iter::repeat_n(format, added),
-        );
+        let inserted = &after[common_start..after.len() - common_end];
+        if paragraph > 0
+            && before[left] == '\n'
+            && common_start == before.len() - common_end
+            && inserted.last() == Some(&'\n')
+            && self.paragraphs[paragraph - 1].list != ParagraphList::None
+        {
+            // The unchanged newline can belong to either side of the edit.
+            // Continue the list above while retaining the following paragraph.
+            let previous = self.paragraphs[paragraph - 1];
+            self.paragraphs
+                .splice(paragraph..paragraph, std::iter::repeat_n(previous, added));
+        } else {
+            self.paragraphs.splice(
+                paragraph + 1..paragraph + 1 + removed,
+                std::iter::repeat_n(format, added),
+            );
+        }
         self.formats.splice(
             common_start..before.len() - common_end,
             std::iter::repeat_n(inherited, after.len() - common_start - common_end),
@@ -301,6 +342,7 @@ impl RichText {
 
     pub fn paragraphs(&self) -> impl Iterator<Item = RichParagraph<'_>> {
         let mut start = 0;
+        let mut number = 0;
         self.body
             .split('\n')
             .zip(&self.paragraphs)
@@ -308,7 +350,17 @@ impl RichText {
                 let end = start + text.chars().count();
                 let runs = collect_runs(text, &self.formats[start..end]);
                 start = end + 1;
-                RichParagraph { format, text, runs }
+                number = if format.list == ParagraphList::Numbered {
+                    number + 1
+                } else {
+                    0
+                };
+                RichParagraph {
+                    format,
+                    text,
+                    runs,
+                    number,
+                }
             })
     }
 }
