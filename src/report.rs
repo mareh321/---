@@ -796,7 +796,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
             if let Some(text) = &region.text {
                 if region.visual.graphical {
                     let _ = write!(html, "<div class=\"chart-err\">{}</div>", escape_html(text));
-                } else if let Some(rich) = &region.visual.rich_text {
+                } else if let Some(rich) = sheet.rendered_rich_text(idx, precision) {
                     use crate::rich_text::ParagraphList;
                     let mut current_list = None;
                     for paragraph in rich.paragraphs() {

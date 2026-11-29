@@ -11,6 +11,7 @@ const WS: &str = "http://schemas.mathsoft.com/worksheet30";
 #[derive(Clone, Debug)]
 pub struct RichText {
     pub body: String,
+    pub inline_math: bool,
     paragraphs: Vec<ParagraphFormat>,
     formats: Vec<RunFormat>,
     initial: RunFormat,
@@ -101,6 +102,7 @@ impl RichText {
         };
         Self {
             body: body.to_owned(),
+            inline_math: false,
             paragraphs: vec![
                 ParagraphFormat {
                     style,
@@ -118,6 +120,7 @@ impl RichText {
         let first = elements(text).next()?;
         let initial = paragraph_text_format(first)?;
         let mut rich = Self::plain("", initial);
+        rich.inline_math = text.attribute((LIST_NS, "inline-math")) == Some("true");
         rich.paragraphs.clear();
         for (index, paragraph) in elements(text).enumerate() {
             if !named(paragraph, WS, "p") {
@@ -386,6 +389,7 @@ impl RichText {
             return 0;
         }
         let mut updated = Self::plain("", self.initial.text);
+        updated.inline_math = self.inline_math;
         updated.paragraphs[0] = self.paragraphs[0];
         let mut last_byte = 0;
         let mut last_char = 0;
@@ -435,6 +439,37 @@ impl RichText {
 
     pub fn runs(&self) -> Vec<TextRun<'_>> {
         collect_runs(&self.body, &self.formats)
+    }
+
+    pub(crate) fn with_inline_results<'a>(
+        &self,
+        results: impl Iterator<Item = (&'a Range<usize>, String)>,
+    ) -> Self {
+        let mut rendered = Self {
+            body: String::with_capacity(self.body.len()),
+            inline_math: self.inline_math,
+            paragraphs: self.paragraphs.clone(),
+            formats: Vec::with_capacity(self.formats.len()),
+            initial: self.initial.clone(),
+        };
+        let mut last_byte = 0;
+        let mut last_char = 0;
+        for (bytes, value) in results {
+            let unchanged = &self.body[last_byte..bytes.start];
+            let start = last_char + unchanged.chars().count();
+            rendered.body.push_str(unchanged);
+            rendered
+                .formats
+                .extend_from_slice(&self.formats[last_char..start]);
+            rendered.push(&value, &self.formats[start]);
+            last_byte = bytes.end;
+            last_char = start + self.body[bytes.clone()].chars().count();
+        }
+        rendered.body.push_str(&self.body[last_byte..]);
+        rendered
+            .formats
+            .extend_from_slice(&self.formats[last_char..]);
+        rendered
     }
 
     pub fn paragraphs(&self) -> impl Iterator<Item = RichParagraph<'_>> {

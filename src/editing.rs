@@ -2672,6 +2672,13 @@ pub(crate) fn paragraph_text_format(p: Xml<'_, '_>) -> Option<TextFormat> {
 }
 
 pub(crate) fn region_text_format(text: Xml<'_, '_>) -> Option<TextFormat> {
+    if text.attribute((LIST_NS, "inline-math")) == Some("true") {
+        return None;
+    }
+    uniform_text_format(text)
+}
+
+fn uniform_text_format(text: Xml<'_, '_>) -> Option<TextFormat> {
     let mut paragraphs = elements(text);
     let first = paragraphs.next()?;
     let style = first.attribute("style").unwrap_or("Normal");
@@ -3641,7 +3648,7 @@ pub fn replace_text_region(
         .and_then(|p| p.attribute("style"));
     let retained_format = previous
         .filter(|name| TextStyle::from_heading_level(text_heading(name)) == style)
-        .and_then(|name| region_text_format(text_node).map(|format| (name, format)));
+        .and_then(|name| uniform_text_format(text_node).map(|format| (name, format)));
     let (style_name, paragraph_attrs) = match retained_format {
         Some((name, format)) => (name, format!(" text-align=\"{}\"", format.alignment.name())),
         None => (style.xmcd_name(), String::new()),
@@ -3906,6 +3913,13 @@ pub fn replace_rich_text_region(
         (region_range.start..region_end, region_opening),
         (start..end, paragraphs),
     ];
+    if let Some(attribute) = text.attribute_node((LIST_NS, "inline-math")) {
+        changes.push((attribute.range_value(), rich.inline_math.to_string()));
+    } else if rich.inline_math {
+        let opening = set_xml_attr(&plain[range.start..start], "xmlns:list", LIST_NS);
+        let opening = set_xml_attr(&opening, "list:inline-math", "true");
+        changes.push((range.start..start, opening));
+    }
     if !definitions.is_empty() {
         changes.push(append_child(&plain, styles, &definitions));
     }

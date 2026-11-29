@@ -18,10 +18,60 @@ pub struct Region {
     pub visual: RegionVisual,
     #[cfg(feature = "mcp")]
     defines_name: bool,
+    #[cfg(feature = "mcp")]
+    inline_math: Vec<InlineCalculation>,
     input_unit: Option<Value>,
     formula: Option<Calc<Expr>>,
     snapshot: Option<Calc<Datum>>,
     display_unit: Option<(String, Expr)>,
+}
+
+#[cfg(feature = "mcp")]
+struct InlineCalculation {
+    source: std::ops::Range<usize>,
+    expression: Calc<Expr>,
+    result: Option<Calc<Value>>,
+}
+
+#[cfg(feature = "mcp")]
+fn inline_calculations(text: &str, compiler: &mut Compiler<'_>) -> Vec<InlineCalculation> {
+    use crate::editing::FormulaSource;
+
+    let mut calculations = Vec::new();
+    let mut line_offset = 0;
+    for line in text.split('\n') {
+        let mut offset = 0;
+        while let Some(open) = line[offset..].find("{{") {
+            let start = offset + open;
+            let inner = start + 2;
+            let Some(close) = line[inner..].find("}}") else {
+                break;
+            };
+            let end = inner + close;
+            let source = &line[inner..end];
+            if let Some(nested) = source.find("{{") {
+                offset = inner + nested;
+                continue;
+            }
+            let expression = (|| {
+                let xml = FormulaSource::default().replacement("", source.trim())?;
+                let document = Document::parse(&xml).map_err(|error| error.to_string())?;
+                let statement = document.root_element();
+                if !named(statement, ML, "eval") {
+                    return Err("требуется численное выражение".into());
+                }
+                compiler.expression(parse::eval_operand(statement))
+            })();
+            calculations.push(InlineCalculation {
+                source: line_offset + start..line_offset + end + 2,
+                expression,
+                result: None,
+            });
+            offset = end + 2;
+        }
+        line_offset += line.len() + 1;
+    }
+    calculations
 }
 
 impl Region {
@@ -432,6 +482,8 @@ impl Sheet {
                     visual: RegionVisual::default(),
                     #[cfg(feature = "mcp")]
                     defines_name: false,
+                    #[cfg(feature = "mcp")]
+                    inline_math: Vec::new(),
                     input_unit: None,
                     formula: None,
                     snapshot: None,
@@ -510,6 +562,8 @@ impl Sheet {
             visual: RegionVisual::new(node),
             #[cfg(feature = "mcp")]
             defines_name: false,
+            #[cfg(feature = "mcp")]
+            inline_math: Vec::new(),
             input_unit: None,
             formula: None,
             snapshot: None,
@@ -545,6 +599,12 @@ impl Sheet {
                     }
                     if let Some((_, unit_expr)) = &mut child_region.display_unit {
                         unit_expr.shift_refs(offset);
+                    }
+                    #[cfg(feature = "mcp")]
+                    for calculation in &mut child_region.inline_math {
+                        if let Ok(expression) = &mut calculation.expression {
+                            expression.shift_refs(offset);
+                        }
                     }
                     self.regions.push(child_region);
                 }
@@ -582,6 +642,19 @@ impl Sheet {
                 #[cfg(feature = "mcp")]
                 {
                     region.text = content.map(|node| region.visual.set_text(node));
+                    if let Some(rich) = region
+                        .visual
+                        .rich_text
+                        .as_ref()
+                        .filter(|rich| rich.inline_math)
+                    {
+                        let mut compiler = Compiler {
+                            names,
+                            deps: &mut deps,
+                            default_origin: self.default_origin,
+                        };
+                        region.inline_math = inline_calculations(&rich.body, &mut compiler);
+                    }
                 }
             }
             Some("math") => {
@@ -815,6 +888,16 @@ impl Sheet {
     }
 
     fn evaluate(&mut self, index: usize) -> bool {
+        #[cfg(feature = "mcp")]
+        for calculation in &mut self.regions[index].inline_math {
+            let result = calculation
+                .expression
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|expression| expression.eval(&self.cache))
+                .and_then(|datum| datum.scalar());
+            calculation.result = Some(result);
+        }
         if let Some(formula) = &self.regions[index].formula {
             let result = match (self.overrides[index], formula) {
                 (Some(value), _) => Ok(value.into()),
@@ -825,6 +908,36 @@ impl Sheet {
             return true;
         }
         false
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn rendered_rich_text(
+        &self,
+        index: usize,
+        precision: Option<usize>,
+    ) -> Option<std::borrow::Cow<'_, crate::rich_text::RichText>> {
+        use std::borrow::Cow;
+
+        let region = self.regions.get(index)?;
+        let rich = region.visual.rich_text.as_ref()?;
+        if region.inline_math.is_empty() {
+            return Some(Cow::Borrowed(rich));
+        }
+        let digits = precision.unwrap_or(12);
+        let rendered = rich.with_inline_results(region.inline_math.iter().map(|calculation| {
+            let expression =
+                rich.body[calculation.source.start + 2..calculation.source.end - 2].trim();
+            let value = match &calculation.result {
+                Some(Ok(value)) => value.format_precision(digits),
+                Some(Err(error)) => format!(
+                    "[ошибка: {}]",
+                    error.split_whitespace().collect::<Vec<_>>().join(" ")
+                ),
+                None => "[нет результата]".into(),
+            };
+            (&calculation.source, format!("{expression} = {value}"))
+        }));
+        Some(Cow::Owned(rendered))
     }
 
     pub fn full(&mut self) -> usize {
@@ -1554,6 +1667,53 @@ impl Sheet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn inline_calculations_respect_scope_and_follow_incremental_input_changes() {
+        use crate::editing::{
+            insert_region, replace_rich_text_region, NewRegion, TextFormat, TextStyle,
+        };
+        use crate::rich_text::RichText;
+
+        let (xml, _) = insert_region(crate::BLANK, 20., 20., NewRegion::Formula("x := 2")).unwrap();
+        let source = "Площадь: {{ x^2 }}. Длина: {{ x*m }}. {{ y }}\n{{ x := 9 }}";
+        let (xml, first) = insert_region(&xml, 20., 70., NewRegion::Text(source)).unwrap();
+        let (xml, _) = insert_region(&xml, 20., 170., NewRegion::Formula("x := 4")).unwrap();
+        let (xml, second) = insert_region(&xml, 20., 200., NewRegion::Text("{{ x }}")).unwrap();
+        let (xml, _) = insert_region(&xml, 20., 260., NewRegion::Formula("y := 7")).unwrap();
+
+        let mut early = RichText::plain(source, TextFormat::for_heading(0));
+        early.inline_math = true;
+        let xml = replace_rich_text_region(&xml, &first, &early, TextStyle::Normal).unwrap();
+        let mut late = RichText::plain("{{ x }}", TextFormat::for_heading(0));
+        late.inline_math = true;
+        let xml = replace_rich_text_region(&xml, &second, &late, TextStyle::Normal).unwrap();
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let rendered = sheet.rendered_rich_text(1, None).unwrap();
+        assert!(rendered.body.contains("Площадь: x^2 = 4."));
+        assert!(rendered.body.contains("Длина: x*m = 2 m."));
+        assert!(rendered.body.contains("y = [ошибка:"));
+        assert!(rendered
+            .body
+            .contains("x := 9 = [ошибка: требуется численное выражение]"));
+        assert_eq!(sheet.rendered_rich_text(3, None).unwrap().body, "x = 4");
+
+        sheet.set(0, Some(5.), None).unwrap();
+        assert_eq!(sheet.incremental(), 2);
+        let rendered = sheet.rendered_rich_text(1, None).unwrap();
+        assert!(rendered.body.contains("Площадь: x^2 = 25."));
+        assert!(rendered.body.contains("Длина: x*m = 5 m."));
+        assert_eq!(sheet.rendered_rich_text(3, None).unwrap().body, "x = 4");
+        assert_eq!(sheet.regions[1].text.as_deref(), Some(source));
+
+        early.inline_math = false;
+        let xml = replace_rich_text_region(&xml, &first, &early, TextStyle::Normal).unwrap();
+        let mut disabled = Sheet::import(&xml).unwrap();
+        disabled.full();
+        assert_eq!(disabled.rendered_rich_text(1, None).unwrap().body, source);
+    }
 
     #[test]
     fn user_function_range_and_array_follow_input_changes() {

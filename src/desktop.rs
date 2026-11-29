@@ -3288,6 +3288,15 @@ impl Workbench {
                     }
                     if let Some(rich) = rich {
                         rich.sync(body);
+                        if ui
+                            .checkbox(&mut rich.inline_math, "Формулы в тексте")
+                            .changed()
+                        {
+                            *rich_active = true;
+                        }
+                        if rich.inline_math {
+                            ui.label("Например: {{ x^2 }}");
+                        }
                         let mut restore_selection = false;
                         let range = selection
                             .map(|range| range.as_sorted_char_range())
@@ -6382,10 +6391,14 @@ impl Workbench {
                         next = Some((index, ctrl_held));
                     }
                 } else {
+                    let rendered = self
+                        .document
+                        .sheet
+                        .rendered_rich_text(index, self.document.precision);
                     let mut galleys = Vec::new();
                     let mut text_height = 0.;
                     let mut char_start = 0;
-                    if let Some(rich) = &region.visual.rich_text {
+                    if let Some(rich) = &rendered {
                         for paragraph in rich.paragraphs() {
                             let heading = paragraph.format.style.heading_level();
                             let paragraph_color = if heading > 0 { INK } else { MUTED };
@@ -6481,7 +6494,7 @@ impl Workbench {
                         Sense::click_and_drag(),
                     );
                     let link = response.hover_pos().and_then(|pointer| {
-                        let rich = region.visual.rich_text.as_ref()?;
+                        let rich = rendered.as_ref()?;
                         galleys.iter().find_map(|(anchor, galley, start)| {
                             let start = (*start)?;
                             let local = pointer - *anchor;
@@ -9323,7 +9336,7 @@ mod tests {
     }
 
     #[test]
-    fn text_dialog_applies_lists_indices_and_links_to_selected_text() {
+    fn text_dialog_preserves_lists_indices_links_and_inline_calculations() {
         use egui::{Event, FullOutput, Modifiers, PointerButton};
 
         fn text_shape<'a>(frame: &'a FullOutput, text: &str) -> &'a egui::epaint::TextShape {
@@ -9340,7 +9353,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
-        let body = "Сталь\nБетон\nПроверить\nСверить\nПримечание\nПодписать";
+        let body = "Сталь\nБетон\nПроверить\nСверить\nПримечание: {{ 2^3 }}\nПодписать";
         let index = app
             .document
             .insert(Pos2::new(12., 20.), editing::NewRegion::Text(body))
@@ -9461,6 +9474,12 @@ mod tests {
         tick(vec![button(save_link, false)]);
         frame = tick(vec![]);
 
+        let math = text_shape(&frame, "Формулы в тексте")
+            .visual_bounding_rect()
+            .center();
+        tick(vec![Event::PointerMoved(math), button(math, true)]);
+        tick(vec![button(math, false)]);
+        frame = tick(vec![]);
         let apply = text_shape(&frame, "Применить")
             .visual_bounding_rect()
             .center();
@@ -9522,6 +9541,7 @@ mod tests {
         assert!(html.contains(">Бетон</sub>"));
         let href = r#"href="https://example.com/guide?a=1&amp;b=2""#;
         assert!(html.contains(href));
+        assert!(html.contains("Примечание: 2^3 = 8"));
         let source = &reopened.sheet.regions[index];
         let items = editing::copy_regions(&reopened.xml, &[source.source_id.clone()]).unwrap();
         let payload = editing::encode_region_clipboard(&items).unwrap();
@@ -9533,6 +9553,7 @@ mod tests {
         assert!(copied.contains("<sup "));
         assert!(copied.contains(">Бетон</sub>"));
         assert!(copied.contains(href));
+        assert!(copied.contains("Примечание: 2^3 = 8"));
         assert_eq!(copied.matches("<ol ").count(), 2);
     }
 
