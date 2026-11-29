@@ -840,9 +840,19 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                             } else {
                                 "none"
                             };
+                            let tag = match format.script {
+                                crate::editing::TextScript::Baseline => "span",
+                                crate::editing::TextScript::Superscript => "sup",
+                                crate::editing::TextScript::Subscript => "sub",
+                            };
+                            let size = if tag == "span" {
+                                size.to_string()
+                            } else {
+                                format!("{:.2}", f64::from(size) * 0.72)
+                            };
                             let _ = write!(
                                 html,
-                                r#"<span style="font-family:'{font}';font-size:{size}pt;font-weight:{weight};font-style:{slant};text-decoration:{underline}">{}</span>"#,
+                                r#"<{tag} style="font-family:'{font}';font-size:{size}pt;font-weight:{weight};font-style:{slant};text-decoration:{underline}">{}</{tag}>"#,
                                 escape_html(text)
                             );
                         }

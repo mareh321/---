@@ -1,5 +1,6 @@
 use crate::editing::{
-    paragraph_text_format, text_heading, TextAlignment, TextFont, TextFormat, TextStyle, LIST_NS,
+    paragraph_text_format, text_heading, TextAlignment, TextFont, TextFormat, TextScript,
+    TextStyle, LIST_NS,
 };
 use crate::parse::{elements, named, Xml};
 use std::ops::Range;
@@ -143,6 +144,12 @@ impl RichText {
                 "i" => next.italic = true,
                 "u" => next.underline = true,
                 "f" => {
+                    next.script = match node.attribute((LIST_NS, "script")) {
+                        None => next.script,
+                        Some("super") => TextScript::Superscript,
+                        Some("sub") => TextScript::Subscript,
+                        _ => return None,
+                    };
                     if !matches!(node.attribute("charset"), None | Some("0")) {
                         return None;
                     }

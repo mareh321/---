@@ -2552,6 +2552,13 @@ impl TextAlignment {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextScript {
+    Baseline,
+    Superscript,
+    Subscript,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextFormat {
     pub font: TextFont,
     pub size: u16,
@@ -2559,6 +2566,7 @@ pub struct TextFormat {
     pub italic: bool,
     pub underline: bool,
     pub alignment: TextAlignment,
+    pub script: TextScript,
 }
 
 impl TextFormat {
@@ -2574,6 +2582,7 @@ impl TextFormat {
             italic: false,
             underline: false,
             alignment: TextAlignment::Left,
+            script: TextScript::Baseline,
         }
     }
 }
@@ -3858,8 +3867,18 @@ pub fn replace_rich_text_region(
                     body = format!("<{tag}>{body}</{tag}>");
                 }
             }
+            let script = match format.script {
+                TextScript::Baseline => "",
+                TextScript::Superscript => r#" ls:script="super""#,
+                TextScript::Subscript => r#" ls:script="sub""#,
+            };
+            let namespace = if script.is_empty() {
+                String::new()
+            } else {
+                format!(r#" xmlns:ls="{LIST_NS}""#)
+            };
             paragraphs.push_str(&format!(
-                r#"<f family="{}" charset="0" size="{}">{body}</f>"#,
+                r#"<f family="{}" charset="0" size="{}"{namespace}{script}>{body}</f>"#,
                 format.font.name(),
                 format.size,
             ));

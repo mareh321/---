@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 use list_rs::{
     data_io, display_number, editing,
-    editing::{TextAlignment, TextFont, TextFormat},
+    editing::{TextAlignment, TextFont, TextFormat, TextScript},
     math_editor::{parse_source_to_slot, Cursor, MathEditor},
     number, read_xml, report,
     rich_text::{ParagraphFormat, ParagraphList, RichText as StyledText},
@@ -149,8 +149,13 @@ fn append_text_runs<'a>(
     scale: f32,
 ) {
     for (text, format) in runs {
+        let (font_scale, valign) = match format.script {
+            TextScript::Baseline => (1., Align::BOTTOM),
+            TextScript::Superscript => (0.72, Align::TOP),
+            TextScript::Subscript => (0.72, Align::BOTTOM),
+        };
         let font = FontId::new(
-            f32::from(format.size) * scale,
+            f32::from(format.size) * scale * font_scale,
             text_font_family(format.font, format.bold, format.italic),
         );
         let underline = if format.underline {
@@ -165,6 +170,7 @@ fn append_text_runs<'a>(
                 font_id: font,
                 color,
                 underline,
+                valign,
                 ..Default::default()
             },
         );
@@ -256,6 +262,22 @@ fn fragment_format_controls(ui: &mut egui::Ui, format: &mut TextFormat) {
         ),
     ] {
         ui.toggle_value(value, label).on_hover_text(tip);
+    }
+    for (script, label, hint) in [
+        (TextScript::Superscript, "x²", "Верхний индекс"),
+        (TextScript::Subscript, "x₂", "Нижний индекс"),
+    ] {
+        if ui
+            .selectable_label(format.script == script, label)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            format.script = if format.script == script {
+                TextScript::Baseline
+            } else {
+                script
+            };
+        }
     }
 }
 
@@ -3301,6 +3323,9 @@ impl Workbench {
                                         }
                                         if before.underline != format.underline {
                                             value.underline = format.underline;
+                                        }
+                                        if before.script != format.script {
+                                            value.script = format.script;
                                         }
                                     });
                                     *rich_active = true;
@@ -8974,6 +8999,7 @@ mod tests {
             italic: true,
             underline: true,
             alignment: TextAlignment::Center,
+            script: TextScript::Baseline,
         };
         app.apply_text_format(text, format).unwrap();
         assert_eq!(
@@ -9189,6 +9215,161 @@ mod tests {
         assert_eq!(html.matches("<ol ").count(), 2);
         assert_eq!(html.matches("<li>").count(), 6);
         assert!(html.contains("</li></ul><ol "));
+    }
+
+    #[test]
+    fn text_dialog_applies_lists_and_indices_to_selected_text() {
+        use egui::{Event, FullOutput, Modifiers, PointerButton};
+
+        fn text_shape<'a>(frame: &'a FullOutput, text: &str) -> &'a egui::epaint::TextShape {
+            frame
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing rendered text: {text}"))
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let body = "Сталь\nБетон\nПроверить\nСверить\nПримечание\nПодписать";
+        let index = app
+            .document
+            .insert(Pos2::new(12., 20.), editing::NewRegion::Text(body))
+            .unwrap();
+        app.edit_text(index);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut time = 0.0;
+        let mut tick = |events| {
+            time += 0.35;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.workspace(ctx);
+                    app.insert_dialog(ctx);
+                },
+            )
+        };
+        tick(vec![]);
+        let mut frame = tick(vec![]);
+        for (first, last, label) in [
+            ("Сталь", "Бетон", "Маркированный"),
+            ("Проверить", "Сверить", "Нумерованный"),
+            ("Подписать", "Подписать", "Нумерованный"),
+        ] {
+            let field = text_shape(&frame, body);
+            let cursor = |byte| {
+                let index = body[..byte].chars().count();
+                let local = field
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(index));
+                field.pos + local.center().to_vec2()
+            };
+            let start = cursor(body.find(first).unwrap());
+            let end = cursor(body.find(last).unwrap() + last.len());
+            tick(vec![Event::PointerMoved(start), button(start, true)]);
+            tick(vec![Event::PointerMoved(end)]);
+            frame = tick(vec![button(end, false)]);
+
+            let control = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(shape)
+                        if matches!(
+                            shape.galley.text(),
+                            "Без списка" | "Маркированный" | "Нумерованный"
+                        ) =>
+                    {
+                        Some(shape.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("list control");
+            tick(vec![Event::PointerMoved(control), button(control, true)]);
+            tick(vec![button(control, false)]);
+            frame = tick(vec![]);
+            let option = text_shape(&frame, label).visual_bounding_rect().center();
+            tick(vec![Event::PointerMoved(option), button(option, true)]);
+            tick(vec![button(option, false)]);
+            frame = tick(vec![]);
+        }
+        for (word, label) in [("Сталь", "x²"), ("Бетон", "x₂")] {
+            let field = text_shape(&frame, body);
+            let start_index = body[..body.find(word).unwrap()].chars().count();
+            let cursor = |index| {
+                field.pos
+                    + field
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(index))
+                        .center()
+                        .to_vec2()
+            };
+            let start = cursor(start_index);
+            let end = cursor(start_index + word.chars().count());
+            tick(vec![Event::PointerMoved(start), button(start, true)]);
+            tick(vec![Event::PointerMoved(end)]);
+            frame = tick(vec![button(end, false)]);
+            let control = text_shape(&frame, label).visual_bounding_rect().center();
+            tick(vec![Event::PointerMoved(control), button(control, true)]);
+            tick(vec![button(control, false)]);
+            frame = tick(vec![]);
+        }
+        let apply = text_shape(&frame, "Применить")
+            .visual_bounding_rect()
+            .center();
+        tick(vec![Event::PointerMoved(apply), button(apply, true)]);
+        tick(vec![button(apply, false)]);
+        let sheet = tick(vec![]);
+        let markers: Vec<_> = sheet
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if matches!(text.galley.text(), "•" | "1." | "2.") => {
+                    Some(text.galley.text())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers, ["•", "•", "1.", "2.", "1."]);
+        assert!(app.insertion.is_none());
+        let xml = app.document.export().unwrap();
+        let path =
+            std::env::temp_dir().join(format!("list-rs-text-dialog-{}.xmcd", std::process::id()));
+        editing::write_copy(&path, &xml).unwrap();
+        let reopened = Worksheet::from_path(path.clone());
+        std::fs::remove_file(&path).unwrap();
+        let reopened = reopened.unwrap();
+        assert_eq!(reopened.sheet.regions[index].text.as_deref(), Some(body));
+        let html = reopened.build_html_report();
+        assert_eq!(html.matches("<ul ").count(), 1);
+        assert_eq!(html.matches("<ol ").count(), 2);
+        assert!(html.contains("<sup "));
+        assert!(html.contains(">Бетон</sub>"));
+        let source = &reopened.sheet.regions[index];
+        let items = editing::copy_regions(&reopened.xml, &[source.source_id.clone()]).unwrap();
+        let payload = editing::encode_region_clipboard(&items).unwrap();
+        let mut target = Workbench::new(&ctx, None).unwrap();
+        target
+            .paste_system_text(&payload, Pos2::new(12., 20.), SheetPaste::Auto)
+            .unwrap();
+        let copied = target.document.build_html_report();
+        assert!(copied.contains("<sup "));
+        assert!(copied.contains(">Бетон</sub>"));
+        assert_eq!(copied.matches("<ol ").count(), 2);
     }
 
     #[test]
