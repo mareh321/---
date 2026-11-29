@@ -834,6 +834,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                         for run in paragraph.runs {
                             let format = run.format;
                             let font = format.font.name();
+                            let fallback = format.font.generic_family();
                             let size = format.size;
                             let weight = if format.bold { "bold" } else { "normal" };
                             let slant = if format.italic { "italic" } else { "normal" };
@@ -867,7 +868,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                             }
                             let _ = write!(
                                 html,
-                                r#"<{tag} style="font-family:'{font}';font-size:{size}pt;font-weight:{weight};font-style:{slant};text-decoration:{underline}">{}</{tag}>"#,
+                                r#"<{tag} style="font-family:'{font}',{fallback};font-size:{size}pt;font-weight:{weight};font-style:{slant};text-decoration:{underline}">{}</{tag}>"#,
                                 escape_html(run.text)
                             );
                         }
@@ -889,6 +890,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                         _ => ("p", "txt"),
                     };
                     let font = format.font.name();
+                    let fallback = format.font.generic_family();
                     let size = format.size;
                     let weight = if format.bold { "bold" } else { "normal" };
                     let slant = if format.italic { "italic" } else { "normal" };
@@ -900,7 +902,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                     let alignment = format.alignment.name();
                     let _ = write!(
                         html,
-                        "<{tag} class=\"{class}\" style=\"font-family:'{font}';font-size:{size}pt;font-weight:{weight};font-style:{slant};text-decoration:{underline};text-align:{alignment};white-space:pre-wrap;tab-size:4\">{}</{tag}>",
+                        "<{tag} class=\"{class}\" style=\"font-family:'{font}',{fallback};font-size:{size}pt;font-weight:{weight};font-style:{slant};text-decoration:{underline};text-align:{alignment};white-space:pre-wrap;tab-size:4\">{}</{tag}>",
                         escape_html(text)
                     );
                 } else {

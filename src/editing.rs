@@ -2518,18 +2518,60 @@ impl TextStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextFont {
     Arial,
+    Calibri,
+    Cambria,
+    Consolas,
+    Georgia,
+    SegoeUi,
+    Tahoma,
     Times,
     Courier,
+    Trebuchet,
+    Verdana,
 }
 
 impl TextFont {
-    pub const OPTIONS: [Self; 3] = [Self::Arial, Self::Times, Self::Courier];
+    pub const OPTIONS: [Self; 11] = [
+        Self::Arial,
+        Self::Calibri,
+        Self::Cambria,
+        Self::Consolas,
+        Self::Courier,
+        Self::Georgia,
+        Self::SegoeUi,
+        Self::Tahoma,
+        Self::Times,
+        Self::Trebuchet,
+        Self::Verdana,
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::OPTIONS
+            .into_iter()
+            .find(|font| font.name().eq_ignore_ascii_case(name))
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Arial => "Arial",
+            Self::Calibri => "Calibri",
+            Self::Cambria => "Cambria",
+            Self::Consolas => "Consolas",
+            Self::Georgia => "Georgia",
+            Self::SegoeUi => "Segoe UI",
+            Self::Tahoma => "Tahoma",
             Self::Times => "Times New Roman",
             Self::Courier => "Courier New",
+            Self::Trebuchet => "Trebuchet MS",
+            Self::Verdana => "Verdana",
+        }
+    }
+
+    pub(crate) fn generic_family(self) -> &'static str {
+        match self {
+            Self::Cambria | Self::Georgia | Self::Times => "serif",
+            Self::Consolas | Self::Courier => "monospace",
+            _ => "sans-serif",
         }
     }
 }
@@ -2633,9 +2675,7 @@ pub(crate) fn paragraph_text_format(p: Xml<'_, '_>) -> Option<TextFormat> {
             .attribute("font-family")
             .filter(|name| *name != "inherit")
         {
-            format.font = TextFont::OPTIONS
-                .into_iter()
-                .find(|font| font.name().eq_ignore_ascii_case(name))?;
+            format.font = TextFont::from_name(name)?;
         }
         if let Some(size) = inline
             .attribute("font-size")

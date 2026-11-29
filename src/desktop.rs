@@ -43,64 +43,119 @@ const MENU_BG: Color32 = Color32::from_rgb(13, 22, 38);
 const ERROR_DARK: Color32 = Color32::from_rgb(255, 138, 128);
 const WARN_DARK: Color32 = Color32::from_rgb(255, 222, 138);
 
-fn install_fonts(ctx: &egui::Context) {
+fn windows_font(
+    fonts: &mut FontDefinitions,
+    directory: &Path,
+    file: &str,
+    index: u32,
+) -> Option<String> {
+    let name = format!("{file}#{index}");
+    if let std::collections::btree_map::Entry::Vacant(entry) = fonts.font_data.entry(name.clone()) {
+        let mut data = FontData::from_owned(std::fs::read(directory.join(file)).ok()?);
+        data.index = index;
+        entry.insert(Arc::new(data));
+    }
+    Some(name)
+}
+
+fn worksheet_fonts(directory: Option<&Path>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    if let Some(windows) = std::env::var_os("WINDIR") {
-        let directory = PathBuf::from(windows).join("Fonts");
-        for (name, file, family) in [
-            ("worksheet_ui", "segoeui.ttf", FontFamily::Proportional),
-            ("worksheet_code", "consola.ttf", FontFamily::Monospace),
+    if let Some(directory) = directory {
+        for (file, family) in [
+            ("segoeui.ttf", FontFamily::Proportional),
+            ("consola.ttf", FontFamily::Monospace),
         ] {
-            if let Ok(data) = std::fs::read(directory.join(file)) {
-                fonts
-                    .font_data
-                    .insert(name.into(), Arc::new(FontData::from_owned(data)));
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .insert(0, name.into());
+            if let Some(name) = windows_font(&mut fonts, directory, file, 0) {
+                fonts.families.entry(family).or_default().insert(0, name);
             }
         }
-        if let Ok(data) = std::fs::read(directory.join("cambria.ttc")) {
-            let name = "worksheet_math";
-            let mut math_font = FontData::from_owned(data);
-            math_font.index = 1;
-            fonts.font_data.insert(name.into(), Arc::new(math_font));
+        if let Some(name) = windows_font(&mut fonts, directory, "cambria.ttc", 1) {
             for family in [FontFamily::Proportional, FontFamily::Monospace] {
                 let order = fonts.families.entry(family).or_default();
-                order.insert(1.min(order.len()), name.into());
+                order.insert(1.min(order.len()), name.clone());
             }
         }
     }
-    let windows_fonts = std::env::var_os("WINDIR").map(|path| PathBuf::from(path).join("Fonts"));
-    for (font, prefix) in [
-        (TextFont::Arial, "arial"),
-        (TextFont::Times, "times"),
-        (TextFont::Courier, "cour"),
-    ] {
-        for (bold, italic, suffix) in [
-            (false, false, ""),
-            (true, false, "bd"),
-            (false, true, "i"),
-            (true, true, "bi"),
-        ] {
-            let family = text_font_family(font, bold, italic);
-            let mut order = fonts.families[&FontFamily::Proportional].clone();
-            if let Some(data) = windows_fonts
-                .as_ref()
-                .and_then(|path| std::fs::read(path.join(format!("{prefix}{suffix}.ttf"))).ok())
+    for font in TextFont::OPTIONS {
+        // The four files are regular, bold, italic, and bold italic.
+        let files = match font {
+            TextFont::Arial => ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
+            TextFont::Calibri => [
+                "calibri.ttf",
+                "calibrib.ttf",
+                "calibrii.ttf",
+                "calibriz.ttf",
+            ],
+            TextFont::Cambria => [
+                "cambria.ttc",
+                "cambriab.ttf",
+                "cambriai.ttf",
+                "cambriaz.ttf",
+            ],
+            TextFont::Consolas => [
+                "consola.ttf",
+                "consolab.ttf",
+                "consolai.ttf",
+                "consolaz.ttf",
+            ],
+            TextFont::Courier => ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"],
+            TextFont::Georgia => [
+                "georgia.ttf",
+                "georgiab.ttf",
+                "georgiai.ttf",
+                "georgiaz.ttf",
+            ],
+            TextFont::SegoeUi => [
+                "segoeui.ttf",
+                "segoeuib.ttf",
+                "segoeuii.ttf",
+                "segoeuiz.ttf",
+            ],
+            TextFont::Tahoma => ["tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"],
+            TextFont::Times => ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
+            TextFont::Trebuchet => ["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"],
+            TextFont::Verdana => [
+                "verdana.ttf",
+                "verdanab.ttf",
+                "verdanai.ttf",
+                "verdanaz.ttf",
+            ],
+        };
+        let faces =
+            files.map(|file| directory.and_then(|dir| windows_font(&mut fonts, dir, file, 0)));
+        let fallback = match font {
+            TextFont::Consolas | TextFont::Courier => FontFamily::Monospace,
+            _ => FontFamily::Proportional,
+        };
+        for (index, (bold, italic)) in [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut order = Vec::new();
+            for face in [faces[index].as_ref(), faces[0].as_ref()]
+                .into_iter()
+                .flatten()
+                .chain(&fonts.families[&fallback])
             {
-                let name = format!("{prefix}{suffix}");
-                fonts
-                    .font_data
-                    .insert(name.clone(), Arc::new(FontData::from_owned(data)));
-                order.insert(0, name);
+                if !order.contains(face) {
+                    order.push(face.clone());
+                }
             }
-            fonts.families.insert(family, order);
+            fonts
+                .families
+                .insert(text_font_family(font, bold, italic), order);
         }
     }
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    static FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
+    let fonts = FONTS.get_or_init(|| {
+        let directory = std::env::var_os("WINDIR").map(|path| PathBuf::from(path).join("Fonts"));
+        worksheet_fonts(directory.as_deref())
+    });
+    ctx.set_fonts(fonts.clone());
     let mut theme = egui::Visuals::dark();
     theme.override_text_color = Some(tool_ribbon::TEXT_WHITE);
     theme.panel_fill = tool_ribbon::PANEL_DARK;
@@ -7851,6 +7906,39 @@ mod tests {
     }
 
     #[test]
+    fn font_definitions_keep_variants_and_fallbacks_for_the_expanded_catalog() {
+        let fallback = worksheet_fonts(None);
+        for font in TextFont::OPTIONS {
+            let generic = if matches!(font, TextFont::Courier | TextFont::Consolas) {
+                FontFamily::Monospace
+            } else {
+                FontFamily::Proportional
+            };
+            for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+                let family = text_font_family(font, bold, italic);
+                assert_eq!(fallback.families[&family], fallback.families[&generic]);
+            }
+        }
+        if let Some(windows) = std::env::var_os("WINDIR") {
+            let directory = PathBuf::from(windows).join("Fonts");
+            let fonts = worksheet_fonts(Some(&directory));
+            for (family, bold, italic, file, index) in [
+                (TextFont::Cambria, false, false, "cambria.ttc", 0),
+                (TextFont::Consolas, true, true, "consolaz.ttf", 0),
+                (TextFont::Georgia, true, true, "georgiaz.ttf", 0),
+                (TextFont::Tahoma, true, true, "tahomabd.ttf", 0),
+                (TextFont::Verdana, true, false, "verdanab.ttf", 0),
+            ] {
+                if directory.join(file).is_file() {
+                    let key = &fonts.families[&text_font_family(family, bold, italic)][0];
+                    assert_eq!(key, &format!("{file}#{index}"));
+                    assert_eq!(fonts.font_data[key].index, index);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn formats_only_the_selected_unicode_text_and_preserves_runs_on_reopen() {
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
@@ -7869,7 +7957,7 @@ mod tests {
         let rich = rich.as_mut().unwrap();
         rich.sync(body);
         rich.apply(5..10, |format| {
-            format.font = TextFont::Times;
+            format.font = TextFont::Georgia;
             format.size = 24;
             format.bold = true;
             format.italic = true;
@@ -7884,9 +7972,23 @@ mod tests {
         assert_eq!(rich.body, "До & после\nВторая строка");
         assert_eq!(rich.format_at(4).size, 10);
         assert_eq!(rich.format_at(5).size, 24);
+        assert_eq!(rich.format_at(5).font, TextFont::Georgia);
+        assert_eq!(rich.format_at(10).font, TextFont::Arial);
         assert_eq!(rich.format_at(10).size, 10);
         let html = reopened.build_html_report();
+        assert!(html.contains("font-family:'Georgia',serif;font-size:24pt"));
         assert!(html.contains("text-decoration:underline\">после</span>"));
+        let source = &reopened.sheet.regions[0].source_id;
+        let regions = editing::copy_regions(&copy, std::slice::from_ref(source)).unwrap();
+        let payload = editing::encode_region_clipboard(&regions).unwrap();
+        let mut pasted = Workbench::new(&ctx, None).unwrap();
+        pasted
+            .paste_system_text(&payload, Pos2::new(12., 20.), SheetPaste::Auto)
+            .unwrap();
+        assert!(pasted
+            .document
+            .build_html_report()
+            .contains("font-family:'Georgia',serif"));
         app.undo();
         assert!(app.document.sheet.regions.is_empty());
     }
@@ -9155,7 +9257,7 @@ mod tests {
         );
         assert_eq!(reopened.sheet.input_value(input), Some(4.));
         let html = reopened.build_html_report();
-        assert!(html.contains("font-family:'Times New Roman';font-size:24pt;font-weight:normal;font-style:italic;text-decoration:underline;text-align:center"));
+        assert!(html.contains("font-family:'Times New Roman',serif;font-size:24pt;font-weight:normal;font-style:italic;text-decoration:underline;text-align:center"));
         let id = reopened.sheet.regions[text].source_id.clone();
         let copied = editing::copy_regions(&copy, &[id]).unwrap();
         let (pasted, _) = editing::paste_regions(list_rs::BLANK, &copied, 18., 24.).unwrap();

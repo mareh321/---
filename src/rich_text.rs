@@ -210,9 +210,7 @@ impl RichText {
                         return None;
                     }
                     if let Some(family) = node.attribute("family") {
-                        next.text.font = TextFont::OPTIONS
-                            .into_iter()
-                            .find(|font| font.name().eq_ignore_ascii_case(family))?;
+                        next.text.font = TextFont::from_name(family)?;
                     }
                     if let Some(size) = node.attribute("size") {
                         next.text.size = size
