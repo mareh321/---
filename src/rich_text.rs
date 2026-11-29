@@ -4,6 +4,7 @@ use crate::editing::{
 };
 use crate::parse::{elements, named, Xml};
 use std::ops::Range;
+use std::sync::Arc;
 
 const WS: &str = "http://schemas.mathsoft.com/worksheet30";
 
@@ -11,8 +12,49 @@ const WS: &str = "http://schemas.mathsoft.com/worksheet30";
 pub struct RichText {
     pub body: String,
     paragraphs: Vec<ParagraphFormat>,
-    formats: Vec<TextFormat>,
-    initial: TextFormat,
+    formats: Vec<RunFormat>,
+    initial: RunFormat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebLink(Arc<str>);
+
+impl WebLink {
+    pub fn parse(address: &str) -> Option<Self> {
+        let address = address.trim();
+        let (scheme, _) = address.split_once("://")?;
+        if !["http", "https"]
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+            || address.len() > 2048
+            || address
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        {
+            return None;
+        }
+        let url = url::Url::parse(address).ok()?;
+        if !url.has_host() || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        Some(Self(Arc::from(url.as_str())))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunFormat {
+    text: TextFormat,
+    link: Option<WebLink>,
+}
+
+pub struct TextRun<'a> {
+    pub text: &'a str,
+    pub format: TextFormat,
+    pub link: Option<&'a WebLink>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +85,7 @@ impl ParagraphList {
 pub struct RichParagraph<'a> {
     pub format: ParagraphFormat,
     pub text: &'a str,
-    pub runs: Vec<(&'a str, TextFormat)>,
+    pub runs: Vec<TextRun<'a>>,
     pub number: usize,
 }
 
@@ -53,6 +95,10 @@ impl RichText {
     }
 
     pub fn with_style(body: &str, style: TextStyle, format: TextFormat) -> Self {
+        let initial = RunFormat {
+            text: format,
+            link: None,
+        };
         Self {
             body: body.to_owned(),
             paragraphs: vec![
@@ -63,8 +109,8 @@ impl RichText {
                 };
                 body.matches('\n').count() + 1
             ],
-            formats: vec![format; body.chars().count()],
-            initial: format,
+            formats: vec![initial.clone(); body.chars().count()],
+            initial,
         }
     }
 
@@ -78,8 +124,12 @@ impl RichText {
                 return None;
             }
             let format = paragraph_text_format(paragraph)?;
+            let run = RunFormat {
+                text: format,
+                link: None,
+            };
             if index > 0 {
-                rich.push("\n", format);
+                rich.push("\n", &run);
             }
             let style = TextStyle::from_heading_level(text_heading(
                 paragraph.attribute("style").unwrap_or("Normal"),
@@ -96,7 +146,7 @@ impl RichText {
             };
             rich.paragraphs.push(paragraph_format);
             let start = rich.body.len();
-            rich.read_children(paragraph, format, 0)?;
+            rich.read_children(paragraph, &run, 0)?;
             rich.paragraphs.extend(std::iter::repeat_n(
                 paragraph_format,
                 rich.body[start..].matches('\n').count(),
@@ -105,16 +155,16 @@ impl RichText {
         Some(rich)
     }
 
-    fn push(&mut self, text: &str, format: TextFormat) {
+    fn push(&mut self, text: &str, format: &RunFormat) {
         self.body.push_str(text);
         self.formats
-            .extend(std::iter::repeat_n(format, text.chars().count()));
+            .extend(std::iter::repeat_n(format.clone(), text.chars().count()));
     }
 
     fn read_children(
         &mut self,
         parent: Xml<'_, '_>,
-        format: TextFormat,
+        format: &RunFormat,
         depth: usize,
     ) -> Option<()> {
         if depth > 24 {
@@ -138,14 +188,17 @@ impl RichText {
             if node.tag_name().namespace() != Some(WS) {
                 return None;
             }
-            let mut next = format;
+            let mut next = format.clone();
             match node.tag_name().name() {
-                "b" => next.bold = true,
-                "i" => next.italic = true,
-                "u" => next.underline = true,
+                "b" => next.text.bold = true,
+                "i" => next.text.italic = true,
+                "u" => next.text.underline = true,
                 "f" => {
-                    next.script = match node.attribute((LIST_NS, "script")) {
-                        None => next.script,
+                    if let Some(address) = node.attribute((LIST_NS, "href")) {
+                        next.link = WebLink::parse(address);
+                    }
+                    next.text.script = match node.attribute((LIST_NS, "script")) {
+                        None => next.text.script,
                         Some("super") => TextScript::Superscript,
                         Some("sub") => TextScript::Subscript,
                         _ => return None,
@@ -154,12 +207,12 @@ impl RichText {
                         return None;
                     }
                     if let Some(family) = node.attribute("family") {
-                        next.font = TextFont::OPTIONS
+                        next.text.font = TextFont::OPTIONS
                             .into_iter()
                             .find(|font| font.name().eq_ignore_ascii_case(family))?;
                     }
                     if let Some(size) = node.attribute("size") {
-                        next.size = size
+                        next.text.size = size
                             .parse::<u16>()
                             .ok()
                             .filter(|size| (6..=72).contains(size))?;
@@ -167,19 +220,30 @@ impl RichText {
                 }
                 _ => return None,
             }
-            self.read_children(node, next, depth + 1)?;
+            self.read_children(node, &next, depth + 1)?;
         }
         Some(())
     }
 
     pub fn format_at(&self, index: usize) -> TextFormat {
-        self.formats.get(index).copied().unwrap_or(self.initial)
+        self.formats.get(index).unwrap_or(&self.initial).text
+    }
+
+    pub fn link_at(&self, index: usize) -> Option<&WebLink> {
+        self.formats.get(index)?.link.as_ref()
+    }
+
+    pub fn set_link(&mut self, range: Range<usize>, link: Option<WebLink>) {
+        let end = range.end.min(self.formats.len());
+        for format in &mut self.formats[range.start.min(end)..end] {
+            format.link = link.clone();
+        }
     }
 
     pub fn apply(&mut self, range: Range<usize>, action: impl Fn(&mut TextFormat)) {
         let end = range.end.min(self.formats.len());
         for format in &mut self.formats[range.start.min(end)..end] {
-            action(format);
+            action(&mut format.text);
         }
     }
 
@@ -218,11 +282,11 @@ impl RichText {
                     let before = TextFormat::for_heading(previous.style.heading_level());
                     let default = TextFormat::for_heading(new.style.heading_level());
                     for format in &mut self.formats[char_start..char_start + length] {
-                        if format.size == before.size {
-                            format.size = default.size;
+                        if format.text.size == before.size {
+                            format.text.size = default.size;
                         }
-                        if format.bold == before.bold {
-                            format.bold = default.bold;
+                        if format.text.bold == before.bold {
+                            format.text.bold = default.bold;
                         }
                     }
                 }
@@ -257,10 +321,27 @@ impl RichText {
                 .get(common_start)
                 .filter(|_| before.get(common_start) != Some(&'\n'))
         };
-        let inherited = borrowed.copied().unwrap_or_else(|| {
-            TextFormat::for_heading(self.paragraphs[paragraph].style.heading_level())
+        let mut inherited = borrowed.cloned().unwrap_or_else(|| RunFormat {
+            text: TextFormat::for_heading(self.paragraphs[paragraph].style.heading_level()),
+            link: None,
         });
-        let removed = before[common_start..before.len() - common_end]
+        let old_end = before.len() - common_end;
+        inherited.link = if common_start < old_end {
+            let replaced = &self.formats[common_start..old_end];
+            let first = replaced[0].link.as_ref();
+            first
+                .filter(|link| {
+                    replaced
+                        .iter()
+                        .all(|format| format.link.as_ref() == Some(*link))
+                })
+                .cloned()
+        } else if common_start > 0 && self.link_at(left) == self.link_at(common_start) {
+            self.link_at(left).cloned()
+        } else {
+            None
+        };
+        let removed = before[common_start..old_end]
             .iter()
             .filter(|&&c| c == '\n')
             .count();
@@ -288,8 +369,14 @@ impl RichText {
             );
         }
         self.formats.splice(
-            common_start..before.len() - common_end,
-            std::iter::repeat_n(inherited, after.len() - common_start - common_end),
+            common_start..old_end,
+            inserted.iter().map(|&character| {
+                let mut format = inherited.clone();
+                if character == '\n' {
+                    format.link = None;
+                }
+                format
+            }),
         );
         self.body = new_body.to_owned();
     }
@@ -298,7 +385,7 @@ impl RichText {
         if query.is_empty() || query == replacement {
             return 0;
         }
-        let mut updated = Self::plain("", self.initial);
+        let mut updated = Self::plain("", self.initial.text);
         updated.paragraphs[0] = self.paragraphs[0];
         let mut last_byte = 0;
         let mut last_char = 0;
@@ -322,7 +409,10 @@ impl RichText {
                 format,
                 replacement.matches('\n').count(),
             ));
-            updated.push(replacement, self.format_at(start));
+            updated.push(
+                replacement,
+                self.formats.get(start).unwrap_or(&self.initial),
+            );
             last_byte = byte + query.len();
             last_char = start + removed_chars;
             count += 1;
@@ -343,7 +433,7 @@ impl RichText {
         count
     }
 
-    pub fn runs(&self) -> Vec<(&str, TextFormat)> {
+    pub fn runs(&self) -> Vec<TextRun<'_>> {
         collect_runs(&self.body, &self.formats)
     }
 
@@ -372,24 +462,29 @@ impl RichText {
     }
 }
 
-fn collect_runs<'a>(body: &'a str, formats: &[TextFormat]) -> Vec<(&'a str, TextFormat)> {
+fn collect_runs<'a>(body: &'a str, formats: &'a [RunFormat]) -> Vec<TextRun<'a>> {
     let mut runs = Vec::new();
     let mut start = 0;
-    let Some(&first) = formats.first() else {
+    let Some(first) = formats.first() else {
         return runs;
     };
     let mut current = first;
-    for ((byte, _), &format) in body.char_indices().zip(formats) {
+    let run = |text, format: &'a RunFormat| TextRun {
+        text,
+        format: format.text,
+        link: format.link.as_ref(),
+    };
+    for ((byte, _), format) in body.char_indices().zip(formats) {
         if format != current {
             if byte > start {
-                runs.push((&body[start..byte], current));
+                runs.push(run(&body[start..byte], current));
             }
             start = byte;
             current = format;
         }
     }
     if start < body.len() {
-        runs.push((&body[start..], current));
+        runs.push(run(&body[start..], current));
     }
     runs
 }
@@ -397,6 +492,29 @@ fn collect_runs<'a>(body: &'a str, formats: &[TextFormat]) -> Vec<(&'a str, Text
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_links_keep_their_label_and_accept_only_http_addresses() {
+        for address in [
+            "javascript:alert(1)",
+            "file:///x",
+            "//example.com",
+            "https://user@example.com",
+            "https://example.com/ a",
+            "https://",
+        ] {
+            assert!(WebLink::parse(address).is_none(), "{address}");
+        }
+        let link = WebLink::parse("https://example.com/guide").unwrap();
+        let mut text = RichText::plain("ссылка", TextFormat::for_heading(0));
+        text.set_link(0..6, Some(link.clone()));
+        text.sync("ссылочка");
+        text.sync("ссылочка!");
+        assert_eq!(text.link_at(4), Some(&link));
+        assert_eq!(text.link_at(8), None);
+        text.set_link(0..8, None);
+        assert!(text.runs().iter().all(|run| run.link.is_none()));
+    }
 
     #[test]
     fn editing_across_newlines_keeps_surviving_paragraph_formats() {

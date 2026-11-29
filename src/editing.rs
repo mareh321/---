@@ -3855,9 +3855,10 @@ pub fn replace_rich_text_region(
         }
         paragraphs.push('>');
         largest = largest.max(TextFormat::for_heading(paragraph.format.style.heading_level()).size);
-        for (run, format) in paragraph.runs {
+        for run in paragraph.runs {
+            let format = run.format;
             largest = largest.max(format.size);
-            let mut body = escape(run);
+            let mut body = escape(run.text);
             for (tag, enabled) in [
                 ("u", format.underline),
                 ("i", format.italic),
@@ -3872,13 +3873,16 @@ pub fn replace_rich_text_region(
                 TextScript::Superscript => r#" ls:script="super""#,
                 TextScript::Subscript => r#" ls:script="sub""#,
             };
-            let namespace = if script.is_empty() {
+            let href = run.link.map_or_else(String::new, |link| {
+                format!(r#" ls:href="{}""#, escape(link.as_str()))
+            });
+            let namespace = if script.is_empty() && href.is_empty() {
                 String::new()
             } else {
                 format!(r#" xmlns:ls="{LIST_NS}""#)
             };
             paragraphs.push_str(&format!(
-                r#"<f family="{}" charset="0" size="{}"{namespace}{script}>{body}</f>"#,
+                r#"<f family="{}" charset="0" size="{}"{namespace}{script}{href}>{body}</f>"#,
                 format.font.name(),
                 format.size,
             ));

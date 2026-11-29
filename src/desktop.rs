@@ -15,7 +15,7 @@ use list_rs::{
     editing::{TextAlignment, TextFont, TextFormat, TextScript},
     math_editor::{parse_source_to_slot, Cursor, MathEditor},
     number, read_xml, report,
-    rich_text::{ParagraphFormat, ParagraphList, RichText as StyledText},
+    rich_text::{ParagraphFormat, ParagraphList, RichText as StyledText, TextRun, WebLink},
     sheet::Sheet,
     Calc,
 };
@@ -144,11 +144,17 @@ fn text_font_family(font: TextFont, bold: bool, italic: bool) -> FontFamily {
 
 fn append_text_runs<'a>(
     job: &mut egui::text::LayoutJob,
-    runs: impl IntoIterator<Item = (&'a str, TextFormat)>,
+    runs: impl IntoIterator<Item = TextRun<'a>>,
     color: Color32,
     scale: f32,
 ) {
-    for (text, format) in runs {
+    for run in runs {
+        let format = run.format;
+        let color = if run.link.is_some() {
+            Color32::from_rgb(38, 112, 180)
+        } else {
+            color
+        };
         let (font_scale, valign) = match format.script {
             TextScript::Baseline => (1., Align::BOTTOM),
             TextScript::Superscript => (0.72, Align::TOP),
@@ -158,13 +164,13 @@ fn append_text_runs<'a>(
             f32::from(format.size) * scale * font_scale,
             text_font_family(format.font, format.bold, format.italic),
         );
-        let underline = if format.underline {
+        let underline = if format.underline || run.link.is_some() {
             Stroke::new(scale, color)
         } else {
             Stroke::NONE
         };
         job.append(
-            text,
+            run.text,
             0.,
             egui::TextFormat {
                 font_id: font,
@@ -1100,6 +1106,7 @@ enum DraftRegion {
         rich: Option<StyledText>,
         rich_active: bool,
         selection: Option<egui::text::CCursorRange>,
+        link_input: Option<String>,
     },
     Chart(Box<chart_view::Draft>),
     Plot3d(Box<plot3d_view::Draft3d>),
@@ -1113,6 +1120,7 @@ fn new_text_draft() -> DraftRegion {
         rich: Some(StyledText::plain("", TextFormat::for_heading(0))),
         rich_active: false,
         selection: None,
+        link_input: None,
     }
 }
 
@@ -2447,6 +2455,7 @@ impl Workbench {
                 }),
                 rich_active: region.visual.rich_text.is_some(),
                 selection: None,
+                link_input: None,
             },
             error: None,
             focus: true,
@@ -3235,6 +3244,7 @@ impl Workbench {
                     rich,
                     rich_active,
                     selection,
+                    link_input,
                     ..
                 } => {
                     ui.heading("Текст на листе");
@@ -3274,6 +3284,7 @@ impl Workbench {
                     }
                     if field.response.has_focus() {
                         *selection = field.cursor_range;
+                        *link_input = None;
                     }
                     if let Some(rich) = rich {
                         rich.sync(body);
@@ -3301,38 +3312,86 @@ impl Workbench {
                             *rich_active = true;
                             restore_selection = true;
                         }
-                        let selected = (!range.is_empty()).then_some(range);
-                        ui.add_enabled_ui(selected.is_some(), |ui| {
-                            if let Some(range) = selected {
-                                let before = rich.format_at(range.start);
-                                let mut format = before;
-                                ui.horizontal(|ui| fragment_format_controls(ui, &mut format));
-                                if before != format {
-                                    rich.apply(range, |value| {
-                                        if before.font != format.font {
-                                            value.font = format.font;
-                                        }
-                                        if before.size != format.size {
-                                            value.size = format.size;
-                                        }
-                                        if before.bold != format.bold {
-                                            value.bold = format.bold;
-                                        }
-                                        if before.italic != format.italic {
-                                            value.italic = format.italic;
-                                        }
-                                        if before.underline != format.underline {
-                                            value.underline = format.underline;
-                                        }
-                                        if before.script != format.script {
-                                            value.script = format.script;
-                                        }
-                                    });
+                        ui.add_enabled_ui(!range.is_empty(), |ui| {
+                            let before = rich.format_at(range.start);
+                            let mut format = before;
+                            ui.horizontal(|ui| fragment_format_controls(ui, &mut format));
+                            if before != format {
+                                rich.apply(range.clone(), |value| {
+                                    if before.font != format.font {
+                                        value.font = format.font;
+                                    }
+                                    if before.size != format.size {
+                                        value.size = format.size;
+                                    }
+                                    if before.bold != format.bold {
+                                        value.bold = format.bold;
+                                    }
+                                    if before.italic != format.italic {
+                                        value.italic = format.italic;
+                                    }
+                                    if before.underline != format.underline {
+                                        value.underline = format.underline;
+                                    }
+                                    if before.script != format.script {
+                                        value.script = format.script;
+                                    }
+                                });
+                                *rich_active = true;
+                                restore_selection = true;
+                            }
+                            let mut focus_link = false;
+                            ui.horizontal(|ui| {
+                                if ui.button("Ссылка…").clicked() {
+                                    *link_input = Some(
+                                        rich.link_at(range.start)
+                                            .map_or_else(String::new, |link| {
+                                                link.as_str().to_owned()
+                                            }),
+                                    );
+                                    focus_link = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        range.clone().any(|index| rich.link_at(index).is_some()),
+                                        egui::Button::new("Убрать ссылку"),
+                                    )
+                                    .clicked()
+                                {
+                                    rich.set_link(range.clone(), None);
                                     *rich_active = true;
                                     restore_selection = true;
+                                    *link_input = None;
                                 }
-                            } else {
-                                ui.label("Выделите фрагмент текста для форматирования");
+                            });
+                            if let Some(address) = link_input {
+                                let mut saved = false;
+                                ui.horizontal_wrapped(|ui| {
+                                    let input = ui.add(
+                                        TextEdit::singleline(address)
+                                            .hint_text("https://example.com")
+                                            .desired_width(240.)
+                                            .char_limit(2048),
+                                    );
+                                    if focus_link {
+                                        input.request_focus();
+                                    }
+                                    if ui.button("Применить ссылку").clicked() {
+                                        if let Some(link) = WebLink::parse(address) {
+                                            rich.set_link(range, Some(link));
+                                            *rich_active = true;
+                                            restore_selection = true;
+                                            insert.error = None;
+                                            saved = true;
+                                        } else {
+                                            insert.error =
+                                                Some("Введите полный адрес HTTP или HTTPS".into());
+                                        }
+                                    }
+                                });
+                                if saved {
+                                    *link_input = None;
+                                }
                             }
                         });
                         if restore_selection {
@@ -6325,6 +6384,7 @@ impl Workbench {
                 } else {
                     let mut galleys = Vec::new();
                     let mut text_height = 0.;
+                    let mut char_start = 0;
                     if let Some(rich) = &region.visual.rich_text {
                         for paragraph in rich.paragraphs() {
                             let heading = paragraph.format.style.heading_level();
@@ -6339,9 +6399,7 @@ impl Workbench {
                                 let format = paragraph
                                     .runs
                                     .first()
-                                    .map_or(TextFormat::for_heading(heading), |(_, format)| {
-                                        *format
-                                    });
+                                    .map_or(TextFormat::for_heading(heading), |run| run.format);
                                 let font = FontId::new(
                                     f32::from(format.size) * zoom,
                                     text_font_family(format.font, format.bold, format.italic),
@@ -6354,6 +6412,7 @@ impl Workbench {
                                 galleys.push((
                                     Pos2::new(rect.left(), rect.top() + text_height),
                                     marker,
+                                    None,
                                 ));
                                 body_rect.min.x += indent;
                             }
@@ -6369,7 +6428,12 @@ impl Workbench {
                             } else {
                                 galley.rect.height()
                             };
-                            galleys.push((Pos2::new(x, rect.top() + text_height), galley));
+                            galleys.push((
+                                Pos2::new(x, rect.top() + text_height),
+                                galley,
+                                Some(char_start),
+                            ));
+                            char_start += paragraph.text.chars().count() + 1;
                             text_height += height;
                         }
                     } else if let Some(format) = region.visual.text_format {
@@ -6377,10 +6441,19 @@ impl Workbench {
                         let mut job = egui::text::LayoutJob::default();
                         job.wrap.max_width = rect.width().max(1.);
                         job.halign = align;
-                        append_text_runs(&mut job, [(text.as_str(), format)], color, zoom);
+                        append_text_runs(
+                            &mut job,
+                            [TextRun {
+                                text,
+                                format,
+                                link: None,
+                            }],
+                            color,
+                            zoom,
+                        );
                         let galley = ui.painter().layout_job(job);
                         text_height = galley.rect.height();
-                        galleys.push((Pos2::new(x, rect.top()), galley));
+                        galleys.push((Pos2::new(x, rect.top()), galley, None));
                     } else {
                         let galley = ui.painter().layout(
                             text.clone(),
@@ -6389,7 +6462,7 @@ impl Workbench {
                             rect.width().max(60.),
                         );
                         text_height = galley.rect.height().min(40. * zoom);
-                        galleys.push((rect.min, galley));
+                        galleys.push((rect.min, galley, None));
                     }
                     let area = Rect::from_min_size(
                         rect.min,
@@ -6399,14 +6472,46 @@ impl Workbench {
                         ui.painter().rect_filled(area, 4., PALE);
                     }
                     let clipped = ui.painter().with_clip_rect(area);
-                    for (anchor, galley) in galleys {
-                        clipped.galley(anchor, galley, color);
+                    for (anchor, galley, _) in &galleys {
+                        clipped.galley(*anchor, galley.clone(), color);
                     }
                     let response = ui.interact(
                         area,
                         egui::Id::new((self.generation, index)),
                         Sense::click_and_drag(),
                     );
+                    let link = response.hover_pos().and_then(|pointer| {
+                        let rich = region.visual.rich_text.as_ref()?;
+                        galleys.iter().find_map(|(anchor, galley, start)| {
+                            let start = (*start)?;
+                            let local = pointer - *anchor;
+                            if !galley.rect.contains(local.to_pos2()) {
+                                return None;
+                            }
+                            let index = galley
+                                .rows
+                                .iter()
+                                .flat_map(|row| {
+                                    row.glyphs.iter().map(move |glyph| (row.pos, glyph))
+                                })
+                                .position(|(row, glyph)| {
+                                    glyph
+                                        .logical_rect()
+                                        .translate(row.to_vec2())
+                                        .contains(local.to_pos2())
+                                })?;
+                            rich.link_at(start + index)
+                        })
+                    });
+                    if ctrl_held && link.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if response.clicked_by(egui::PointerButton::Primary) && ctrl_held {
+                        if let Some(link) = link {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(link.as_str()));
+                            continue;
+                        }
+                    }
                     if response.double_clicked() && region.label != "Ссылка" {
                         edit_region = Some((index, 2));
                     }
@@ -9218,7 +9323,7 @@ mod tests {
     }
 
     #[test]
-    fn text_dialog_applies_lists_and_indices_to_selected_text() {
+    fn text_dialog_applies_lists_indices_and_links_to_selected_text() {
         use egui::{Event, FullOutput, Modifiers, PointerButton};
 
         fn text_shape<'a>(frame: &'a FullOutput, text: &str) -> &'a egui::epaint::TextShape {
@@ -9248,12 +9353,20 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         let mut time = 0.0;
-        let mut tick = |events| {
+        let mut tick = |events: Vec<Event>| {
             time += 0.35;
+            let modifiers = events
+                .iter()
+                .find_map(|event| match event {
+                    Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or_default();
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 650.))),
                     time: Some(time),
+                    modifiers,
                     events,
                     ..Default::default()
                 },
@@ -9328,23 +9441,71 @@ mod tests {
             tick(vec![button(control, false)]);
             frame = tick(vec![]);
         }
+        let link_button = text_shape(&frame, "Ссылка…")
+            .visual_bounding_rect()
+            .center();
+        tick(vec![
+            Event::PointerMoved(link_button),
+            button(link_button, true),
+        ]);
+        tick(vec![button(link_button, false)]);
+        let address = "https://example.com/guide?a=1&b=2";
+        frame = tick(vec![Event::Text(address.into())]);
+        let save_link = text_shape(&frame, "Применить ссылку")
+            .visual_bounding_rect()
+            .center();
+        tick(vec![
+            Event::PointerMoved(save_link),
+            button(save_link, true),
+        ]);
+        tick(vec![button(save_link, false)]);
+        frame = tick(vec![]);
+
         let apply = text_shape(&frame, "Применить")
             .visual_bounding_rect()
             .center();
         tick(vec![Event::PointerMoved(apply), button(apply, true)]);
         tick(vec![button(apply, false)]);
         let sheet = tick(vec![]);
-        let markers: Vec<_> = sheet
+        let mut markers: Vec<_> = sheet
             .shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if matches!(text.galley.text(), "•" | "1." | "2.") => {
-                    Some(text.galley.text())
+                    Some((text.pos.y, text.galley.text()))
                 }
                 _ => None,
             })
             .collect();
-        assert_eq!(markers, ["•", "•", "1.", "2.", "1."]);
+        markers.sort_by(|left, right| left.0.total_cmp(&right.0));
+        assert_eq!(
+            markers
+                .into_iter()
+                .map(|(_, marker)| marker)
+                .collect::<Vec<_>>(),
+            ["•", "•", "1.", "2.", "1."],
+            "{:?}",
+            sheet
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.pos, text.galley.text())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+        let link = text_shape(&sheet, "Бетон").visual_bounding_rect().center();
+        let ctrl_click = |pressed| Event::PointerButton {
+            pos: link,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::CTRL,
+        };
+        tick(vec![Event::PointerMoved(link), ctrl_click(true)]);
+        let click = tick(vec![ctrl_click(false)]);
+        assert!(click.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::OpenUrl(open) if open.url == address)
+        }));
         assert!(app.insertion.is_none());
         let xml = app.document.export().unwrap();
         let path =
@@ -9359,6 +9520,8 @@ mod tests {
         assert_eq!(html.matches("<ol ").count(), 2);
         assert!(html.contains("<sup "));
         assert!(html.contains(">Бетон</sub>"));
+        let href = r#"href="https://example.com/guide?a=1&amp;b=2""#;
+        assert!(html.contains(href));
         let source = &reopened.sheet.regions[index];
         let items = editing::copy_regions(&reopened.xml, &[source.source_id.clone()]).unwrap();
         let payload = editing::encode_region_clipboard(&items).unwrap();
@@ -9369,6 +9532,7 @@ mod tests {
         let copied = target.document.build_html_report();
         assert!(copied.contains("<sup "));
         assert!(copied.contains(">Бетон</sub>"));
+        assert!(copied.contains(href));
         assert_eq!(copied.matches("<ol ").count(), 2);
     }
 

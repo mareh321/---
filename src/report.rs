@@ -830,7 +830,9 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                         if paragraph.text.is_empty() {
                             html.push_str("<br>");
                         }
-                        for (text, format) in paragraph.runs {
+                        let mut active_link = None;
+                        for run in paragraph.runs {
+                            let format = run.format;
                             let font = format.font.name();
                             let size = format.size;
                             let weight = if format.bold { "bold" } else { "normal" };
@@ -850,11 +852,27 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                             } else {
                                 format!("{:.2}", f64::from(size) * 0.72)
                             };
+                            if active_link != run.link {
+                                if active_link.is_some() {
+                                    html.push_str("</a>");
+                                }
+                                if let Some(link) = run.link {
+                                    let _ = write!(
+                                        html,
+                                        r#"<a href="{}" rel="noreferrer">"#,
+                                        escape_html(link.as_str())
+                                    );
+                                }
+                                active_link = run.link;
+                            }
                             let _ = write!(
                                 html,
                                 r#"<{tag} style="font-family:'{font}';font-size:{size}pt;font-weight:{weight};font-style:{slant};text-decoration:{underline}">{}</{tag}>"#,
-                                escape_html(text)
+                                escape_html(run.text)
                             );
+                        }
+                        if active_link.is_some() {
+                            html.push_str("</a>");
                         }
                         let _ = write!(html, "</{tag}>");
                         if list.is_some() {

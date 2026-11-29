@@ -1437,6 +1437,7 @@ dependencies = [
  "num-complex",
  "rfd",
  "roxmltree",
+ "url",
 ]
 
 [[package]]
