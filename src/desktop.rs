@@ -2,6 +2,7 @@
 
 mod chart_view;
 mod command_icons;
+mod desktop_session;
 mod math_view;
 mod plot3d_view;
 mod spellcheck;
@@ -1141,13 +1142,13 @@ impl Worksheet {
     }
 }
 
-#[derive(Clone)]
 enum Open {
     Picker,
     File(PathBuf),
     Demo,
     Blank,
-    Close,
+    CloseTab,
+    Exit,
 }
 
 enum InsertCommand {
@@ -1449,7 +1450,8 @@ struct Workbench {
     document: Worksheet,
     load: Option<mpsc::Receiver<Calc<Worksheet>>>,
     pdf_export: Option<mpsc::Receiver<Calc<PathBuf>>>,
-    pending: Option<Open>,
+    reload_pending: bool,
+    command: Option<Open>,
     generation: u64,
     selected: Option<usize>,
     selected_ids: Vec<String>,
@@ -1466,7 +1468,6 @@ struct Workbench {
     error: Option<String>,
     editor: Option<FormulaEditor>,
     table_editor: Option<TableEditor>,
-    allow_close: bool,
     caret: Option<Pos2>,
     insertion: Option<Insertion>,
     undo_stack: Vec<SheetSnapshot>,
@@ -1506,6 +1507,10 @@ impl Workbench {
             Some(Err(error)) => (Worksheet::blank()?, Some(error)),
             None => (Worksheet::blank()?, None),
         };
+        Ok(Self::with_document(ctx, document, error))
+    }
+
+    fn with_document(ctx: &egui::Context, document: Worksheet, error: Option<String>) -> Self {
         let fit = document.extent.x > 760.;
         let file_stamp = document.path.as_deref().and_then(file_stamp);
         let status = if document.path.is_some() {
@@ -1516,12 +1521,13 @@ impl Workbench {
         } else {
             "Лист открыт".into()
         };
-        Ok(Self {
+        Self {
             document,
             load: None,
             pdf_export: None,
-            pending: None,
-            generation: 0,
+            reload_pending: false,
+            command: None,
+            generation: desktop_session::next_id(),
             selected: None,
             selected_ids: Vec::new(),
             jump: None,
@@ -1537,7 +1543,6 @@ impl Workbench {
             error,
             editor: None,
             table_editor: None,
-            allow_close: false,
             caret: None,
             insertion: None,
             undo_stack: Vec::new(),
@@ -1567,46 +1572,18 @@ impl Workbench {
             auto_reload: true,
             file_stamp,
             last_watch_check: Instant::now(),
-        })
-    }
-
-    fn request_open(&mut self, action: Open, ctx: &egui::Context) {
-        if self.load.is_some() {
-            return;
-        }
-        if self.document.unsaved {
-            self.pending = Some(action);
-        } else {
-            self.open(action, ctx);
         }
     }
 
-    fn open(&mut self, action: Open, ctx: &egui::Context) {
-        self.pending = None;
-        let path = match action {
-            Open::Picker => rfd::FileDialog::new()
-                .add_filter("Лист Mathcad", &["xmcd", "xmcdz"])
-                .pick_file(),
-            Open::File(path) => Some(path),
-            Open::Demo | Open::Blank => {
-                let sheet = if matches!(action, Open::Demo) {
-                    Worksheet::chart_example()
-                } else {
-                    Worksheet::blank()
-                };
-                match sheet {
-                    Ok(sheet) => self.replace(sheet),
-                    Err(error) => self.error = Some(error),
-                }
-                return;
-            }
-            Open::Close => {
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                return;
-            }
-        };
-        let Some(path) = path else {
+    fn request_open(&mut self, action: Open) {
+        if self.command.is_none() {
+            self.command = Some(action);
+        }
+    }
+
+    fn load_current_file(&mut self, ctx: &egui::Context) {
+        self.reload_pending = false;
+        let Some(path) = self.document.path.clone() else {
             return;
         };
         self.error = None;
@@ -1622,7 +1599,10 @@ impl Workbench {
 
     fn replace(&mut self, document: Worksheet) {
         self.document = document;
-        self.generation = self.generation.wrapping_add(1);
+        self.load = None;
+        self.command = None;
+        self.reload_pending = false;
+        self.generation = desktop_session::next_id();
         self.selected = None;
         self.selected_ids.clear();
         self.jump = None;
@@ -1678,7 +1658,7 @@ impl Workbench {
         };
         self.file_stamp = Some(stamp);
         self.document = updated;
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = desktop_session::next_id();
         self.chart_zoom = None;
         self.jump = None;
         self.textures.clear();
@@ -1697,7 +1677,7 @@ impl Workbench {
         if !self.auto_reload
             || self.document.path.is_none()
             || self.load.is_some()
-            || self.pending.is_some()
+            || self.reload_pending
             || self.insertion.is_some()
             || self.editor.is_some()
             || self.table_editor.is_some()
@@ -1718,9 +1698,34 @@ impl Workbench {
         ctx.request_repaint_after(Duration::from_millis(600));
     }
 
+    fn has_draft(&self) -> bool {
+        self.insertion.is_some() || self.editor.is_some() || self.table_editor.is_some()
+    }
+
+    fn has_modal(&self) -> bool {
+        self.reload_pending
+            || self.editor.is_some()
+            || self.table_editor.is_some()
+            || self.region_search.is_some()
+            || self.page_dialog.is_some()
+            || self.area_dialog.is_some()
+            || self.region_properties.is_some()
+            || self
+                .insertion
+                .as_ref()
+                .is_some_and(|insert| !matches!(insert.draft, DraftRegion::Formula { .. }))
+    }
+
     fn reload_from_disk(&mut self, ctx: &egui::Context) {
-        if let Some(path) = self.document.path.clone() {
-            self.request_open(Open::File(path), ctx);
+        if self.document.path.is_none() || self.load.is_some() {
+            return;
+        }
+        if self.has_draft() {
+            self.error = Some("Завершите правку региона перед перезагрузкой.".into());
+        } else if self.document.unsaved {
+            self.reload_pending = true;
+        } else {
+            self.load_current_file(ctx);
         }
     }
 
@@ -3164,7 +3169,7 @@ impl Workbench {
             ctx.request_repaint();
             return;
         };
-        if self.pending.is_some()
+        if self.reload_pending
             || self.load.is_some()
             || self.insertion.is_some()
             || self.editor.is_some()
@@ -4497,7 +4502,7 @@ impl Workbench {
         }
     }
 
-    fn menu_bar(&mut self, ctx: &egui::Context) {
+    fn menu_bar(&mut self, ctx: &egui::Context, recent: &[PathBuf]) {
         egui::TopBottomPanel::top("menu_bar")
             .exact_height(26.)
             .frame(
@@ -4510,7 +4515,7 @@ impl Workbench {
                 ui.horizontal(|ui| {
                     ui.menu_button("Файл", |ui| {
                         if ui.button("Новый лист (Ctrl+N)").clicked() {
-                            self.request_open(Open::Blank, ctx);
+                            self.request_open(Open::Blank);
                             ui.close();
                         }
                         if ui
@@ -4520,7 +4525,7 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.request_open(Open::Picker, ctx);
+                            self.request_open(Open::Picker);
                             ui.close();
                         }
                         if ui
@@ -4530,9 +4535,23 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.request_open(Open::Demo, ctx);
+                            self.request_open(Open::Demo);
                             ui.close();
                         }
+                        ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                            ui.menu_button("Недавние листы", |ui| {
+                                for path in recent {
+                                    if ui
+                                        .button(file_name(path))
+                                        .on_hover_text(path.display().to_string())
+                                        .clicked()
+                                    {
+                                        self.request_open(Open::File(path.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
                         ui.separator();
                         if ui
                             .add_enabled(
@@ -4596,8 +4615,12 @@ impl Workbench {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.button("Закрыть лист (Ctrl+W)").clicked() {
+                            self.request_open(Open::CloseTab);
+                            ui.close();
+                        }
                         if ui.button("Выход").clicked() {
-                            self.request_open(Open::Close, ctx);
+                            self.request_open(Open::Exit);
                             ui.close();
                         }
                     });
@@ -4946,7 +4969,7 @@ impl Workbench {
                         ui.label("F2 — правка выбранной формулы");
                         ui.label("Tab и Shift+Tab — переход между полями формулы");
                         if ui.button("Открыть пример с графиком").clicked() {
-                            self.request_open(Open::Demo, ctx);
+                            self.request_open(Open::Demo);
                             ui.close();
                         }
                     });
@@ -5017,10 +5040,10 @@ impl Workbench {
                     ui.spacing_mut().item_spacing.x = 2.;
                     let ready = self.load.is_none();
                     if button(ui, Icon::New, "Новый лист (Ctrl+N)", ready) {
-                        self.request_open(Open::Blank, ctx);
+                        self.request_open(Open::Blank);
                     }
                     if button(ui, Icon::Open, "Открыть лист (Ctrl+O)", ready) {
-                        self.request_open(Open::Picker, ctx);
+                        self.request_open(Open::Picker);
                     }
                     if button(ui, Icon::Save, "Сохранить копию XMCD (Ctrl+S)", ready)
                     {
@@ -5858,7 +5881,7 @@ impl Workbench {
     ) {
         let id = self.sheet_menu_id();
         if self.insertion.is_some()
-            || self.pending.is_some()
+            || self.reload_pending
             || self.load.is_some()
             || self.editor.is_some()
             || self.table_editor.is_some()
@@ -7828,12 +7851,14 @@ fn draw_line(
         .on_hover_text(text)
 }
 
-impl eframe::App for Workbench {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        tool_ribbon::SHELL_BG.to_normalized_gamma_f32()
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl Workbench {
+    fn update(
+        &mut self,
+        ctx: &egui::Context,
+        recent: &[PathBuf],
+        session_modal: bool,
+        tabs: impl FnOnce(&egui::Context),
+    ) {
         self.tool_search.begin_frame(ctx);
         if let Some(receiver) = &self.pdf_export {
             let result = match receiver.try_recv() {
@@ -7871,22 +7896,7 @@ impl eframe::App for Workbench {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !self.allow_close
-            && self.document.unsaved
-            && ctx.input(|input| input.viewport().close_requested())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.pending = Some(Open::Close);
-            self.editor = None;
-        }
-        let no_modal = self.pending.is_none()
-            && self.editor.is_none()
-            && self.table_editor.is_none()
-            && self.region_search.is_none()
-            && self.page_dialog.is_none()
-            && self.area_dialog.is_none()
-            && self.region_properties.is_none()
-            && self.load.is_none();
+        let no_modal = !session_modal && !self.has_modal() && self.load.is_none();
         if no_modal {
             if let Some(mode) = ctx.input(|i| {
                 if !i.modifiers.ctrl || i.modifiers.shift {
@@ -7909,23 +7919,24 @@ impl eframe::App for Workbench {
                 self.tool_search.request_focus(ctx);
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::O)) {
-                self.request_open(Open::Picker, ctx);
+                self.request_open(Open::Picker);
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
                 self.save_copy();
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::N)) {
-                self.request_open(Open::Blank, ctx);
+                self.request_open(Open::Blank);
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::R)) {
                 self.reload_from_disk(ctx);
             }
         }
         self.check_external_file_change(ctx);
-        self.menu_bar(ctx);
+        self.menu_bar(ctx, recent);
         self.toolbar(ctx);
         self.format_bar(ctx);
         self.tool_ribbon_panel(ctx);
+        tabs(ctx);
         if no_modal
             && self.region_search.is_none()
             && !self.chart_zoom.as_ref().is_some_and(|zoom| zoom.selecting)
@@ -7966,14 +7977,23 @@ impl eframe::App for Workbench {
             if let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
             {
-                self.request_open(Open::File(path), ctx);
+                self.request_open(Open::File(path));
             }
         }
         self.footer(ctx);
         self.sidebar(ctx);
+        let draft = if session_modal {
+            self.insertion.take()
+        } else {
+            None
+        };
         self.workspace(ctx);
+        if session_modal {
+            self.insertion = draft;
+            return;
+        }
         self.chart_tools(ctx);
-        if let Some(action) = self.pending.clone() {
+        if self.reload_pending {
             let response = egui::Modal::new(egui::Id::new("discard_inputs")).show(ctx, |ui| {
                 ui.heading("Есть несохранённые изменения");
                 ui.label("Сохранить текущий лист в отдельный файл?");
@@ -7987,9 +8007,9 @@ impl eframe::App for Workbench {
                 .inner
             });
             if response.inner.1 || (response.inner.0 && self.save_copy()) {
-                self.open(action, ctx);
+                self.load_current_file(ctx);
             } else if response.inner.2 || response.should_close() {
-                self.pending = None;
+                self.reload_pending = false;
             }
         } else {
             self.region_search_dialog(ctx);
@@ -8020,7 +8040,7 @@ fn main() -> eframe::Result {
             if example {
                 app.replace(Worksheet::chart_example()?);
             }
-            Ok(Box::new(app))
+            Ok(Box::new(desktop_session::Session::new(app)))
         }),
     )
 }
@@ -10907,7 +10927,7 @@ mod tests {
             },
             |ctx| {
                 app.tool_search.begin_frame(ctx);
-                app.menu_bar(ctx);
+                app.menu_bar(ctx, &[]);
                 app.toolbar(ctx);
                 app.format_bar(ctx);
                 app.tool_ribbon_panel(ctx);

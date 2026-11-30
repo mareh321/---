@@ -1,0 +1,780 @@
+use super::{math_view::PaletteTab, tool_ribbon, Calc, Open, Workbench, Worksheet, MENU_BG};
+use eframe::egui::{self, Frame, Key, Modifiers};
+use list_rs::mcp_json::{parse_json, Json};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+
+const RECENT_LIMIT: usize = 12;
+
+pub(super) fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PanelSettings {
+    palette: bool,
+    expanded: bool,
+    group: PaletteTab,
+    inputs: bool,
+    grid: bool,
+    outlines: bool,
+}
+
+impl PanelSettings {
+    fn read(editor: &Workbench) -> Self {
+        Self {
+            palette: editor.show_palette,
+            expanded: editor.ribbon_expanded,
+            group: editor.palette_tab,
+            inputs: editor.show_inputs,
+            grid: editor.show_grid,
+            outlines: editor.show_regions,
+        }
+    }
+
+    fn apply(self, editor: &mut Workbench) {
+        editor.show_palette = self.palette;
+        editor.ribbon_expanded = self.expanded;
+        editor.palette_tab = self.group;
+        editor.show_inputs = self.inputs;
+        editor.show_grid = self.grid;
+        editor.show_regions = self.outlines;
+    }
+
+    fn from_json(json: &Json, defaults: Self) -> Self {
+        let get = |key, fallback| json.get(key).and_then(Json::as_bool).unwrap_or(fallback);
+        let tag = json.get("group").and_then(Json::as_str);
+        let group = tool_ribbon::GROUPS
+            .iter()
+            .find(|group| Some(group.id) == tag)
+            .map_or(defaults.group, |group| group.tab);
+        Self {
+            palette: get("palette", defaults.palette),
+            expanded: get("expanded", defaults.expanded),
+            group,
+            inputs: get("inputs", defaults.inputs),
+            grid: get("grid", defaults.grid),
+            outlines: get("outlines", defaults.outlines),
+        }
+    }
+
+    fn to_json(self) -> Json {
+        let group = tool_ribbon::GROUPS
+            .iter()
+            .find(|meta| meta.tab == self.group);
+        Json::obj(vec![
+            ("palette", Json::Bool(self.palette)),
+            ("expanded", Json::Bool(self.expanded)),
+            ("group", group.map_or(Json::Null, |meta| Json::s(meta.id))),
+            ("inputs", Json::Bool(self.inputs)),
+            ("grid", Json::Bool(self.grid)),
+            ("outlines", Json::Bool(self.outlines)),
+        ])
+    }
+}
+
+struct Preferences {
+    path: Option<PathBuf>,
+    recent: Vec<PathBuf>,
+    panels: PanelSettings,
+}
+
+impl Preferences {
+    fn load(path: Option<PathBuf>, panels: PanelSettings) -> Self {
+        let json = path.as_deref().and_then(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            if metadata.len() > 256 * 1024 {
+                return None;
+            }
+            parse_json(&std::fs::read_to_string(path).ok()?).ok()
+        });
+        let recent = json
+            .as_ref()
+            .and_then(|json| json.get("recent")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .map(PathBuf::from)
+            .take(RECENT_LIMIT)
+            .collect();
+        let panels = json
+            .as_ref()
+            .and_then(|json| json.get("panels"))
+            .map_or(panels, |json| PanelSettings::from_json(json, panels));
+        Self {
+            path,
+            recent,
+            panels,
+        }
+    }
+
+    fn record_open(&mut self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if self.recent.first() == Some(&path) {
+            return;
+        }
+        self.recent.retain(|other| !same_path(other, &path));
+        self.recent.insert(0, path);
+        self.recent.truncate(RECENT_LIMIT);
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let temp = parent.join(format!("session-{}-{}.tmp", std::process::id(), next_id()));
+        let json = Json::obj(vec![
+            (
+                "recent",
+                Json::arr(
+                    self.recent
+                        .iter()
+                        .filter_map(|path| path.to_str())
+                        .map(Json::s)
+                        .collect(),
+                ),
+            ),
+            ("panels", self.panels.to_json()),
+        ]);
+        if list_rs::editing::write_copy(&temp, &json.to_json_string()).is_ok()
+            && std::fs::rename(&temp, path).is_err()
+        {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || left
+            .canonicalize()
+            .ok()
+            .zip(right.canonicalize().ok())
+            .is_some_and(|(left, right)| left == right)
+}
+
+#[derive(Clone, Copy)]
+enum Confirmation {
+    Tab,
+    Exit,
+}
+
+enum TabAction {
+    Select(usize),
+    Close(usize),
+    Add,
+}
+
+pub(super) struct Session {
+    editors: Vec<Workbench>,
+    active: usize,
+    load: Option<mpsc::Receiver<Calc<Worksheet>>>,
+    confirmation: Option<Confirmation>,
+    allow_exit: bool,
+    prefs: Preferences,
+}
+
+impl Session {
+    pub(super) fn new(editor: Workbench) -> Self {
+        let path = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("List-rs").join("session.json"));
+        Self::with_preferences(editor, path)
+    }
+
+    fn with_preferences(mut editor: Workbench, path: Option<PathBuf>) -> Self {
+        let mut prefs = Preferences::load(path, PanelSettings::read(&editor));
+        prefs.panels.apply(&mut editor);
+        if let Some(path) = &editor.document.path {
+            prefs.record_open(path.clone());
+        }
+        Self {
+            editors: vec![editor],
+            active: 0,
+            load: None,
+            confirmation: None,
+            allow_exit: false,
+            prefs,
+        }
+    }
+
+    fn switch(&mut self, index: usize, ctx: &egui::Context) {
+        if self.active == index {
+            return;
+        }
+        self.capture_panels();
+        let old = &mut self.editors[self.active];
+        egui::Popup::close_id(ctx, old.sheet_menu_id());
+        old.tool_search = tool_ribbon::SearchState::default();
+        if let Some(animation) = &mut old.animation {
+            animation.playing = false;
+        }
+        old.drag = None;
+        old.resize_drag = None;
+        old.marquee = None;
+        let clipboard = std::mem::take(&mut old.clipboard);
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        self.active = index;
+        let new = &mut self.editors[index];
+        new.clipboard = clipboard;
+        self.prefs.panels.apply(new);
+        if let Some(draft) = &mut new.insertion {
+            draft.focus = true;
+        }
+    }
+
+    fn capture_panels(&mut self) {
+        let panels = PanelSettings::read(&self.editors[self.active]);
+        if self.prefs.panels != panels {
+            self.prefs.panels = panels;
+            self.prefs.save();
+        }
+    }
+
+    fn add_sheet(&mut self, document: Worksheet, ctx: &egui::Context) {
+        if let Some(path) = &document.path {
+            self.prefs.record_open(path.clone());
+        }
+        self.editors
+            .push(Workbench::with_document(ctx, document, None));
+        self.switch(self.editors.len() - 1, ctx);
+    }
+
+    fn open_file(&mut self, path: PathBuf, ctx: &egui::Context) {
+        if let Some(index) = self.editors.iter().position(|editor| {
+            editor
+                .document
+                .path
+                .as_deref()
+                .is_some_and(|existing| same_path(existing, &path))
+        }) {
+            self.prefs.record_open(path);
+            self.switch(index, ctx);
+            return;
+        }
+        if self.load.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.load = Some(receiver);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(Worksheet::from_path(path));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_open(&mut self, ctx: &egui::Context) {
+        if self.confirmation.is_some() || self.editors[self.active].has_modal() {
+            return;
+        }
+        let Some(receiver) = &self.load else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Не удалось загрузить лист".into()),
+            Err(mpsc::TryRecvError::Empty) => return,
+        };
+        self.load = None;
+        match result {
+            Ok(document) => self.add_sheet(document, ctx),
+            Err(error) => {
+                let active = &mut self.editors[self.active];
+                active.status = "Лист не открыт".into();
+                active.error = Some(error);
+            }
+        }
+    }
+
+    fn is_dirty(&self, index: usize) -> bool {
+        let editor = &self.editors[index];
+        editor.document.unsaved || editor.has_draft()
+    }
+
+    fn request_tab_close(&mut self, index: usize, ctx: &egui::Context) {
+        if self.is_dirty(index) {
+            self.switch(index, ctx);
+            self.confirmation = Some(Confirmation::Tab);
+        } else {
+            self.remove_tab(index, ctx);
+        }
+    }
+
+    fn remove_tab(&mut self, index: usize, ctx: &egui::Context) {
+        if self.editors.len() == 1 {
+            match Worksheet::blank() {
+                Ok(document) => self.editors[0].replace(document),
+                Err(error) => self.editors[0].error = Some(error),
+            }
+        } else if index == self.active {
+            let next = if index + 1 == self.editors.len() {
+                index - 1
+            } else {
+                index + 1
+            };
+            self.switch(next, ctx);
+            self.editors.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+        } else {
+            self.editors.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+        }
+    }
+
+    fn request_exit(&mut self, start: usize, ctx: &egui::Context) {
+        if let Some(dirty) = (start..self.editors.len()).find(|&index| self.is_dirty(index)) {
+            self.switch(dirty, ctx);
+            self.confirmation = Some(Confirmation::Exit);
+        } else {
+            self.allow_exit = true;
+            self.confirmation = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn show_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(confirmation) = self.confirmation else {
+            return;
+        };
+        let editor = &mut self.editors[self.active];
+        let response =
+            egui::Modal::new(egui::Id::new("close_sheet_confirmation")).show(ctx, |ui| {
+                ui.heading("Есть несохранённые изменения");
+                ui.label(&editor.document.name);
+                if editor.has_draft() {
+                    ui.label(
+                        "Чтобы сохранить черновик, отмените закрытие и примените правку на листе.",
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    (
+                        ui.add_enabled(!editor.has_draft(), egui::Button::new("Сохранить копию…"))
+                            .clicked(),
+                        ui.button("Продолжить без сохранения").clicked(),
+                        ui.button("Отмена").clicked(),
+                    )
+                })
+                .inner
+            });
+        if response.inner.1 || (response.inner.0 && editor.save_copy()) {
+            self.confirmation = None;
+            match confirmation {
+                Confirmation::Tab => self.remove_tab(self.active, ctx),
+                Confirmation::Exit => self.request_exit(self.active + 1, ctx),
+            }
+        } else if response.inner.2 || response.should_close() {
+            self.confirmation = None;
+        }
+    }
+
+    fn run_command(&mut self, command: Open, ctx: &egui::Context) {
+        match command {
+            Open::Picker if self.load.is_none() => {
+                let mut dialog =
+                    rfd::FileDialog::new().add_filter("Лист Mathcad", &["xmcd", "xmcdz"]);
+                if let Some(parent) = self.editors[self.active]
+                    .document
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                {
+                    dialog = dialog.set_directory(parent);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    self.open_file(path, ctx);
+                }
+            }
+            Open::Picker => {}
+            Open::File(path) => self.open_file(path, ctx),
+            Open::Blank | Open::Demo => {
+                let result = if matches!(command, Open::Blank) {
+                    Worksheet::blank()
+                } else {
+                    Worksheet::chart_example()
+                };
+                match result {
+                    Ok(document) => self.add_sheet(document, ctx),
+                    Err(error) => self.editors[self.active].error = Some(error),
+                }
+            }
+            Open::CloseTab => self.request_tab_close(self.active, ctx),
+            Open::Exit => self.request_exit(0, ctx),
+        }
+    }
+
+    fn navigate_tabs(&mut self, ctx: &egui::Context) {
+        let (backward, forward, close) = ctx.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab),
+                input.consume_key(Modifiers::CTRL, Key::Tab),
+                input.consume_key(Modifiers::CTRL, Key::W),
+            )
+        });
+        if close {
+            self.request_tab_close(self.active, ctx);
+        } else if backward || forward {
+            let count = self.editors.len();
+            let index = if backward {
+                (self.active + count - 1) % count
+            } else {
+                (self.active + 1) % count
+            };
+            self.switch(index, ctx);
+        }
+    }
+}
+
+impl Session {
+    fn update_frame(&mut self, ctx: &egui::Context) {
+        if !self.allow_exit && ctx.input(|input| input.viewport().close_requested()) {
+            if self.confirmation.is_some()
+                || self
+                    .editors
+                    .iter()
+                    .enumerate()
+                    .any(|(index, _)| self.is_dirty(index))
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.confirmation.is_none() {
+                    self.request_exit(0, ctx);
+                }
+            }
+        }
+        self.poll_open(ctx);
+        let can_navigate = self.confirmation.is_none() && !self.editors[self.active].has_modal();
+        if can_navigate {
+            self.navigate_tabs(ctx);
+        }
+
+        let tabs: Vec<_> = self
+            .editors
+            .iter()
+            .enumerate()
+            .map(|(index, editor)| {
+                (
+                    editor.document.name.clone(),
+                    editor.document.path.clone(),
+                    self.is_dirty(index),
+                )
+            })
+            .collect();
+        let active = self.active;
+        let can_navigate = self.confirmation.is_none() && !self.editors[active].has_modal();
+        let mut action = None;
+        self.editors[active].update(
+            ctx,
+            &self.prefs.recent,
+            self.confirmation.is_some(),
+            |ctx| {
+                action = draw_tabs(ctx, &tabs, active, can_navigate, self.load.is_some());
+            },
+        );
+        self.capture_panels();
+        if self.confirmation.is_some() {
+            self.show_confirmation(ctx);
+        } else if let Some(command) = self.editors[active].command.take() {
+            self.run_command(command, ctx);
+        } else if let Some(action) = action {
+            match action {
+                TabAction::Select(index) => self.switch(index, ctx),
+                TabAction::Close(index) => self.request_tab_close(index, ctx),
+                TabAction::Add => self.run_command(Open::Blank, ctx),
+            }
+        }
+    }
+}
+
+impl eframe::App for Session {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        tool_ribbon::SHELL_BG.to_normalized_gamma_f32()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_frame(ctx);
+    }
+}
+
+fn draw_tabs(
+    ctx: &egui::Context,
+    tabs: &[(String, Option<PathBuf>, bool)],
+    active: usize,
+    enabled: bool,
+    opening: bool,
+) -> Option<TabAction> {
+    let mut action = None;
+    egui::TopBottomPanel::top("worksheet_tabs")
+        .frame(
+            Frame::new()
+                .fill(MENU_BG)
+                .inner_margin(egui::Margin::symmetric(8, 2)),
+        )
+        .show(ctx, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                egui::ScrollArea::horizontal()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (index, (name, path, dirty)) in tabs.iter().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    let name =
+                                        if name == "Новый лист" && path.is_none() && tabs.len() > 1
+                                        {
+                                            format!("{name} {}", index + 1)
+                                        } else {
+                                            name.clone()
+                                        };
+                                    let label = if *dirty { format!("{name} *") } else { name };
+                                    let response = ui.selectable_label(index == active, label);
+                                    if response
+                                        .on_hover_text(path.as_deref().map_or_else(
+                                            || "Лист в памяти".into(),
+                                            |path| path.display().to_string(),
+                                        ))
+                                        .clicked()
+                                    {
+                                        action = Some(TabAction::Select(index));
+                                    }
+                                    if ui.small_button("×").on_hover_text("Закрыть лист").clicked()
+                                    {
+                                        action = Some(TabAction::Close(index));
+                                    }
+                                    ui.separator();
+                                });
+                            }
+                            if ui
+                                .small_button("+")
+                                .on_hover_text("Новый лист (Ctrl+N)")
+                                .clicked()
+                            {
+                                action = Some(TabAction::Add);
+                            }
+                            if opening {
+                                ui.spinner();
+                                ui.label("Открывается лист…");
+                            }
+                        });
+                    });
+            });
+        });
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{editing, formula_draft, Pos2};
+    use std::time::Duration;
+
+    fn scratch() -> PathBuf {
+        std::env::temp_dir().join(format!("list-tabs-{}-{}", std::process::id(), next_id()))
+    }
+
+    #[test]
+    fn tab_controls_and_shortcuts_route_to_the_active_sheet() {
+        let ctx = egui::Context::default();
+        let mut session = Session::with_preferences(Workbench::new(&ctx, None).unwrap(), None);
+        let mut time = 0.;
+        let mut frame = |session: &mut Session, events, modifiers| {
+            time += 0.25;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(780., 560.),
+                    )),
+                    time: Some(time),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| session.update_frame(ctx),
+            )
+        };
+        frame(&mut session, vec![], Modifiers::NONE);
+        let rendered = frame(&mut session, vec![], Modifiers::NONE);
+        let add = rendered
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "+" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        for pressed in [true, false] {
+            frame(
+                &mut session,
+                vec![
+                    egui::Event::PointerMoved(add),
+                    egui::Event::PointerButton {
+                        pos: add,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                Modifiers::NONE,
+            );
+        }
+        assert_eq!((session.editors.len(), session.active), (2, 1));
+        for (key, expected) in [(Key::Tab, (2, 0)), (Key::W, (1, 0))] {
+            for pressed in [true, false] {
+                frame(
+                    &mut session,
+                    vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::CTRL,
+                    }],
+                    Modifiers::CTRL,
+                );
+            }
+            assert_eq!((session.editors.len(), session.active), expected);
+        }
+    }
+
+    #[test]
+    fn opening_second_sheet_keeps_draft_selection_and_both_histories() {
+        let ctx = egui::Context::default();
+        let mut session = Session::with_preferences(Workbench::new(&ctx, None).unwrap(), None);
+        let first = &mut session.editors[0];
+        let before = first.document.snapshot();
+        let region = first
+            .document
+            .insert(Pos2::new(12., 20.), editing::NewRegion::Formula("x := 2"))
+            .unwrap();
+        first.record_undo(before);
+        first.select(region);
+        first.start_insert(formula_draft("x^2 =".into()));
+        let focus_id = first.generation;
+        session.run_command(Open::Blank, &ctx);
+        assert!(session.confirmation.is_none());
+        assert_eq!(session.active, 1);
+        assert_ne!(session.editors[1].generation, focus_id);
+        let second = &mut session.editors[1];
+        let before = second.document.snapshot();
+        second
+            .document
+            .insert(Pos2::new(12., 20.), editing::NewRegion::Text("Второй"))
+            .unwrap();
+        second.record_undo(before);
+        second.undo();
+        session.switch(0, &ctx);
+        let first = &mut session.editors[0];
+        assert_eq!(first.selected, Some(region));
+        assert!(first.insertion.as_ref().unwrap().focus);
+        assert_eq!(first.undo_stack.len(), 1);
+        assert!(first.redo_stack.is_empty());
+        assert_eq!(first.document.sheet.input_value(region), Some(2.));
+        first.insertion = None;
+        first.undo();
+        assert!(first.document.sheet.regions.is_empty());
+        session.switch(1, &ctx);
+        assert!(session.editors[1].document.sheet.regions.is_empty());
+        session.editors[1].redo();
+        assert_eq!(
+            session.editors[1].document.sheet.regions[0].text.as_deref(),
+            Some("Второй")
+        );
+    }
+
+    #[test]
+    fn opens_file_once_and_persists_recent_paths_and_panels() {
+        let ctx = egui::Context::default();
+        let dir = scratch();
+        std::fs::create_dir(&dir).unwrap();
+        let sheet = dir.join("Пример.xmcd");
+        editing::write_copy(&sheet, list_rs::BLANK).unwrap();
+        let settings = dir.join("session.json");
+        let mut session =
+            Session::with_preferences(Workbench::new(&ctx, None).unwrap(), Some(settings.clone()));
+        session.open_file(sheet.clone(), &ctx);
+        for _ in 0..200 {
+            session.poll_open(&ctx);
+            if session.load.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(session.editors.len(), 2);
+        assert_eq!(session.active, 1);
+        session.editors[1].show_grid = true;
+        session.editors[1].palette_tab = PaletteTab::Matrix;
+        session.switch(0, &ctx);
+        assert!(session.editors[0].show_grid);
+        session.open_file(dir.join(".").join("Пример.xmcd"), &ctx);
+        assert_eq!(session.active, 1);
+        assert_eq!(session.editors.len(), 2);
+        assert_eq!(session.prefs.recent.len(), 1);
+
+        let fresh =
+            Session::with_preferences(Workbench::new(&ctx, None).unwrap(), Some(settings.clone()));
+        assert!(fresh.editors[0].show_grid);
+        assert_eq!(fresh.editors[0].palette_tab, PaletteTab::Matrix);
+        assert!(same_path(&fresh.prefs.recent[0], &sheet));
+        std::fs::remove_file(settings).unwrap();
+        std::fs::remove_file(sheet).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_a_dirty_background_sheet_or_exiting_prompts_without_removing_tabs() {
+        let ctx = egui::Context::default();
+        let mut session = Session::with_preferences(Workbench::new(&ctx, None).unwrap(), None);
+        session.editors[0].start_insert(formula_draft("x := 2".into()));
+        session.run_command(Open::Blank, &ctx);
+        session.request_tab_close(0, &ctx);
+        assert_eq!(session.editors.len(), 2);
+        assert_eq!(session.active, 0);
+        assert!(matches!(session.confirmation, Some(Confirmation::Tab)));
+        let frame = |session: &mut Session, events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| session.show_confirmation(ctx),
+            )
+        };
+        frame(&mut session, vec![]);
+        frame(
+            &mut session,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(session.confirmation.is_none());
+        assert!(session.editors[0].insertion.is_some());
+        session.switch(1, &ctx);
+        session.request_exit(0, &ctx);
+        assert_eq!(session.active, 0);
+        assert!(matches!(session.confirmation, Some(Confirmation::Exit)));
+        assert!(!session.allow_exit);
+    }
+}
