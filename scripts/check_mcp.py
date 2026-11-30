@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 from queue import Queue
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -109,6 +110,36 @@ def check(binary, directory, include_pdf):
             assert path.read_bytes() == external
             tool("open_sheet", path=path.name, discard_unsaved=True)
             assert tool("get_region", index=6)["value"] == "1200 kPa"
+
+            if include_pdf:
+                regions = [
+                    f'<region region-id="{i + 1}" left="{16 + (i % 4) * 112}" '
+                    f'top="{16 + (i // 4) * 28}" width="100" height="16">'
+                    f'<text><p style="Normal">Cell {i + 1:02}</p></text></region>'
+                    for i in range(60)
+                ]
+                (directory / "columns.xmcd").write_text(
+                    '<worksheet xmlns="http://schemas.mathsoft.com/worksheet30">'
+                    '<pointReleaseData><ls:page xmlns:ls="urn:list-rs:worksheet" paper="a4" '
+                    'first-page="7"/></pointReleaseData><regions>'
+                    + "".join(regions)
+                    + '<region region-id="61" left="16" top="490" width="560" height="18">'
+                    '<pageBreak/></region>'
+                    '<region region-id="62" left="16" top="520" width="100" height="16">'
+                    '<text><p style="Normal">Next worksheet page</p></text></region>'
+                    "</regions></worksheet>",
+                    encoding="utf-8",
+                )
+                tool("open_sheet", path="columns.xmcd")
+                tool("export_report", path="columns.html", first_page=7, last_page=7)
+                selected = (directory / "columns.html").read_text(encoding="utf-8")
+                assert selected.count('class="page"') == 1
+                assert "Cell 60" in selected and "Next worksheet page" not in selected
+                tool("export_report", path="columns.pdf", format="pdf", first_page=7,
+                     last_page=7, timeout=65)
+                # Chromium writes its PDF page dictionaries outside compressed streams.
+                exported = (directory / "columns.pdf").read_bytes()
+                assert len(re.findall(rb"/Type\s*/Page\b", exported)) == 1
 
             process.stdin.close()
             assert process.wait(timeout=10) == 0

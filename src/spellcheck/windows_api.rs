@@ -1,8 +1,9 @@
 use super::{Check, Issue};
 use std::ops::Range;
+use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::{
-    Foundation::{RPC_E_CHANGED_MODE, S_FALSE},
+    Foundation::{CO_E_SERVER_STOPPING, RPC_E_CHANGED_MODE, S_FALSE},
     Globalization::{
         ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory, CORRECTIVE_ACTION_DELETE,
         CORRECTIVE_ACTION_GET_SUGGESTIONS, CORRECTIVE_ACTION_REPLACE,
@@ -37,7 +38,7 @@ impl Drop for Apartment {
 }
 
 fn with_factory<T>(
-    operation: impl FnOnce(&ISpellCheckerFactory) -> windows::core::Result<T>,
+    operation: impl Fn(&ISpellCheckerFactory) -> windows::core::Result<T>,
 ) -> Result<T, String> {
     let run = || {
         let _apartment = Apartment::enter()?;
@@ -45,12 +46,27 @@ fn with_factory<T>(
             unsafe { CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)? };
         operation(&factory)
     };
-    run().map_err(|error| format!("Служба орфографии Windows: {error}"))
+    retry_stopping_server(run).map_err(|error| format!("Служба орфографии Windows: {error}"))
+}
+
+fn retry_stopping_server<T>(
+    mut operation: impl FnMut() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    // The old factory may belong to a stopping COM server. Retry with a fresh one.
+    for delay_ms in [50, 150] {
+        match operation() {
+            Err(error) if error.code() == CO_E_SERVER_STOPPING => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    operation()
 }
 
 fn with_checker<T>(
     language: &str,
-    operation: impl FnOnce(&ISpellChecker) -> windows::core::Result<T>,
+    operation: impl Fn(&ISpellChecker) -> windows::core::Result<T>,
 ) -> Result<T, String> {
     with_factory(|factory| {
         let language = terminated(language);
@@ -210,6 +226,28 @@ mod tests {
         let offset = masked[..masked.find('о').unwrap()].encode_utf16().count();
         assert_eq!(&text[source_range(text, offset, 6).unwrap()], "опчтка");
         assert!(source_range(text, 1, 2).is_none());
+    }
+
+    #[test]
+    fn retries_only_a_stopping_com_server() {
+        let mut attempts = 0;
+        let result = retry_stopping_server(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(windows::core::Error::from_hresult(CO_E_SERVER_STOPPING)),
+                _ => Ok("spelling"),
+            }
+        });
+        assert_eq!(result.unwrap(), "spelling");
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        let result = retry_stopping_server(|| {
+            attempts += 1;
+            Err::<(), _>(windows::core::Error::from_hresult(RPC_E_CHANGED_MODE))
+        });
+        assert_eq!(result.unwrap_err().code(), RPC_E_CHANGED_MODE);
+        assert_eq!(attempts, 1);
     }
 
     #[test]

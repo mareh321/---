@@ -811,11 +811,9 @@ pub fn render_html_report_range(
         paper.top, paper.right, paper.bottom, paper.left
     );
     let (paper_width, paper_height) = paper.dimensions_mm();
-    let print_height = if settings.paper.is_some() {
-        format!("{}mm", paper_height - paper.top - paper.bottom - 0.6)
-    } else {
-        "0".into()
-    };
+    let print_width = paper_width - paper.left - paper.right;
+    // Leave room for Chromium's rounding of the selected paper size.
+    let print_height = paper_height - paper.top - paper.bottom - 0.6;
     let mut anchors = HashMap::new();
     for &idx in pages.iter().flat_map(|page| &page.region_indices) {
         let id = sheet.regions[idx].source_id.as_str();
@@ -834,7 +832,7 @@ pub fn render_html_report_range(
 <title>{title}</title>
 <style>
 @page {{ size: {size} {orientation}; margin: {margins}; }}
-:root {{ font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #1a2a36; background: #eaf0f2; }}
+:root {{ --report-width: {print_width}mm; --report-height: {print_height}mm; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #1a2a36; background: #eaf0f2; }}
 body {{ margin: 0; padding: 18px; }}
 .toolbar {{ max-width: {paper_width}mm; margin: 0 auto 14px; display: flex; justify-content: space-between; align-items: center; background: #fff; padding: 10px 16px; border: 1px solid #dae4e8; border-radius: 8px; }}
 .toolbar button {{ background: #006861; color: #fff; border: none; border-radius: 5px; padding: 7px 14px; font-size: 13px; cursor: pointer; }}
@@ -844,6 +842,8 @@ body {{ margin: 0; padding: 18px; }}
 .hdr {{ border-bottom: 1px solid #dae4e8; padding-bottom: 6px; margin-bottom: 14px; }}
 .ftr {{ border-top: 1px solid #dae4e8; padding-top: 6px; margin-top: 14px; }}
 .content {{ flex: 1; }}
+.report-content {{ display: flow-root; overflow-wrap: anywhere; }}
+.print-measure {{ position: fixed; visibility: hidden; inset: 0 auto auto 0; width: var(--report-width); height: var(--report-height); }}
 h1 {{ font-size: 21px; margin: 8px 0 10px; color: #1a2a36; }}
 h2 {{ font-size: 16px; margin: 8px 0 8px; color: #1a2a36; }}
 p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; white-space: pre-wrap; }}
@@ -856,7 +856,10 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
 @media print {{
   body {{ background: #fff; padding: 0; }}
   .no-print {{ display: none !important; }}
-  .page {{ width: auto; min-height: {print_height}; margin: 0; border: none; border-radius: 0; padding: 0; }}
+  .page {{ width: var(--report-width); height: var(--report-height); min-height: 0; margin: 0; border: none; border-radius: 0; padding: 0; overflow: hidden; break-inside: avoid; }}
+  .hdr, .ftr {{ flex: none; }}
+  .content {{ min-height: 0; }}
+  .report-content {{ width: var(--report-width); zoom: var(--print-zoom, 1); }}
 }}
 </style>
 </head>
@@ -878,7 +881,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
         );
         let _ = write!(
             html,
-            "<header class=\"hdr\"><span>{}</span><span></span></header><div class=\"content\">",
+            "<header class=\"hdr\"><span>{}</span><span></span></header><div class=\"content\"><div class=\"report-content\">",
             escape_html(&labels.header)
         );
         for &idx in &page.region_indices {
@@ -1116,13 +1119,44 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
         }
         let _ = write!(
             html,
-            "</div><footer class=\"ftr\"><span>{}</span><span>{}</span></footer></section>\n",
+            "</div></div><footer class=\"ftr\"><span>{}</span><span>{}</span></footer></section>\n",
             escape_html(&labels.footer),
             escape_html(&labels.number)
         );
     }
 
-    html.push_str("</body>\n</html>\n");
+    // Measure using the printed width even when beforeprint runs in screen media.
+    html.push_str(
+        r#"<script>
+function fitPrintedPages() {
+  const ruler = document.createElement('div');
+  ruler.className = 'print-measure';
+  document.body.append(ruler);
+  const {width, height} = ruler.getBoundingClientRect();
+  for (const page of document.querySelectorAll('.page')) {
+    const content = page.querySelector('.report-content');
+    const headerAndFooter = [page.querySelector('.hdr'), page.querySelector('.ftr')];
+    content.style.width = width + 'px';
+    content.style.zoom = '1';
+    let available = height;
+    for (const item of headerAndFooter) {
+      const style = getComputedStyle(item);
+      available -= item.getBoundingClientRect().height + parseFloat(style.marginTop) + parseFloat(style.marginBottom);
+    }
+    const scale = Math.min(1, (available - 1) / Math.max(1, content.scrollHeight), width / Math.max(1, content.scrollWidth));
+    content.style.removeProperty('width');
+    content.style.removeProperty('zoom');
+    content.style.setProperty('--print-zoom', Math.max(0.001, scale));
+  }
+  ruler.remove();
+}
+window.addEventListener('load', fitPrintedPages);
+window.addEventListener('beforeprint', fitPrintedPages);
+</script>
+</body>
+</html>
+"#,
+    );
     html
 }
 
@@ -1307,10 +1341,12 @@ mod tests {
             &PageSettings::default(),
             None,
         );
-        assert!(!html.contains("window.addEventListener('load'"));
+        assert!(!html.contains("() => window.print()"));
         let printable = print_on_load(&html).unwrap();
         assert_eq!(
-            printable.matches("window.addEventListener('load'").count(),
+            printable
+                .matches("window.addEventListener('load', () => window.print()")
+                .count(),
             1
         );
         assert!(printable.contains("() => window.print(), {once: true}"));
