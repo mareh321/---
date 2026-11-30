@@ -5,7 +5,7 @@ use crate::sheet::Sheet;
 use crate::value::Calc;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -1130,21 +1130,32 @@ pub fn write_html_report(path: &Path, html: &str) -> Calc<()> {
     std::fs::write(path, html.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-pub fn export_pdf_via_browser(html_content: &str, pdf_path: &Path) -> Calc<()> {
+const BROWSERS: &[&str] = &[
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    "chrome",
+    "msedge",
+    "chromium",
+];
+
+fn browser_job_directory() -> Calc<PathBuf> {
     static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
     let job = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("list-rs-report-{}-{job}", std::process::id()));
     std::fs::create_dir(&dir)
         .map_err(|error| format!("Не удалось создать папку отчёта: {error}"))?;
+    Ok(dir)
+}
+
+pub fn export_pdf_via_browser(html_content: &str, pdf_path: &Path) -> Calc<()> {
+    let dir = browser_job_directory()?;
     let result = print_pdf(html_content, pdf_path, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
-fn print_pdf(html_content: &str, pdf_path: &Path, dir: &Path) -> Calc<()> {
-    let html = dir.join("report.html");
-    let output = dir.join("report.pdf");
-    write_html_report(&html, html_content)?;
+fn report_file_url(html: &Path) -> String {
     let mut file_url = String::from(if cfg!(windows) { "file:///" } else { "file://" });
     for byte in html.to_string_lossy().replace('\\', "/").bytes() {
         if byte.is_ascii_alphanumeric() || b"/:-._~".contains(&byte) {
@@ -1153,23 +1164,77 @@ fn print_pdf(html_content: &str, pdf_path: &Path, dir: &Path) -> Calc<()> {
             let _ = write!(file_url, "%{byte:02X}");
         }
     }
-    let candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        "chrome",
-        "msedge",
-        "chromium",
-    ];
+    file_url
+}
+
+fn report_browser(executable: &str, profile: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "--disable-background-networking",
+            "--disable-background-mode",
+            "--disable-extensions",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ])
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(feature = "desktop")]
+fn print_on_load(html: &str) -> Calc<String> {
+    let (body, end) = html.rsplit_once("</body>").ok_or("неверный HTML отчёта")?;
+    Ok(format!(
+        "{body}<script>window.addEventListener('load', () => window.print(), {{once: true}});</script>\n</body>{end}"
+    ))
+}
+
+#[cfg(feature = "desktop")]
+pub fn open_print_dialog(html_content: &str) -> Calc<()> {
+    let html_content = print_on_load(html_content)?;
+    let dir = browser_job_directory()?;
+    let html = dir.join("report.html");
+    if let Err(error) = write_html_report(&html, &html_content) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(error);
+    }
+    let url = report_file_url(&html);
+    for (index, executable) in BROWSERS.iter().enumerate() {
+        if let Ok(mut child) = report_browser(executable, &dir.join(format!("browser-{index}")))
+            .arg("--new-window")
+            .arg(&url)
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(dir);
+            });
+            return Ok(());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Err(
+        "Для печати нужен Chrome или Edge. Можно сохранить отчёт в HTML и открыть его в браузере."
+            .into(),
+    )
+}
+
+fn print_pdf(html_content: &str, pdf_path: &Path, dir: &Path) -> Calc<()> {
+    let html = dir.join("report.html");
+    let output = dir.join("report.pdf");
+    write_html_report(&html, html_content)?;
+    let file_url = report_file_url(&html);
     let mut browser_started = false;
     let mut timed_out = false;
     let deadline = Instant::now() + Duration::from_secs(45);
-    for (index, bin) in candidates.into_iter().enumerate() {
+    for (index, bin) in BROWSERS.iter().enumerate() {
         if Instant::now() >= deadline {
             break;
         }
         let _ = std::fs::remove_file(&output);
-        let mut command = Command::new(bin);
+        let mut command = report_browser(bin, &dir.join(format!("browser-{index}")));
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1177,22 +1242,9 @@ fn print_pdf(html_content: &str, pdf_path: &Path, dir: &Path) -> Calc<()> {
             command.creation_flags(CREATE_NO_WINDOW);
         }
         let Ok(mut child) = command
-            .args([
-                "--headless",
-                "--disable-gpu",
-                "--disable-background-networking",
-                "--disable-extensions",
-                "--no-first-run",
-                "--no-pdf-header-footer",
-            ])
-            .arg(format!(
-                "--user-data-dir={}",
-                dir.join(format!("browser-{index}")).display()
-            ))
+            .args(["--headless", "--disable-gpu", "--no-pdf-header-footer"])
             .arg(format!("--print-to-pdf={}", output.display()))
             .arg(&file_url)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .spawn()
         else {
             continue;
@@ -1243,6 +1295,29 @@ fn print_pdf(html_content: &str, pdf_path: &Path, dir: &Path) -> Calc<()> {
 mod tests {
     use super::*;
     use crate::editing::{insert_region, ChartSpec, NewRegion, SecondaryAxis, TextStyle};
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn print_launch_prepares_only_the_selected_report_for_the_browser_dialog() {
+        let sheet = Sheet::import(crate::BLANK).unwrap();
+        let html = render_html_report(
+            "Расчёт",
+            &sheet,
+            &HashMap::new(),
+            &PageSettings::default(),
+            None,
+        );
+        assert!(!html.contains("window.addEventListener('load'"));
+        let printable = print_on_load(&html).unwrap();
+        assert_eq!(
+            printable.matches("window.addEventListener('load'").count(),
+            1
+        );
+        assert!(printable.contains("() => window.print(), {once: true}"));
+        assert_eq!(printable.matches("data-page=\"1\"").count(), 1);
+        assert!(printable.ends_with("</body>\n</html>\n"));
+        assert!(print_on_load("incomplete").is_err());
+    }
 
     #[test]
     fn configured_paper_sets_page_capacity_and_expands_numbered_headers() {

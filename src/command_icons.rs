@@ -5,6 +5,7 @@ pub enum Icon {
     New,
     Open,
     Save,
+    Print,
     ExportPdf,
     Preview,
     Spelling,
@@ -118,6 +119,12 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> bo
             page(8.);
             line(&[(13., 8.), (13., 15.)], blue);
             line(&[(10., 12.), (13., 15.), (16., 12.)], blue);
+        }
+        Icon::Print => {
+            outline(5., 2., 13., 7., stroke);
+            outline(2., 7., 16., 13., stroke);
+            outline(5., 11., 13., 16., blue);
+            painter.circle_filled(point(13., 9.), 0.8, ink);
         }
         Icon::Preview => {
             page(9.);

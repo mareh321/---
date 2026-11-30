@@ -1563,6 +1563,7 @@ enum SheetSearchAction {
 enum ReportFormat {
     Html,
     Pdf,
+    Print,
 }
 
 struct ReportDialog {
@@ -3106,8 +3107,8 @@ impl Workbench {
         }
         let first = self.document.page_settings.first_page;
         let count = self.document.print_pages().len();
-        if count == 1 {
-            self.export_report_picker(format, None, ctx);
+        if count == 1 && !matches!(format, ReportFormat::Print) {
+            self.dispatch_report(format, None, ctx);
             return;
         }
         self.report_dialog = Some(ReportDialog {
@@ -3129,9 +3130,15 @@ impl Workbench {
             ui.heading(match dialog.format {
                 ReportFormat::Html => "Страницы для HTML и печати",
                 ReportFormat::Pdf => "Страницы для PDF",
+                ReportFormat::Print => "Печать отчёта",
             });
-            ui.radio_value(&mut dialog.selected_pages, false, "Все страницы");
-            ui.radio_value(&mut dialog.selected_pages, true, "Диапазон страниц");
+            if matches!(dialog.format, ReportFormat::Print) {
+                ui.label("Принтер и количество копий выбираются в открывшемся окне печати.");
+            }
+            if count > 1 {
+                ui.radio_value(&mut dialog.selected_pages, false, "Все страницы");
+                ui.radio_value(&mut dialog.selected_pages, true, "Диапазон страниц");
+            }
             ui.add_enabled_ui(dialog.selected_pages, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("С");
@@ -3144,8 +3151,15 @@ impl Workbench {
                 || report::printed_page_range(first, count, dialog.first, dialog.last).is_ok();
             ui.horizontal(|ui| {
                 (
-                    ui.add_enabled(valid, egui::Button::new("Продолжить…"))
-                        .clicked(),
+                    ui.add_enabled(
+                        valid,
+                        egui::Button::new(if matches!(dialog.format, ReportFormat::Print) {
+                            "Открыть печать…"
+                        } else {
+                            "Продолжить…"
+                        }),
+                    )
+                    .clicked(),
                     ui.button("Отмена").clicked(),
                 )
             })
@@ -3157,7 +3171,7 @@ impl Workbench {
                 .then(|| report::printed_page_range(first, count, dialog.first, dialog.last))
                 .transpose();
             match range {
-                Ok(range) => self.export_report_picker(dialog.format, range, ctx),
+                Ok(range) => self.dispatch_report(dialog.format, range, ctx),
                 Err(error) => self.error = Some(error),
             }
         } else if !response.inner.1 && !response.should_close() {
@@ -3165,12 +3179,22 @@ impl Workbench {
         }
     }
 
-    fn export_report_picker(
+    fn dispatch_report(
         &mut self,
         format: ReportFormat,
         range: Option<std::ops::RangeInclusive<usize>>,
         ctx: &egui::Context,
     ) {
+        if matches!(format, ReportFormat::Print) {
+            match report::open_print_dialog(&self.document.build_html_report_range(range)) {
+                Ok(()) => {
+                    self.error = None;
+                    self.status = "Отчёт передан в окно печати".into();
+                }
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
         let stem = self.document.name.trim();
         let file_stem = if stem.is_empty() { "Отчёт" } else { stem };
         let (filter, extension, default_name) = match format {
@@ -3180,6 +3204,7 @@ impl Workbench {
                 format!("{file_stem}_отчёт.html"),
             ),
             ReportFormat::Pdf => ("Документ PDF", "pdf", format!("{file_stem}.pdf")),
+            ReportFormat::Print => unreachable!(),
         };
         let Some(mut path) = rfd::FileDialog::new()
             .add_filter(filter, &[extension])
@@ -3223,6 +3248,14 @@ impl Workbench {
         let response = egui::Modal::new(egui::Id::new("page_setup")).show(ctx, |ui| {
             ui.set_width(420.);
             ui.heading("Параметры страницы и колонтитулы");
+            ui.menu_button("Шаблоны страницы", |ui| {
+                for template in editing::PageTemplate::ALL {
+                    if ui.button(template.name()).clicked() {
+                        template.apply(&mut settings);
+                        ui.close();
+                    }
+                }
+            });
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 ui.label("Верхний колонтитул:");
@@ -5463,6 +5496,13 @@ impl Workbench {
                             self.page_dialog = Some(self.document.page_settings.clone());
                             ui.close();
                         }
+                        if ui.add_enabled(
+                            self.sheet_commands_available(ctx),
+                            egui::Button::new("Печать… (Ctrl+P)"),
+                        ).clicked() {
+                            self.open_report_export(ReportFormat::Print, ctx);
+                            ui.close();
+                        }
                         if ui.button("Экспорт отчёта (HTML / Печать)…").clicked()
                         {
                             self.open_report_export(ReportFormat::Html, ctx);
@@ -6037,6 +6077,9 @@ impl Workbench {
                     if button(ui, Icon::Save, "Сохранить копию XMCD (Ctrl+S)", ready)
                     {
                         self.save_copy();
+                    }
+                    if button(ui, Icon::Print, "Печать… (Ctrl+P)", sheet) {
+                        self.open_report_export(ReportFormat::Print, ctx);
                     }
                     if button(
                         ui,
@@ -9002,6 +9045,13 @@ impl Workbench {
             }
         }
         let no_modal = !session_modal && !self.has_modal() && self.load.is_none();
+        if no_modal
+            && self.sheet_commands_available(ctx)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::P))
+        {
+            self.open_report_export(ReportFormat::Print, ctx);
+        }
+        let no_modal = no_modal && !self.has_modal();
         if no_modal {
             if let Some(mode) = ctx.input(|i| {
                 if !i.modifiers.ctrl || i.modifiers.shift {
@@ -11187,6 +11237,87 @@ mod tests {
         let (pasted, _) = editing::paste_regions(list_rs::BLANK, &copied, 18., 24.).unwrap();
         let pasted = Worksheet::load(&pasted, "Вставка".into(), None).unwrap();
         assert_eq!(pasted.sheet.regions[0].visual.text_format, Some(format));
+    }
+
+    #[test]
+    fn print_shortcut_and_page_template_preserve_numbering_and_allow_undo() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let settings = editing::PageSettings {
+            first_page: 7,
+            ..editing::PageSettings::default()
+        };
+        app.document.set_page_settings(&settings).unwrap();
+        let tick = |app: &mut Workbench, modifiers, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            )
+        };
+        let key = |key, modifiers, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::CTRL;
+        let _ = tick(&mut app, ctrl, vec![key(Key::P, ctrl, true)]);
+        assert!(matches!(app.report_dialog.as_ref(), Some(dialog)
+            if matches!(dialog.format, ReportFormat::Print) && dialog.first == 7 && dialog.last == 7));
+        let _ = tick(&mut app, none, vec![key(Key::P, ctrl, false)]);
+        let _ = tick(&mut app, none, vec![key(Key::Escape, none, true)]);
+        assert!(app.report_dialog.is_none());
+        let _ = tick(&mut app, none, vec![key(Key::Escape, none, false)]);
+
+        app.page_dialog = Some(app.document.page_settings.clone());
+        let click = |app: &mut Workbench, label: &str| {
+            let frame = tick(app, none, vec![]);
+            let at = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            for pressed in [true, false] {
+                let _ = tick(
+                    app,
+                    none,
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: none,
+                        },
+                    ],
+                );
+            }
+        };
+        let _ = tick(&mut app, none, vec![]);
+        click(&mut app, "Шаблоны страницы");
+        click(&mut app, "Широкие графики");
+        assert_eq!(app.document.page_settings, settings);
+        assert!(app.page_dialog.as_ref().unwrap().paper.unwrap().landscape);
+        click(&mut app, "Применить");
+        assert!(app.page_dialog.is_none());
+        let reopened =
+            Worksheet::load(&app.document.export().unwrap(), "Отчёт".into(), None).unwrap();
+        assert!(reopened.page_settings.paper.unwrap().landscape);
+        assert_eq!(reopened.page_settings.first_page, 7);
+        app.undo();
+        assert_eq!(app.document.page_settings, settings);
     }
 
     #[test]

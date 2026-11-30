@@ -2858,6 +2858,49 @@ impl PageSettings {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum PageTemplate {
+    Engineering,
+    Wide,
+    Compact,
+}
+
+impl PageTemplate {
+    pub const ALL: [Self; 3] = [Self::Engineering, Self::Wide, Self::Compact];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Engineering => "Инженерный отчёт",
+            Self::Wide => "Широкие графики",
+            Self::Compact => "Компактная страница",
+        }
+    }
+
+    pub fn apply(self, target: &mut PageSettings) {
+        let paper = match self {
+            Self::Engineering => PaperLayout::default(),
+            Self::Wide => PaperLayout {
+                landscape: true,
+                ..PaperLayout::default()
+            },
+            Self::Compact => PaperLayout {
+                top: 10.,
+                right: 10.,
+                bottom: 10.,
+                left: 10.,
+                ..PaperLayout::default()
+            },
+        };
+        target.paper = Some(paper);
+        target.header = "{title}".into();
+        target.footer = match self {
+            Self::Engineering => "Инженерный расчёт".into(),
+            Self::Wide | Self::Compact => String::new(),
+        };
+        target.show_page_numbers = true;
+    }
+}
+
 impl Default for PageSettings {
     fn default() -> Self {
         Self {
