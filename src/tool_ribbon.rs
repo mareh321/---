@@ -2165,24 +2165,24 @@ fn paint_group_button(
     highlighted: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(GROUP_BUTTON_WIDTH, 25.0), Sense::click());
-    let hovered = response.hovered();
+    let active_input = response.hovered() || response.has_focus();
     let (fill, border, icon_accent) = if highlighted {
         (
             SEARCH_HIT_BG,
             Stroke::new(2.0_f32, SEARCH_HIT_BORDER),
             SEARCH_HIT_BADGE,
         )
+    } else if active_input {
+        (
+            PANEL_HOVER,
+            Stroke::new(1.0_f32, BLUE_ACCENT_BORDER),
+            BLUE_ACCENT_BORDER,
+        )
     } else if active {
         (
             BLUE_ACCENT_SOFT,
             Stroke::new(1.2_f32, BLUE_ACCENT_BORDER),
             TEXT_WHITE,
-        )
-    } else if hovered {
-        (
-            PANEL_HOVER,
-            Stroke::new(1.0_f32, BORDER_DARK),
-            BLUE_ACCENT_BORDER,
         )
     } else {
         (
@@ -2225,8 +2225,9 @@ fn paint_tool_button(
     item: &ToolItem,
     highlighted: bool,
     scroll_to_me: bool,
-    enabled: bool,
+    disabled_reason: Option<&str>,
 ) -> egui::Response {
+    let enabled = disabled_reason.is_none();
     let has_label = !item.short_label.is_empty();
     let width = if has_label {
         let chars = item.short_label.chars().count() as f32;
@@ -2252,14 +2253,14 @@ fn paint_tool_button(
     if scroll_to_me {
         response.scroll_to_me(Some(Align::Center));
     }
-    let hovered = response.hovered();
+    let active_input = response.hovered() || response.has_focus();
     let (fill, border, icon_accent) = if highlighted {
         (
             SEARCH_HIT_BG,
             Stroke::new(2.2_f32, SEARCH_HIT_BORDER),
             SEARCH_HIT_BADGE,
         )
-    } else if hovered {
+    } else if active_input {
         (
             PANEL_HOVER,
             Stroke::new(1.1_f32, BLUE_ACCENT_BORDER),
@@ -2304,12 +2305,11 @@ fn paint_tool_button(
         Some(key) if !item.tooltip.contains(key) => format!("{} ({key})", item.tooltip),
         _ => item.tooltip.to_owned(),
     };
-    response
-        .on_disabled_hover_text(format!(
-            "{tip}
-Сначала выберите 2D-график"
-        ))
-        .on_hover_text(tip)
+    if let Some(reason) = disabled_reason {
+        response.on_disabled_hover_text(format!("{tip}\n{reason}"))
+    } else {
+        response.on_hover_text(tip)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2321,6 +2321,7 @@ pub fn show_ribbon(
     mat_cols: &mut usize,
     search: &mut SearchState,
     selected_chart: bool,
+    region_available: bool,
 ) -> Option<ToolAction> {
     let mut triggered: Option<ToolAction> = None;
     let mut search_bar_rect: Option<Rect> = None;
@@ -2619,17 +2620,24 @@ pub fn show_ribbon(
                                                 should_scroll,
                                             )
                                         } else {
-                                            let enabled = selected_chart
-                                                || !matches!(
-                                                    item.action,
-                                                    ToolAction::ChartZoom | ToolAction::ChartTrace
-                                                );
+                                            let reason = match item.action {
+                                                ToolAction::Math(_) => None,
+                                                _ if !region_available => {
+                                                    Some("Завершите текущую правку листа")
+                                                }
+                                                ToolAction::ChartZoom | ToolAction::ChartTrace
+                                                    if !selected_chart =>
+                                                {
+                                                    Some("Сначала выберите 2D-график")
+                                                }
+                                                _ => None,
+                                            };
                                             paint_tool_button(
                                                 ui,
                                                 item,
                                                 is_hl,
                                                 should_scroll,
-                                                enabled,
+                                                reason,
                                             )
                                         };
                                         if should_scroll {
@@ -2805,14 +2813,14 @@ fn paint_custom_matrix_button(
     if scroll_to_me {
         response.scroll_to_me(Some(Align::Center));
     }
-    let hovered = response.hovered();
+    let active_input = response.hovered() || response.has_focus();
     let (fill, border, icon_accent) = if highlighted {
         (
             SEARCH_HIT_BG,
             Stroke::new(2.2_f32, SEARCH_HIT_BORDER),
             SEARCH_HIT_BADGE,
         )
-    } else if hovered {
+    } else if active_input {
         (
             BLUE_ACCENT,
             Stroke::new(1.2_f32, BLUE_ACCENT_BORDER),

@@ -1478,6 +1478,8 @@ struct Workbench {
     last_inline_caret: Option<(Cursor, egui::Vec2)>,
     fit: bool,
     show_inputs: bool,
+    show_toolbar: bool,
+    show_format_bar: bool,
     status: String,
     error: Option<String>,
     editor: Option<FormulaEditor>,
@@ -1554,6 +1556,8 @@ impl Workbench {
             last_inline_caret: None,
             fit,
             show_inputs: false,
+            show_toolbar: true,
+            show_format_bar: true,
             status,
             error,
             editor: None,
@@ -1715,6 +1719,29 @@ impl Workbench {
 
     fn has_draft(&self) -> bool {
         self.insertion.is_some() || self.editor.is_some() || self.table_editor.is_some()
+    }
+
+    fn sheet_commands_available(&self, ctx: &egui::Context) -> bool {
+        self.load.is_none()
+            && !self.has_draft()
+            && !self.has_modal()
+            && !self.tool_search.is_blocking_sheet(ctx)
+    }
+
+    fn selection_is_editable(&self) -> bool {
+        !self.selected_ids.is_empty()
+            && !self.document.sheet.regions.iter().any(|region| {
+                !region.imported
+                    && region.visual.properties.protected
+                    && self.selected_ids.contains(&region.source_id)
+            })
+    }
+
+    fn selected_editable_formula(&self) -> Option<usize> {
+        let index = self.selected?;
+        self.document.require_region_edit(index).ok()?;
+        let edit = self.document.sheet.regions[index].visual.editor.as_ref()?;
+        (!edit.native_symbolic_commands).then_some(index)
     }
 
     fn has_modal(&self) -> bool {
@@ -4435,7 +4462,9 @@ impl Workbench {
                 )));
             }
             tool_ribbon::ToolAction::Table => {
-                self.table_editor = Some(TableEditor::empty("Data", 3, 2));
+                if !self.has_draft() {
+                    self.table_editor = Some(TableEditor::empty("Data", 3, 2));
+                }
             }
         }
     }
@@ -4445,6 +4474,7 @@ impl Workbench {
             return;
         }
         let selected_chart = self.selected_chart().is_some();
+        let region_available = self.load.is_none() && !self.has_draft() && !self.has_modal();
         if let Some(action) = tool_ribbon::show_ribbon(
             ctx,
             &mut self.palette_tab,
@@ -4453,6 +4483,7 @@ impl Workbench {
             &mut self.matrix_cols,
             &mut self.tool_search,
             selected_chart,
+            region_available,
         ) {
             self.apply_tool_action(action);
             ctx.request_repaint();
@@ -4644,9 +4675,11 @@ impl Workbench {
                         }
                     });
                     ui.menu_button("Правка", |ui| {
+                        let sheet = self.sheet_commands_available(ctx);
+                        let editable = sheet && self.selection_is_editable();
                         if ui
                             .add_enabled(
-                                !self.undo_stack.is_empty(),
+                                sheet && !self.undo_stack.is_empty(),
                                 egui::Button::new("Отменить (Ctrl+Z)"),
                             )
                             .clicked()
@@ -4656,7 +4689,7 @@ impl Workbench {
                         }
                         if ui
                             .add_enabled(
-                                !self.redo_stack.is_empty(),
+                                sheet && !self.redo_stack.is_empty(),
                                 egui::Button::new("Повторить (Ctrl+Y)"),
                             )
                             .clicked()
@@ -4695,15 +4728,15 @@ impl Workbench {
                             self.open_sheet_search(SheetSearchMode::Page(1));
                             ui.close();
                         }
-                        if ui.button("Выделить все регионы (Ctrl+A)").clicked() {
+                        if ui
+                            .add_enabled(sheet, egui::Button::new("Выделить все регионы (Ctrl+A)"))
+                            .clicked()
+                        {
                             self.select_all_regions();
                             ui.close();
                         }
                         if ui
-                            .add_enabled(
-                                !self.selected_ids.is_empty(),
-                                egui::Button::new("Вырезать (Ctrl+X)"),
-                            )
+                            .add_enabled(editable, egui::Button::new("Вырезать (Ctrl+X)"))
                             .clicked()
                         {
                             self.remove_selected(true, ctx);
@@ -4711,7 +4744,7 @@ impl Workbench {
                         }
                         if ui
                             .add_enabled(
-                                !self.selected_ids.is_empty(),
+                                sheet && !self.selected_ids.is_empty(),
                                 egui::Button::new("Копировать (Ctrl+C)"),
                             )
                             .clicked()
@@ -4720,10 +4753,7 @@ impl Workbench {
                             ui.close();
                         }
                         if ui
-                            .add_enabled(
-                                self.insertion.is_none(),
-                                egui::Button::new("Вставить (Ctrl+V)"),
-                            )
+                            .add_enabled(sheet, egui::Button::new("Вставить (Ctrl+V)"))
                             .clicked()
                         {
                             self.paste_system_clipboard(
@@ -4732,33 +4762,27 @@ impl Workbench {
                             );
                             ui.close();
                         }
-                        if self.insertion.is_none() {
+                        ui.add_enabled_ui(sheet, |ui| {
                             let at = self.position_for_insert();
                             ui.menu_button("Специальная вставка", |ui| {
                                 self.special_paste_menu(ui, at)
                             });
-                        }
+                        });
                         if ui
-                            .add_enabled(
-                                !self.selected_ids.is_empty(),
-                                egui::Button::new("Удалить (Del)"),
-                            )
+                            .add_enabled(editable, egui::Button::new("Удалить (Del)"))
                             .clicked()
                         {
                             self.remove_selected(false, ctx);
                             ui.close();
                         }
                         ui.separator();
-                        if ui
-                            .add_enabled(
-                                self.selected.is_some(),
-                                egui::Button::new("Править формулу… (F2)"),
-                            )
-                            .clicked()
-                        {
-                            if let Some(idx) = self.selected {
-                                self.start_formula(idx);
-                            }
+                        let formula = self.selected_editable_formula().filter(|_| sheet);
+                        let edit = ui.add_enabled(
+                            formula.is_some(),
+                            egui::Button::new("Править формулу в диалоге…"),
+                        );
+                        if let Some(index) = formula.filter(|_| edit.clicked()) {
+                            self.start_formula(index);
                             ui.close();
                         }
                     });
@@ -4782,6 +4806,8 @@ impl Workbench {
                             ui.close();
                         }
                         ui.separator();
+                        ui.checkbox(&mut self.show_toolbar, "Стандартная полоса");
+                        ui.checkbox(&mut self.show_format_bar, "Полоса форматирования");
                         ui.checkbox(&mut self.show_palette, "Панель инструментов");
                         ui.checkbox(&mut self.show_inputs, "Панель входов и инспектор");
                         ui.separator();
@@ -4937,7 +4963,8 @@ impl Workbench {
                         }
                         if ui
                             .add_enabled(
-                                self.selected_text().is_some(),
+                                self.sheet_commands_available(ctx)
+                                    && self.selected_text().is_some(),
                                 egui::Button::new("Текст и стиль…"),
                             )
                             .clicked()
@@ -4982,18 +5009,22 @@ impl Workbench {
                         }
                     });
                     ui.menu_button("Справка", |ui| {
-                        ui.label(format!("Лист {}", env!("CARGO_PKG_VERSION")));
-                        ui.separator();
-                        ui.label("Ctrl+K — поиск инструмента");
-                        ui.label("F2 — правка выбранной формулы");
-                        ui.label("Tab и Shift+Tab — переход между полями формулы");
-                        if ui.button("Открыть пример с графиком").clicked() {
-                            self.request_open(Open::Demo);
-                            ui.close();
-                        }
+                        self.help_menu(ui);
                     });
                 });
             });
+    }
+
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        ui.label(format!("Лист {}", env!("CARGO_PKG_VERSION")));
+        ui.separator();
+        ui.label("Ctrl+K — поиск инструмента");
+        ui.label("F2 — правка выбранной формулы");
+        ui.label("Tab и Shift+Tab — переход между полями формулы");
+        if ui.button("Открыть пример с графиком").clicked() {
+            self.request_open(Open::Demo);
+            ui.close();
+        }
     }
 
     fn selected_text(&self) -> Option<(usize, editing::TextStyle)> {
@@ -5001,6 +5032,7 @@ impl Workbench {
         let region = self.document.sheet.regions.get(index)?;
         if region.imported
             || region.visual.graphical
+            || region.visual.properties.protected
             || region.is_page_break()
             || region.label == "Ссылка"
         {
@@ -5048,6 +5080,9 @@ impl Workbench {
     fn toolbar(&mut self, ctx: &egui::Context) {
         use command_icons::{button, Icon};
 
+        if !self.show_toolbar {
+            return;
+        }
         egui::TopBottomPanel::top("toolbar")
             .frame(
                 Frame::new()
@@ -5055,12 +5090,27 @@ impl Workbench {
                     .inner_margin(Margin::symmetric(10, 3)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
                     let ready = self.load.is_none();
+                    let sheet = self.sheet_commands_available(ctx);
                     if button(ui, Icon::New, "Новый лист (Ctrl+N)", ready) {
                         self.request_open(Open::Blank);
                     }
+                    ui.add_enabled_ui(ready, |ui| {
+                        ui.menu_button("▾", |ui| {
+                            if ui.button("Пустой лист (Ctrl+N)").clicked() {
+                                self.request_open(Open::Blank);
+                                ui.close();
+                            }
+                            if ui.button("Пример с графиком").clicked() {
+                                self.request_open(Open::Demo);
+                                ui.close();
+                            }
+                        })
+                        .response
+                        .on_hover_text("Выбрать пустой лист или встроенный пример");
+                    });
                     if button(ui, Icon::Open, "Открыть лист (Ctrl+O)", ready) {
                         self.request_open(Open::Picker);
                     }
@@ -5079,9 +5129,25 @@ impl Workbench {
                     if button(ui, Icon::Preview, "Предпросмотр печати", ready) {
                         self.print_preview = !self.print_preview;
                     }
+                    let text = self.selected_text().filter(|_| sheet);
+                    let spell = button(
+                        ui,
+                        Icon::Spelling,
+                        "Орфография выбранного текста",
+                        text.is_some(),
+                    );
+                    if let Some((index, _)) = text.filter(|_| spell) {
+                        self.edit_text(index);
+                        if let Some(DraftRegion::Text { spellcheck, .. }) =
+                            self.insertion.as_mut().map(|insert| &mut insert.draft)
+                        {
+                            spellcheck.request_open();
+                        }
+                    }
                     ui.separator();
-                    let selected = !self.selected_ids.is_empty();
-                    if button(ui, Icon::Cut, "Вырезать регионы (Ctrl+X)", selected) {
+                    let selected = sheet && !self.selected_ids.is_empty();
+                    let editable = sheet && self.selection_is_editable();
+                    if button(ui, Icon::Cut, "Вырезать регионы (Ctrl+X)", editable) {
                         self.remove_selected(true, ctx);
                     }
                     if button(ui, Icon::Copy, "Копировать регионы (Ctrl+C)", selected)
@@ -5091,8 +5157,8 @@ impl Workbench {
                     if button(
                         ui,
                         Icon::Paste,
-                        "Вставить из системного буфера",
-                        ready && self.insertion.is_none(),
+                        "Вставить из системного буфера (Ctrl+V)",
+                        sheet,
                     ) {
                         self.paste_system_clipboard(self.position_for_insert(), SheetPaste::Auto);
                     }
@@ -5101,7 +5167,7 @@ impl Workbench {
                         ui,
                         Icon::Undo,
                         "Отменить (Ctrl+Z)",
-                        !self.undo_stack.is_empty(),
+                        sheet && !self.undo_stack.is_empty(),
                     ) {
                         self.undo();
                     }
@@ -5109,12 +5175,12 @@ impl Workbench {
                         ui,
                         Icon::Redo,
                         "Повторить (Ctrl+Y)",
-                        !self.redo_stack.is_empty(),
+                        sheet && !self.redo_stack.is_empty(),
                     ) {
                         self.redo();
                     }
                     ui.separator();
-                    let group_selected = self.selected_ids.len() > 1;
+                    let group_selected = editable && self.selected_ids.len() > 1;
                     if button(
                         ui,
                         Icon::AlignTop,
@@ -5132,21 +5198,28 @@ impl Workbench {
                         self.align_selected(false);
                     }
                     ui.separator();
-                    if button(ui, Icon::Formula, "Вставить формулу", ready) {
+                    if button(ui, Icon::Formula, "Вставить формулу", sheet) {
                         self.start_insert(formula_draft(String::new()));
                     }
-                    if button(ui, Icon::Text, "Вставить текстовый регион", ready)
+                    if button(ui, Icon::Text, "Вставить текстовый регион", sheet)
                     {
                         self.start_insert(new_text_draft());
                     }
-                    if button(ui, Icon::Graph, "Вставить график X–Y", ready) {
+                    if button(ui, Icon::Graph, "Вставить график X–Y", sheet) {
                         self.apply_tool_action(tool_ribbon::ToolAction::ChartXY);
                     }
-                    if button(ui, Icon::Table, "Вставить таблицу данных", ready)
+                    if button(ui, Icon::Reference, "Подключить лист XMCD", sheet) {
+                        self.insert_reference_from_picker();
+                    }
+                    if button(ui, Icon::Table, "Вставить таблицу данных", sheet)
                     {
                         self.apply_tool_action(tool_ribbon::ToolAction::Table);
                     }
-                    ui.separator();
+                    if ui.available_size_before_wrap().x < 220. {
+                        ui.end_row();
+                    } else {
+                        ui.separator();
+                    }
                     let zoom = self.effective_zoom(self.sheet_width);
                     let caption = if self.fit {
                         "По ширине".to_owned()
@@ -5188,6 +5261,9 @@ impl Workbench {
                         })
                         .response
                         .on_hover_text("Масштаб листа");
+                    ui.menu_button("Справка", |ui| self.help_menu(ui))
+                        .response
+                        .on_hover_text("Сочетания клавиш и пример с графиком");
                     ui.separator();
                     ui.add(
                         egui::Label::new(
@@ -5204,6 +5280,9 @@ impl Workbench {
     }
 
     fn format_bar(&mut self, ctx: &egui::Context) {
+        if !self.show_format_bar {
+            return;
+        }
         egui::TopBottomPanel::top("format_bar")
             .frame(
                 Frame::new()
@@ -5213,8 +5292,10 @@ impl Workbench {
             )
             .show(ctx, |ui| {
                 let show_view_toggles = ui.available_width() >= 780.;
-                ui.horizontal(|ui| {
-                    let text = self.selected_text();
+                ui.horizontal_wrapped(|ui| {
+                    let text = self
+                        .selected_text()
+                        .filter(|_| self.sheet_commands_available(ctx));
                     let label = match text.map(|(_, style)| style) {
                         Some(editing::TextStyle::Normal) => "Обычный",
                         Some(editing::TextStyle::Heading1) => "Заголовок 1",
@@ -7985,8 +8066,11 @@ impl Workbench {
                     self.remove_selected(false, ctx);
                 }
             }
-            if !self.tool_search.is_blocking_sheet(ctx) && ctx.input(|i| i.key_pressed(Key::F2)) {
-                if let Some(index) = self.selected {
+            if self.sheet_commands_available(ctx)
+                && !ctx.wants_keyboard_input()
+                && ctx.input(|i| i.key_pressed(Key::F2))
+            {
+                if let Some(index) = self.selected_editable_formula() {
                     self.start_formula_inline(index);
                 }
             }
@@ -10854,7 +10938,7 @@ mod tests {
         let tick = |app: &mut Workbench, events| {
             let _ = ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 740.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
                     events,
                     ..Default::default()
                 },
@@ -10912,6 +10996,79 @@ mod tests {
         );
         assert!(!app.tool_search.open);
         assert!(app.document.sheet.regions.is_empty());
+    }
+
+    #[test]
+    fn f2_keeps_the_current_formula_draft_and_respects_search_focus() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let index = app
+            .document
+            .insert(Pos2::new(12., 12.), editing::NewRegion::Formula("x := 2"))
+            .unwrap();
+        app.select(index);
+        let f2 = |pressed| egui::Event::Key {
+            key: Key::F2,
+            physical_key: Some(Key::F2),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let tick = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            )
+        };
+        let _ = tick(&mut app, vec![f2(true)]);
+        let Some(Insertion {
+            draft: DraftRegion::Formula { math, .. },
+            ..
+        }) = &mut app.insertion
+        else {
+            panic!("F2 must open the selected formula");
+        };
+        *math = MathEditor::from_source("x := 7");
+        let expected = math.to_source();
+        let _ = tick(&mut app, vec![f2(false)]);
+        let _ = tick(&mut app, vec![f2(true)]);
+        assert!(matches!(
+            app.insertion.as_ref().map(|insert| &insert.draft),
+            Some(DraftRegion::Formula { math, .. }) if math.to_source() == expected
+        ));
+        assert_eq!(app.document.sheet.input_value(index), Some(2.));
+
+        app.insertion = None;
+        app.tool_search.request_focus(&ctx);
+        let _ = tick(&mut app, vec![f2(false)]);
+        let _ = tick(&mut app, vec![f2(true)]);
+        assert!(app.insertion.is_none());
+    }
+
+    #[test]
+    fn standard_toolbar_wraps_when_commands_exceed_the_available_width() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let panel = |app: &mut Workbench, width| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 560.))),
+                    ..Default::default()
+                },
+                |ctx| app.toolbar(ctx),
+            );
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("toolbar"))
+                .unwrap()
+                .rect
+        };
+        let wide = panel(&mut app, 1280.);
+        let narrow = panel(&mut app, 540.);
+        assert!(narrow.height() > wide.height());
+        assert!(narrow.right() <= 540., "{narrow:?}");
     }
 
     #[test]

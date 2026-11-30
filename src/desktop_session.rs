@@ -18,6 +18,8 @@ pub(super) fn next_id() -> u64 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PanelSettings {
+    toolbar: bool,
+    format_bar: bool,
     palette: bool,
     expanded: bool,
     group: PaletteTab,
@@ -29,6 +31,8 @@ struct PanelSettings {
 impl PanelSettings {
     fn read(editor: &Workbench) -> Self {
         Self {
+            toolbar: editor.show_toolbar,
+            format_bar: editor.show_format_bar,
             palette: editor.show_palette,
             expanded: editor.ribbon_expanded,
             group: editor.palette_tab,
@@ -39,6 +43,8 @@ impl PanelSettings {
     }
 
     fn apply(self, editor: &mut Workbench) {
+        editor.show_toolbar = self.toolbar;
+        editor.show_format_bar = self.format_bar;
         editor.show_palette = self.palette;
         editor.ribbon_expanded = self.expanded;
         editor.palette_tab = self.group;
@@ -55,6 +61,8 @@ impl PanelSettings {
             .find(|group| Some(group.id) == tag)
             .map_or(defaults.group, |group| group.tab);
         Self {
+            toolbar: get("toolbar", defaults.toolbar),
+            format_bar: get("format_bar", defaults.format_bar),
             palette: get("palette", defaults.palette),
             expanded: get("expanded", defaults.expanded),
             group,
@@ -69,6 +77,8 @@ impl PanelSettings {
             .iter()
             .find(|meta| meta.tab == self.group);
         Json::obj(vec![
+            ("toolbar", Json::Bool(self.toolbar)),
+            ("format_bar", Json::Bool(self.format_bar)),
             ("palette", Json::Bool(self.palette)),
             ("expanded", Json::Bool(self.expanded)),
             ("group", group.map_or(Json::Null, |meta| Json::s(meta.id))),
@@ -1097,9 +1107,13 @@ mod tests {
         assert_eq!(session.editors.len(), 2);
         assert_eq!(session.active, 1);
         session.editors[1].show_grid = true;
+        session.editors[1].show_toolbar = false;
+        session.editors[1].show_format_bar = false;
         session.editors[1].palette_tab = PaletteTab::Matrix;
         session.switch(0, &ctx);
         assert!(session.editors[0].show_grid);
+        assert!(!session.editors[0].show_toolbar);
+        assert!(!session.editors[0].show_format_bar);
         session.open_file(dir.join(".").join("Пример.xmcd"), &ctx);
         assert_eq!(session.active, 1);
         assert_eq!(session.editors.len(), 2);
@@ -1108,6 +1122,8 @@ mod tests {
         let fresh =
             Session::with_preferences(Workbench::new(&ctx, None).unwrap(), Some(settings.clone()));
         assert!(fresh.editors[0].show_grid);
+        assert!(!fresh.editors[0].show_toolbar);
+        assert!(!fresh.editors[0].show_format_bar);
         assert_eq!(fresh.editors[0].palette_tab, PaletteTab::Matrix);
         assert!(same_path(&fresh.prefs.recent[0], &sheet));
         std::fs::remove_file(settings).unwrap();

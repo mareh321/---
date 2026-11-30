@@ -7,6 +7,7 @@ pub enum Icon {
     Save,
     ExportPdf,
     Preview,
+    Spelling,
     Cut,
     Copy,
     Paste,
@@ -17,10 +18,14 @@ pub enum Icon {
     Formula,
     Text,
     Graph,
+    Reference,
     Table,
 }
 
 pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> bool {
+    if ui.available_size_before_wrap().x < 28. {
+        ui.end_row();
+    }
     let response = ui
         .add_enabled_ui(enabled, |ui| {
             ui.add_sized([28., 24.], egui::Button::new("").frame(false))
@@ -118,6 +123,16 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> bo
             painter.circle_stroke(point(11.5, 10.5), 3.2, blue);
             line(&[(14., 13.), (17., 16.)], blue);
         }
+        Icon::Spelling => {
+            painter.text(
+                point(8., 7.),
+                egui::Align2::CENTER_CENTER,
+                "А",
+                egui::FontId::proportional(13.),
+                ink,
+            );
+            line(&[(7., 13.), (10., 16.), (16., 9.)], blue);
+        }
         Icon::Cut => {
             painter.circle_stroke(point(5., 14.), 2.4, stroke);
             painter.circle_stroke(point(13., 14.), 2.4, stroke);
@@ -187,6 +202,11 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> bo
         Icon::Graph => {
             line(&[(3., 2.), (3., 15.), (17., 15.)], stroke);
             line(&[(4., 12.), (8., 7.), (11., 11.), (16., 4.)], blue);
+        }
+        Icon::Reference => {
+            page(8.);
+            line(&[(9., 12.), (17., 12.)], blue);
+            line(&[(14., 9.), (17., 12.), (14., 15.)], blue);
         }
     }
     response.clicked()

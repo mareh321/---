@@ -16,9 +16,14 @@ pub struct Panel {
     languages: Option<Result<Vec<String>, String>>,
     language: usize,
     result: Option<Check>,
+    open_requested: bool,
 }
 
 impl Panel {
+    pub fn request_open(&mut self) {
+        self.open_requested = true;
+    }
+
     pub fn clear_result(&mut self) {
         self.result = None;
     }
@@ -35,7 +40,9 @@ impl Panel {
         body: &str,
         inline_math: bool,
     ) -> Option<(Range<usize>, String)> {
-        ui.collapsing("Орфография", |ui| {
+        let header = egui::CollapsingHeader::new("Орфография")
+            .open(std::mem::take(&mut self.open_requested).then_some(true));
+        let response = header.show(ui, |ui| {
             let languages = match self.languages.get_or_insert_with(|| {
                 let languages = languages()?;
                 self.language = languages.iter().position(|tag| tag == "ru-RU").unwrap_or(0);
@@ -119,9 +126,8 @@ impl Panel {
                     None
                 }
             }
-        })
-        .body_returned
-        .flatten()
+        });
+        response.body_returned.flatten()
     }
 }
 
