@@ -63,6 +63,11 @@ impl Region {
         self.formula.is_some()
     }
 
+    #[cfg(feature = "mcp")]
+    pub fn has_calculation(&self) -> bool {
+        self.has_formula() || !self.inline_math.is_empty()
+    }
+
     pub fn is_page_break(&self) -> bool {
         !self.imported && self.formula.is_none() && self.text.as_deref() == Some("Разрыв страницы")
     }
@@ -951,6 +956,15 @@ impl Sheet {
         count
     }
 
+    #[cfg(feature = "mcp")]
+    pub fn recalculate_from(&mut self, index: usize) -> usize {
+        if !self.regions.get(index).is_some_and(Region::has_calculation) {
+            return 0;
+        }
+        self.queue_dependents(index);
+        self.incremental()
+    }
+
     fn replace(&mut self, index: usize, number: Option<f64>, unit: Option<&str>) -> Calc<bool> {
         let original = self
             .regions
@@ -977,22 +991,60 @@ impl Sheet {
     }
 
     pub fn set(&mut self, index: usize, number: Option<f64>, unit: Option<&str>) -> Calc<()> {
-        if self.replace(index, number, unit)? && !self.queued[index] {
-            self.queued[index] = true;
-            let mut cursor = self.dirty.len();
-            self.dirty.push(index);
-            while cursor < self.dirty.len() {
-                let region = self.dirty[cursor];
-                cursor += 1;
-                for &dependent in &self.dependents[region] {
-                    if !self.queued[dependent] {
-                        self.queued[dependent] = true;
-                        self.dirty.push(dependent);
-                    }
+        if self.replace(index, number, unit)? {
+            self.queue_dependents(index);
+        }
+        Ok(())
+    }
+
+    fn queue_dependents(&mut self, index: usize) {
+        if self.queued[index] {
+            return;
+        }
+        self.queued[index] = true;
+        let mut cursor = self.dirty.len();
+        self.dirty.push(index);
+        while cursor < self.dirty.len() {
+            let region = self.dirty[cursor];
+            cursor += 1;
+            for &dependent in &self.dependents[region] {
+                if !self.queued[dependent] {
+                    self.queued[dependent] = true;
+                    self.dirty.push(dependent);
                 }
             }
         }
-        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn calculation_error(&self, index: usize) -> Option<&str> {
+        self.cache
+            .get(index)?
+            .as_ref()?
+            .as_ref()
+            .err()
+            .map(String::as_str)
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn calculation_error_origin(&self, index: usize) -> Option<(usize, &str)> {
+        let mut current = index;
+        let mut reason = self.calculation_error(current)?;
+        while let Some(dependency) = reason
+            .strip_prefix(crate::eval::DEPENDENCY_ERROR_PREFIX)
+            .and_then(|number| number.parse::<usize>().ok())
+            .and_then(|number| number.checked_sub(1))
+        {
+            let Some(dependency_reason) = self.calculation_error(dependency) else {
+                break;
+            };
+            if self.eval_rank[dependency] >= self.eval_rank[current] {
+                break;
+            }
+            current = dependency;
+            reason = dependency_reason;
+        }
+        Some((current, reason))
     }
 
     pub fn set_and_recalculate_all(&mut self, index: usize, number: f64) -> Calc<usize> {

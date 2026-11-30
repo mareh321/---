@@ -18,6 +18,7 @@ pub enum Icon {
     Formula,
     Text,
     Graph,
+    Calculate,
     Reference,
     Table,
 }
@@ -202,6 +203,15 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tooltip: &str, enabled: bool) -> bo
         Icon::Graph => {
             line(&[(3., 2.), (3., 15.), (17., 15.)], stroke);
             line(&[(4., 12.), (8., 7.), (11., 11.), (16., 4.)], blue);
+        }
+        Icon::Calculate => {
+            outline(3., 1., 15., 17., stroke);
+            outline(6., 4., 12., 7., blue);
+            for x in [6., 9., 12.] {
+                for y in [10., 14.] {
+                    painter.circle_filled(point(x, y), 0.75, ink);
+                }
+            }
         }
         Icon::Reference => {
             page(8.);

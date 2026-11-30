@@ -1386,10 +1386,12 @@ enum SheetSearchMode {
     Find,
     Replace(String),
     Page(usize),
+    CalculationErrors,
 }
 
 enum SheetSearchAction {
     Select(usize),
+    ShowCalculationError(usize),
     Replace(bool),
     Page(f32),
 }
@@ -2348,6 +2350,53 @@ impl Workbench {
         };
         let response = egui::Modal::new(egui::Id::new("find_region")).show(ctx, |ui| {
             ui.set_width(390.);
+            if matches!(search.mode, SheetSearchMode::CalculationErrors) {
+                ui.heading("Ошибки формул");
+                let sheet = &self.document.sheet;
+                let errors: Vec<_> = sheet
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, region)| {
+                        !region.imported && sheet.calculation_error(*index).is_some()
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                let mut selected = None;
+                egui::ScrollArea::vertical().max_height(280.).show_rows(
+                    ui,
+                    24.,
+                    errors.len(),
+                    |ui, rows| {
+                        for row in rows {
+                            let index = errors[row];
+                            let region = &sheet.regions[index];
+                            let (origin, reason) = sheet.calculation_error_origin(index).unwrap();
+                            let source = &sheet.regions[origin];
+                            let description = if origin == index {
+                                reason.to_owned()
+                            } else if source.imported {
+                                format!("Подключённый лист, #{} · {reason}", source.source_id)
+                            } else {
+                                format!("Причина в #{} · {reason}", source.source_id)
+                            };
+                            let label =
+                                format!("#{} · {} · {description}", region.source_id, region.label);
+                            if ui
+                                .add(egui::Button::new(&label).truncate())
+                                .on_hover_text(&label)
+                                .clicked()
+                            {
+                                selected = Some(index);
+                            }
+                        }
+                    },
+                );
+                if errors.is_empty() {
+                    ui.label("Ошибок формул нет");
+                }
+                return selected.map(SheetSearchAction::ShowCalculationError);
+            }
             if let SheetSearchMode::Page(number) = &mut search.mode {
                 ui.heading("Перейти на страницу");
                 let pages = report::compute_pages(
@@ -2454,6 +2503,10 @@ impl Workbench {
             Some(SheetSearchAction::Select(index)) => {
                 self.select(index);
                 self.jump = Some(index);
+                ctx.request_repaint();
+            }
+            Some(SheetSearchAction::ShowCalculationError(index)) => {
+                self.show_calculation_error(index);
                 ctx.request_repaint();
             }
             Some(SheetSearchAction::Page(top)) => {
@@ -4336,6 +4389,58 @@ impl Workbench {
         }
     }
 
+    fn selected_calculation(&self) -> Option<usize> {
+        self.selected.filter(|&index| {
+            self.selected_ids.len() == 1
+                && (self.document.sheet.regions[index].has_calculation()
+                    || self.document.plots.contains_key(&index)
+                    || self.document.plots3d.contains_key(&index))
+        })
+    }
+
+    fn recalculate(&mut self, region: Option<usize>) {
+        let count = if let Some(index) = region {
+            self.document.sheet.recalculate_from(index)
+        } else {
+            self.document.sheet.full()
+        };
+        self.document.errors = self.document.sheet.counts().2;
+        self.document.refresh_plots();
+        if let Some(index) = self.selected {
+            self.refresh_details(index);
+        }
+        self.error = None;
+        self.status = match region {
+            Some(index) if count == 0 => format!(
+                "График #{} обновлён",
+                self.document.sheet.regions[index].source_id
+            ),
+            Some(index) => format!(
+                "Регион #{} пересчитан · вычислений {count}",
+                self.document.sheet.regions[index].source_id
+            ),
+            None => format!("Лист пересчитан · формул {count}"),
+        };
+    }
+
+    fn show_calculation_error(&mut self, index: usize) {
+        let Some((origin, reason)) = self.document.sheet.calculation_error_origin(index) else {
+            return;
+        };
+        let source = &self.document.sheet.regions[origin];
+        let diagnostic = if source.imported {
+            format!("Подключённый лист, #{} · {reason}", source.source_id)
+        } else {
+            format!("#{} · {reason}", source.source_id)
+        };
+        let target = if source.imported { index } else { origin };
+        let id = self.document.sheet.regions[target].source_id.clone();
+        match self.follow_region_link(&id) {
+            Ok(()) => self.error = Some(diagnostic),
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     fn apply_display_unit(&mut self, index: usize, unit: Option<&str>) {
         let before = self.document.snapshot();
         match self.document.set_display_unit(index, unit) {
@@ -4979,6 +5084,34 @@ impl Workbench {
                         });
                     });
                     ui.menu_button("Инструменты", |ui| {
+                        let available = self.sheet_commands_available(ctx);
+                        let selected = self.selected_calculation().filter(|_| available);
+                        let region = ui.add_enabled(
+                            selected.is_some(),
+                            egui::Button::new("Пересчитать регион (F9)"),
+                        );
+                        if let Some(index) = selected.filter(|_| region.clicked()) {
+                            self.recalculate(Some(index));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(available, egui::Button::new("Пересчитать лист (Ctrl+F9)"))
+                            .clicked()
+                        {
+                            self.recalculate(None);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                available && self.document.errors > 0,
+                                egui::Button::new("Ошибки формул…"),
+                            )
+                            .clicked()
+                        {
+                            self.open_sheet_search(SheetSearchMode::CalculationErrors);
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Поиск инструментов (Ctrl+K)").clicked() {
                             self.show_palette = true;
                             self.tool_search.request_focus(ctx);
@@ -5020,6 +5153,7 @@ impl Workbench {
         ui.separator();
         ui.label("Ctrl+K — поиск инструмента");
         ui.label("F2 — правка выбранной формулы");
+        ui.label("F9 — пересчёт региона, Ctrl+F9 — пересчёт листа");
         ui.label("Tab и Shift+Tab — переход между полями формулы");
         if ui.button("Открыть пример с графиком").clicked() {
             self.request_open(Open::Demo);
@@ -5207,6 +5341,10 @@ impl Workbench {
                     }
                     if button(ui, Icon::Graph, "Вставить график X–Y", sheet) {
                         self.apply_tool_action(tool_ribbon::ToolAction::ChartXY);
+                    }
+                    if button(ui, Icon::Calculate, "Пересчитать лист (Ctrl+F9)", sheet)
+                    {
+                        self.recalculate(None);
                     }
                     if button(ui, Icon::Reference, "Подключить лист XMCD", sheet) {
                         self.insert_reference_from_picker();
@@ -5818,11 +5956,23 @@ impl Workbench {
                         .stroke(Stroke::new(1.0_f32, banner_border))
                         .inner_margin(Margin::symmetric(14, 5))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(parts.join(" · "))
-                                    .size(12.)
-                                    .color(banner_ink),
-                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if self.document.errors > 0
+                                    && ui
+                                        .add_enabled(
+                                            self.sheet_commands_available(ctx),
+                                            egui::Button::new("Показать ошибки…"),
+                                        )
+                                        .clicked()
+                                {
+                                    self.open_sheet_search(SheetSearchMode::CalculationErrors);
+                                }
+                                ui.label(
+                                    RichText::new(parts.join(" · "))
+                                        .size(12.)
+                                        .color(banner_ink),
+                                );
+                            });
                         });
                 }
                 self.sheet_width = ui.available_width();
@@ -8072,6 +8222,18 @@ impl Workbench {
             {
                 if let Some(index) = self.selected_editable_formula() {
                     self.start_formula_inline(index);
+                }
+            }
+            if self.sheet_commands_available(ctx)
+                && !ctx.wants_keyboard_input()
+                && !egui::Popup::is_id_open(ctx, self.sheet_menu_id())
+            {
+                if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::F9)) {
+                    self.recalculate(None);
+                } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F9)) {
+                    if let Some(index) = self.selected_calculation() {
+                        self.recalculate(Some(index));
+                    }
                 }
             }
             if ctx.input(|i| i.key_pressed(Key::F5)) {
@@ -11047,6 +11209,99 @@ mod tests {
         let _ = tick(&mut app, vec![f2(false)]);
         let _ = tick(&mut app, vec![f2(true)]);
         assert!(app.insertion.is_none());
+    }
+
+    #[test]
+    fn calculation_shortcuts_and_error_list_follow_worksheet_dependencies() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (row, formula) in [
+            "z := 2",
+            "bad := 1/z",
+            "dep := bad + 2",
+            "dep =",
+            "other := 9",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 65. * row as f32),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+        }
+        app.document.update_input(0, Some(0.)).unwrap();
+        let revision = app.document.recovery_revision;
+        app.select(1);
+        let tick = |app: &mut Workbench, modifiers, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            )
+        };
+        let f9 = |modifiers, pressed| egui::Event::Key {
+            key: Key::F9,
+            physical_key: Some(Key::F9),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::CTRL;
+        let _ = tick(&mut app, none, vec![f9(none, true)]);
+        assert!(app.status.ends_with("вычислений 3"), "{}", app.status);
+        let _ = tick(&mut app, none, vec![f9(none, false)]);
+        let _ = tick(&mut app, ctrl, vec![f9(ctrl, true)]);
+        assert!(app.status.ends_with("формул 5"), "{}", app.status);
+        assert_eq!(app.document.errors, 3);
+        assert_eq!(app.document.recovery_revision, revision);
+        assert!(app.undo_stack.is_empty());
+        assert_eq!(
+            app.document.sheet.calculation_error_origin(3),
+            Some((1, "деление на ноль"))
+        );
+
+        app.open_sheet_search(SheetSearchMode::CalculationErrors);
+        let _ = tick(&mut app, ctrl, vec![f9(ctrl, false)]);
+        let frame = tick(&mut app, none, vec![]);
+        let dep = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("· dep · Причина в") => {
+                    Some(text.galley.rect.center() + text.pos.to_vec2())
+                }
+                _ => None,
+            })
+            .expect("dependent error must be shown");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: dep,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: none,
+        };
+        let _ = tick(
+            &mut app,
+            none,
+            vec![egui::Event::PointerMoved(dep), pointer(true)],
+        );
+        let _ = tick(&mut app, none, vec![pointer(false)]);
+        assert!(app.region_search.is_none());
+        assert_eq!(app.selected, Some(1));
+        assert!(app.error.as_deref().unwrap().ends_with("деление на ноль"));
+        assert_eq!(app.document.recovery_revision, revision);
+        assert!(app.undo_stack.is_empty());
+
+        app.document.update_input(0, Some(2.)).unwrap();
+        assert_eq!(app.document.sheet.display(3).unwrap(), "2.5");
+        assert_eq!(app.document.errors, 0);
     }
 
     #[test]

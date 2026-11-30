@@ -662,6 +662,8 @@ struct Context<'a> {
     call_depth: usize,
 }
 
+pub(crate) const DEPENDENCY_ERROR_PREFIX: &str = "ошибка в зависимой формуле #";
+
 impl Context<'_> {
     fn get(&self, index: usize) -> Calc<Datum> {
         if let Some((_, value)) = self.bindings.iter().rev().find(|(at, _)| *at == index) {
@@ -672,7 +674,7 @@ impl Context<'_> {
             .ok_or("зависимость ещё не рассчитана")?
             .as_ref()
             .cloned()
-            .map_err(|_| format!("ошибка в зависимой формуле #{}", index + 1))
+            .map_err(|_| format!("{DEPENDENCY_ERROR_PREFIX}{}", index + 1))
     }
 
     fn spend(&self, count: usize) -> Calc<()> {
