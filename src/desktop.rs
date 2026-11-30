@@ -2519,6 +2519,32 @@ impl Workbench {
         });
     }
 
+    fn import_rtf(&mut self, path: &Path) -> Calc<()> {
+        let rich = list_rs::rich_text::import_rtf_file(path)?;
+        self.start_insert(DraftRegion::Text {
+            body: rich.body.clone(),
+            style: editing::TextStyle::Normal,
+            replace_region: None,
+            rich: Some(rich),
+            rich_active: true,
+            selection: None,
+            link_input: None,
+        });
+        self.error = None;
+        Ok(())
+    }
+
+    fn import_rtf_picker(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Форматированный текст RTF", &["rtf"])
+            .pick_file()
+        {
+            if let Err(error) = self.import_rtf(&path) {
+                self.error = Some(error);
+            }
+        }
+    }
+
     fn insert_page_break(&mut self) {
         let before = self.document.snapshot();
         let at = self.position_for_insert();
@@ -4594,6 +4620,16 @@ impl Workbench {
                     });
                     ui.menu_button("Вставка", |ui| {
                         self.insert_region_menu(ui, None);
+                        if ui
+                            .add_enabled(
+                                self.insertion.is_none(),
+                                egui::Button::new("Импорт текста RTF…"),
+                            )
+                            .clicked()
+                        {
+                            self.import_rtf_picker();
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Квадратный корень √x").clicked() {
                             self.apply_palette_action(math_view::PaletteAction::Sqrt);
@@ -7989,6 +8025,50 @@ mod tests {
             .document
             .build_html_report()
             .contains("font-family:'Georgia',serif"));
+        app.undo();
+        assert!(app.document.sheet.regions.is_empty());
+    }
+
+    #[test]
+    fn imports_rtf_as_editable_text_and_preserves_supported_styles_in_xmcd_and_html() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/legacy-text-fragment.rtf");
+        let original = std::fs::read(&fixture).unwrap();
+        app.import_rtf(&fixture).unwrap();
+        let insert = app.insertion.take().unwrap();
+        assert!(app.document.sheet.regions.is_empty());
+        app.commit_insert(&insert, None).unwrap();
+        let copy = app.document.export().unwrap();
+        let copy_path =
+            std::env::temp_dir().join(format!("list-rs-rtf-{}.xmcd", std::process::id()));
+        editing::write_copy(&copy_path, &copy).unwrap();
+        let reopened = Worksheet::from_path(copy_path.clone());
+        std::fs::remove_file(copy_path).unwrap();
+        let reopened = reopened.unwrap();
+        let rich = reopened.sheet.regions[0].visual.rich_text.as_ref().unwrap();
+        assert_eq!(rich.body, "Привет\nТехника\tДx2\nA {B} \\ 🚀");
+        let paragraphs: Vec<_> = rich.paragraphs().collect();
+        assert_eq!(paragraphs[0].format.alignment, TextAlignment::Center);
+        assert_eq!(paragraphs[0].runs[0].format.size, 14);
+        assert!(paragraphs[0].runs[0].format.bold);
+        assert_eq!(paragraphs[1].format.alignment, TextAlignment::Left);
+        assert!(paragraphs[1]
+            .runs
+            .iter()
+            .any(|run| run.text == "Д" && run.format.italic));
+        assert!(paragraphs[1]
+            .runs
+            .iter()
+            .any(|run| run.text == "x" && run.format.underline));
+        assert_eq!(paragraphs[2].format.alignment, TextAlignment::Right);
+        assert_eq!(paragraphs[2].runs[0].format.size, 72);
+        let html = reopened.build_html_report();
+        assert!(html.contains("text-align:center"));
+        assert!(html.contains("<sup style=") && html.contains(">2</sup>"));
+        assert!(html.contains("A {B} \\ 🚀"));
+        assert_eq!(std::fs::read(&fixture).unwrap(), original);
         app.undo();
         assert!(app.document.sheet.regions.is_empty());
     }

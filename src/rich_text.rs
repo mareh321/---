@@ -6,6 +6,12 @@ use crate::parse::{elements, named, Xml};
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(feature = "desktop")]
+mod rtf;
+
+#[cfg(feature = "desktop")]
+pub use rtf::import_file as import_rtf_file;
+
 const WS: &str = "http://schemas.mathsoft.com/worksheet30";
 
 #[derive(Clone, Debug)]
