@@ -14,6 +14,26 @@ pub use rtf::import_file as import_rtf_file;
 
 const WS: &str = "http://schemas.mathsoft.com/worksheet30";
 
+pub fn inline_expression_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut line_start = 0;
+    text.split_inclusive('\n').flat_map(move |line| {
+        let base = line_start;
+        line_start += line.len();
+        let mut offset = 0;
+        std::iter::from_fn(move || loop {
+            let start = offset + line[offset..].find("{{")?;
+            let inner = start + 2;
+            let end = inner + line[inner..].find("}}")?;
+            if let Some(nested) = line[inner..end].find("{{") {
+                offset = inner + nested;
+                continue;
+            }
+            offset = end + 2;
+            return Some(base + start..base + offset);
+        })
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct RichText {
     pub body: String,
@@ -386,6 +406,29 @@ impl RichText {
             }),
         );
         self.body = new_body.to_owned();
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn replace_word(&mut self, range: Range<usize>, replacement: &str) -> bool {
+        let Some(word) = self.body.get(range.clone()) else {
+            return false;
+        };
+        if word.is_empty() || word.contains('\n') || replacement.contains(['\r', '\n', '\0']) {
+            return false;
+        }
+        let start = self.body[..range.start].chars().count();
+        let end = start + word.chars().count();
+        let replaced = &self.formats[start..end];
+        let mut format = replaced[0].clone();
+        if replaced.iter().any(|run| run.link != format.link) {
+            format.link = None;
+        }
+        self.formats.splice(
+            start..end,
+            std::iter::repeat_n(format, replacement.chars().count()),
+        );
+        self.body.replace_range(range, replacement);
+        true
     }
 
     pub fn replace_matches(&mut self, query: &str, replacement: &str, all: bool) -> usize {

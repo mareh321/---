@@ -1438,6 +1438,7 @@ dependencies = [
  "rfd",
  "roxmltree",
  "url",
+ "windows",
 ]
 
 [[package]]

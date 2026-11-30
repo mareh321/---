@@ -37,24 +37,11 @@ struct InlineCalculation {
 fn inline_calculations(text: &str, compiler: &mut Compiler<'_>) -> Vec<InlineCalculation> {
     use crate::editing::FormulaSource;
 
-    let mut calculations = Vec::new();
-    let mut line_offset = 0;
-    for line in text.split('\n') {
-        let mut offset = 0;
-        while let Some(open) = line[offset..].find("{{") {
-            let start = offset + open;
-            let inner = start + 2;
-            let Some(close) = line[inner..].find("}}") else {
-                break;
-            };
-            let end = inner + close;
-            let source = &line[inner..end];
-            if let Some(nested) = source.find("{{") {
-                offset = inner + nested;
-                continue;
-            }
+    crate::rich_text::inline_expression_ranges(text)
+        .map(|source| {
             let expression = (|| {
-                let xml = FormulaSource::default().replacement("", source.trim())?;
+                let body = &text[source.start + 2..source.end - 2];
+                let xml = FormulaSource::default().replacement("", body.trim())?;
                 let document = Document::parse(&xml).map_err(|error| error.to_string())?;
                 let statement = document.root_element();
                 if !named(statement, ML, "eval") {
@@ -62,16 +49,13 @@ fn inline_calculations(text: &str, compiler: &mut Compiler<'_>) -> Vec<InlineCal
                 }
                 compiler.expression(parse::eval_operand(statement))
             })();
-            calculations.push(InlineCalculation {
-                source: line_offset + start..line_offset + end + 2,
+            InlineCalculation {
+                source,
                 expression,
                 result: None,
-            });
-            offset = end + 2;
-        }
-        line_offset += line.len() + 1;
-    }
-    calculations
+            }
+        })
+        .collect()
 }
 
 impl Region {

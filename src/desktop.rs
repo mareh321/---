@@ -4,6 +4,7 @@ mod chart_view;
 mod command_icons;
 mod math_view;
 mod plot3d_view;
+mod spellcheck;
 mod tool_ribbon;
 
 use eframe::egui::{
@@ -1162,6 +1163,7 @@ enum DraftRegion {
         rich_active: bool,
         selection: Option<egui::text::CCursorRange>,
         link_input: Option<String>,
+        spellcheck: Box<spellcheck::Panel>,
     },
     Chart(Box<chart_view::Draft>),
     Plot3d(Box<plot3d_view::Draft3d>),
@@ -1176,6 +1178,7 @@ fn new_text_draft() -> DraftRegion {
         rich_active: false,
         selection: None,
         link_input: None,
+        spellcheck: Box::default(),
     }
 }
 
@@ -2511,6 +2514,7 @@ impl Workbench {
                 rich_active: region.visual.rich_text.is_some(),
                 selection: None,
                 link_input: None,
+                spellcheck: Box::default(),
             },
             error: None,
             focus: true,
@@ -2529,6 +2533,7 @@ impl Workbench {
             rich_active: true,
             selection: None,
             link_input: None,
+            spellcheck: Box::default(),
         });
         self.error = None;
         Ok(())
@@ -3326,6 +3331,7 @@ impl Workbench {
                     rich_active,
                     selection,
                     link_input,
+                    spellcheck,
                     ..
                 } => {
                     ui.heading("Текст на листе");
@@ -3359,6 +3365,9 @@ impl Workbench {
                         .hint_text("Введите текст")
                         .layouter(&mut layout)
                         .show(ui);
+                    if field.response.changed() {
+                        spellcheck.clear_result();
+                    }
                     if insert.focus {
                         field.response.request_focus();
                         insert.focus = false;
@@ -3367,13 +3376,14 @@ impl Workbench {
                         *selection = field.cursor_range;
                         *link_input = None;
                     }
-                    if let Some(rich) = rich {
+                    if let Some(rich) = rich.as_mut() {
                         rich.sync(body);
                         if ui
                             .checkbox(&mut rich.inline_math, "Формулы в тексте")
                             .changed()
                         {
                             *rich_active = true;
+                            spellcheck.clear_result();
                         }
                         if rich.inline_math {
                             ui.label("Например: {{ x^2 }}");
@@ -3486,7 +3496,7 @@ impl Workbench {
                         });
                         if restore_selection {
                             field.state.cursor.set_char_range(*selection);
-                            field.state.store(ui.ctx(), field.response.id);
+                            field.state.clone().store(ui.ctx(), field.response.id);
                             field.response.request_focus();
                         }
                     } else {
@@ -3495,6 +3505,27 @@ impl Workbench {
                             ui.selectable_value(style, editing::TextStyle::Heading1, "Заголовок 1");
                             ui.selectable_value(style, editing::TextStyle::Heading2, "Заголовок 2");
                         });
+                    }
+                    let inline_math = rich.as_ref().is_some_and(|rich| rich.inline_math);
+                    if let Some((range, replacement)) = spellcheck.show(ui, body, inline_math) {
+                        let next = range.start + replacement.len();
+                        let changed = if let Some(rich) = rich {
+                            let changed = rich.replace_word(range, &replacement);
+                            if changed {
+                                body.clone_from(&rich.body);
+                            }
+                            changed
+                        } else {
+                            body.replace_range(range, &replacement);
+                            true
+                        };
+                        if changed {
+                            *selection = None;
+                            *link_input = None;
+                            field.state.cursor.set_char_range(None);
+                            field.state.store(ui.ctx(), field.response.id);
+                            spellcheck.continue_from(body, inline_math, next);
+                        }
                     }
                 }
                 DraftRegion::Chart(draft) => {
