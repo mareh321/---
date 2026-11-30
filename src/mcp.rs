@@ -272,7 +272,7 @@ impl ActiveSheet {
         Json::arr(errs)
     }
 
-    fn build_html_report(&self) -> Calc<String> {
+    fn build_html_report(&self, range: Option<std::ops::RangeInclusive<usize>>) -> Calc<String> {
         let specs = editing::charts(&self.xml)?;
         let opts = editing::chart_options(&self.xml)?;
         let specs3d = editing::plots3d(&self.xml)?;
@@ -332,7 +332,7 @@ impl ActiveSheet {
             })
             .collect();
 
-        Ok(report::render_html_report_full(
+        Ok(report::render_html_report_range(
             &self.name,
             &self.sheet,
             &charts,
@@ -340,6 +340,7 @@ impl ActiveSheet {
             &images,
             &self.page_settings,
             self.precision,
+            range,
         ))
     }
 }
@@ -1058,7 +1059,28 @@ impl McpServer {
                     "html"
                 }
             });
-        let html = self.doc.build_html_report()?;
+        let range = match (args.get("first_page"), args.get("last_page")) {
+            (None, None) => None,
+            (Some(from), Some(through)) => {
+                let from = from
+                    .as_usize()
+                    .ok_or("first_page должен быть целым номером страницы")?;
+                let through = through
+                    .as_usize()
+                    .ok_or("last_page должен быть целым номером страницы")?;
+                let settings = &self.doc.page_settings;
+                let count =
+                    report::compute_pages(&self.doc.sheet, settings.pagination_height()).len();
+                Some(report::printed_page_range(
+                    settings.first_page,
+                    count,
+                    from,
+                    through,
+                )?)
+            }
+            _ => return Err("Для диапазона задайте first_page и last_page".into()),
+        };
+        let html = self.doc.build_html_report(range)?;
         match format {
             "html" => report::write_html_report(path, &html)?,
             "pdf" => report::export_pdf_via_browser(&html, path)?,
@@ -1455,6 +1477,8 @@ fn tools_schema() -> Json {
             vec![
                 ("path", prop("string", "Путь к выходному файлу .html или .pdf")),
                 ("format", prop("string", "Формат: html или pdf (по умолчанию определяется по расширению)")),
+                ("first_page", prop("integer", "Первый печатный номер диапазона, включительно")),
+                ("last_page", prop("integer", "Последний печатный номер диапазона, включительно")),
             ],
             &["path"],
         ),

@@ -1256,7 +1256,16 @@ impl Worksheet {
         Ok(())
     }
 
+    fn print_pages(&self) -> Vec<report::PageSlice> {
+        report::compute_pages(&self.sheet, self.page_settings.pagination_height())
+    }
+
+    #[cfg(test)]
     fn build_html_report(&self) -> String {
+        self.build_html_report_range(None)
+    }
+
+    fn build_html_report_range(&self, range: Option<std::ops::RangeInclusive<usize>>) -> String {
         let titles: HashMap<usize, String> = self
             .plots
             .iter()
@@ -1290,7 +1299,7 @@ impl Worksheet {
                 )
             })
             .collect();
-        report::render_html_report_full(
+        report::render_html_report_range(
             &self.name,
             &self.sheet,
             &charts,
@@ -1298,6 +1307,7 @@ impl Worksheet {
             &self.images,
             &self.page_settings,
             self.precision,
+            range,
         )
     }
 }
@@ -1537,6 +1547,7 @@ enum SheetSearchMode {
     CalculationErrors,
     Redefinitions,
     CalculationTrace,
+    PageBreaks,
 }
 
 enum SheetSearchAction {
@@ -1545,6 +1556,20 @@ enum SheetSearchAction {
     ShowDefinition(usize),
     Replace(bool),
     Page(f32),
+    RemovePageBreak(usize),
+}
+
+#[derive(Clone, Copy)]
+enum ReportFormat {
+    Html,
+    Pdf,
+}
+
+struct ReportDialog {
+    format: ReportFormat,
+    selected_pages: bool,
+    first: usize,
+    last: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -1674,6 +1699,7 @@ struct Workbench {
     show_regions: bool,
     print_preview: bool,
     page_dialog: Option<editing::PageSettings>,
+    report_dialog: Option<ReportDialog>,
     animation: Option<AnimationState>,
     chart_trace: Option<ChartTrace>,
     chart_zoom: Option<ChartZoom>,
@@ -1753,6 +1779,7 @@ impl Workbench {
             show_regions: false,
             print_preview: false,
             page_dialog: None,
+            report_dialog: None,
             animation: None,
             chart_trace: None,
             chart_zoom: None,
@@ -1802,6 +1829,7 @@ impl Workbench {
         self.editor = None;
         self.table_editor = None;
         self.page_dialog = None;
+        self.report_dialog = None;
         self.animation = None;
         self.chart_trace = None;
         self.chart_zoom = None;
@@ -1867,6 +1895,7 @@ impl Workbench {
             || self.editor.is_some()
             || self.table_editor.is_some()
             || self.page_dialog.is_some()
+            || self.report_dialog.is_some()
             || self.area_dialog.is_some()
             || self.animation.is_some()
             || self.drag.is_some()
@@ -1917,6 +1946,7 @@ impl Workbench {
             || self.region_search.is_some()
             || self.formula_catalog.is_some()
             || self.page_dialog.is_some()
+            || self.report_dialog.is_some()
             || self.area_dialog.is_some()
             || self.region_properties.is_some()
             || self
@@ -2658,17 +2688,58 @@ impl Workbench {
                 }
                 return selected.map(SheetSearchAction::ShowCalculationError);
             }
+            if matches!(search.mode, SheetSearchMode::PageBreaks) {
+                ui.heading("Разрывы и страницы");
+                let pages = self.document.print_pages();
+                let first = self.document.page_settings.first_page;
+                let mut action = None;
+                egui::ScrollArea::vertical().max_height(280.).show_rows(
+                    ui,
+                    26.,
+                    pages.len(),
+                    |ui, rows| {
+                        for row in rows {
+                            let page = &pages[row];
+                            ui.horizontal(|ui| {
+                                if ui.button(format!("Страница {}", first + row)).clicked()
+                                {
+                                    action = Some(SheetSearchAction::Page(page.top_y));
+                                }
+                                if let Some(index) = page.break_region {
+                                    let region = &self.document.sheet.regions[index];
+                                    if ui.button("Ручной разрыв").clicked() {
+                                        action = Some(SheetSearchAction::ShowDefinition(index));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !region.visual.properties.protected,
+                                            egui::Button::new("Удалить разрыв"),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(SheetSearchAction::RemovePageBreak(index));
+                                    }
+                                } else if row + 1 < pages.len() {
+                                    ui.label("Автоматический разрыв");
+                                }
+                            });
+                        }
+                    },
+                );
+                return action;
+            }
             if let SheetSearchMode::Page(number) = &mut search.mode {
                 ui.heading("Перейти на страницу");
-                let pages = report::compute_pages(
-                    &self.document.sheet,
-                    self.document.page_settings.pagination_height(),
-                );
-                ui.add(egui::DragValue::new(number).range(1..=pages.len()));
+                let pages = self.document.print_pages();
+                let first = self.document.page_settings.first_page;
+                let bounds = first..=(first + pages.len() - 1);
+                ui.add(egui::DragValue::new(number).range(bounds.clone()));
                 return ui
                     .button("Перейти")
                     .clicked()
-                    .then(|| SheetSearchAction::Page(pages[*number - 1].top_y));
+                    .then(|| *number)
+                    .filter(|number| bounds.contains(number))
+                    .map(|number| SheetSearchAction::Page(pages[number - first].top_y));
             }
             let replacing = matches!(search.mode, SheetSearchMode::Replace(_));
             ui.heading(if replacing {
@@ -2780,6 +2851,11 @@ impl Workbench {
             Some(SheetSearchAction::Page(top)) => {
                 self.jump = None;
                 self.jump_page = Some(top);
+                ctx.request_repaint();
+            }
+            Some(SheetSearchAction::RemovePageBreak(index)) => {
+                self.remove_page_break(index);
+                self.region_search = Some(search);
                 ctx.request_repaint();
             }
             Some(SheetSearchAction::Replace(all)) => {
@@ -3007,49 +3083,125 @@ impl Workbench {
         }
     }
 
-    fn export_html_report_picker(&mut self) {
-        if !self.calculations_ready_for_export() {
-            return;
-        }
-        let html = self.document.build_html_report();
-        let stem = self.document.name.trim();
-        let file_stem = if stem.is_empty() { "Отчёт" } else { stem };
-        let Some(mut path) = rfd::FileDialog::new()
-            .add_filter("Отчёт HTML (печать / PDF)", &["html"])
-            .set_file_name(format!("{file_stem}_отчёт.html"))
-            .save_file()
-        else {
-            return;
-        };
-        if path.extension().is_none() {
-            path.set_extension("html");
-        }
-        match report::write_html_report(&path, &html) {
-            Ok(()) => {
+    fn remove_page_break(&mut self, index: usize) {
+        let id = &self.document.sheet.regions[index].source_id;
+        match editing::delete_page_break(&self.document.xml, id)
+            .and_then(|xml| self.document.rebuild(&xml, None))
+        {
+            Ok(candidate) => {
+                let before = self.document.snapshot();
+                self.document = candidate;
+                self.record_undo(before);
+                self.sync_selection_from_ids();
                 self.error = None;
-                self.status = format!("Отчёт сохранён · {}", file_name(&path));
+                self.status = "Разрыв страницы удалён".into();
             }
             Err(error) => self.error = Some(error),
         }
     }
 
-    fn export_pdf_report_picker(&mut self, ctx: &egui::Context) {
+    fn open_report_export(&mut self, format: ReportFormat, ctx: &egui::Context) {
         if !self.calculations_ready_for_export() {
             return;
         }
+        let first = self.document.page_settings.first_page;
+        let count = self.document.print_pages().len();
+        if count == 1 {
+            self.export_report_picker(format, None, ctx);
+            return;
+        }
+        self.report_dialog = Some(ReportDialog {
+            format,
+            selected_pages: false,
+            first,
+            last: first + count - 1,
+        });
+    }
+
+    fn report_export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.report_dialog.take() else {
+            return;
+        };
+        let first = self.document.page_settings.first_page;
+        let count = self.document.print_pages().len();
+        let last = first + count - 1;
+        let response = egui::Modal::new(egui::Id::new("report_export")).show(ctx, |ui| {
+            ui.heading(match dialog.format {
+                ReportFormat::Html => "Страницы для HTML и печати",
+                ReportFormat::Pdf => "Страницы для PDF",
+            });
+            ui.radio_value(&mut dialog.selected_pages, false, "Все страницы");
+            ui.radio_value(&mut dialog.selected_pages, true, "Диапазон страниц");
+            ui.add_enabled_ui(dialog.selected_pages, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("С");
+                    ui.add(egui::DragValue::new(&mut dialog.first).range(first..=last));
+                    ui.label("по");
+                    ui.add(egui::DragValue::new(&mut dialog.last).range(first..=last));
+                });
+            });
+            let valid = !dialog.selected_pages
+                || report::printed_page_range(first, count, dialog.first, dialog.last).is_ok();
+            ui.horizontal(|ui| {
+                (
+                    ui.add_enabled(valid, egui::Button::new("Продолжить…"))
+                        .clicked(),
+                    ui.button("Отмена").clicked(),
+                )
+            })
+            .inner
+        });
+        if response.inner.0 {
+            let range = dialog
+                .selected_pages
+                .then(|| report::printed_page_range(first, count, dialog.first, dialog.last))
+                .transpose();
+            match range {
+                Ok(range) => self.export_report_picker(dialog.format, range, ctx),
+                Err(error) => self.error = Some(error),
+            }
+        } else if !response.inner.1 && !response.should_close() {
+            self.report_dialog = Some(dialog);
+        }
+    }
+
+    fn export_report_picker(
+        &mut self,
+        format: ReportFormat,
+        range: Option<std::ops::RangeInclusive<usize>>,
+        ctx: &egui::Context,
+    ) {
         let stem = self.document.name.trim();
         let file_stem = if stem.is_empty() { "Отчёт" } else { stem };
+        let (filter, extension, default_name) = match format {
+            ReportFormat::Html => (
+                "Отчёт HTML (печать / PDF)",
+                "html",
+                format!("{file_stem}_отчёт.html"),
+            ),
+            ReportFormat::Pdf => ("Документ PDF", "pdf", format!("{file_stem}.pdf")),
+        };
         let Some(mut path) = rfd::FileDialog::new()
-            .add_filter("Документ PDF", &["pdf"])
-            .set_file_name(format!("{file_stem}.pdf"))
+            .add_filter(filter, &[extension])
+            .set_file_name(default_name)
             .save_file()
         else {
             return;
         };
         if path.extension().is_none() {
-            path.set_extension("pdf");
+            path.set_extension(extension);
         }
-        let html = self.document.build_html_report();
+        let html = self.document.build_html_report_range(range);
+        if matches!(format, ReportFormat::Html) {
+            match report::write_html_report(&path, &html) {
+                Ok(()) => {
+                    self.error = None;
+                    self.status = format!("Отчёт сохранён · {}", file_name(&path));
+                }
+                Err(error) => self.error = Some(error),
+            }
+            return;
+        }
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -3603,6 +3755,7 @@ impl Workbench {
             || self.editor.is_some()
             || self.table_editor.is_some()
             || self.page_dialog.is_some()
+            || self.report_dialog.is_some()
             || self.area_dialog.is_some()
             || self.animation.is_some()
         {
@@ -5312,7 +5465,7 @@ impl Workbench {
                         }
                         if ui.button("Экспорт отчёта (HTML / Печать)…").clicked()
                         {
-                            self.export_html_report_picker();
+                            self.open_report_export(ReportFormat::Html, ctx);
                             ui.close();
                         }
                         if ui
@@ -5322,7 +5475,7 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.export_pdf_report_picker(ctx);
+                            self.open_report_export(ReportFormat::Pdf, ctx);
                             ui.close();
                         }
                         ui.separator();
@@ -5386,7 +5539,7 @@ impl Workbench {
                             )
                             .clicked()
                         {
-                            self.open_sheet_search(SheetSearchMode::Page(1));
+                            self.open_sheet_search(SheetSearchMode::Page(self.document.page_settings.first_page));
                             ui.close();
                         }
                         if ui
@@ -5451,6 +5604,14 @@ impl Workbench {
                         ui.checkbox(&mut self.show_grid, "Сетка листа");
                         ui.checkbox(&mut self.show_regions, "Границы регионов");
                         ui.checkbox(&mut self.print_preview, "Предпросмотр печати (страницы)");
+                        if ui.add_enabled(
+                            self.sheet_commands_available(ctx),
+                            egui::Button::new("Разрывы и страницы…"),
+                        ).clicked() {
+                            self.print_preview = true;
+                            self.open_sheet_search(SheetSearchMode::PageBreaks);
+                            ui.close();
+                        }
                         ui.checkbox(&mut self.auto_reload, "Автообновление файла с диска");
                         if ui
                             .add_enabled(
@@ -5883,7 +6044,7 @@ impl Workbench {
                         "Экспорт в PDF",
                         ready && self.pdf_export.is_none(),
                     ) {
-                        self.export_pdf_report_picker(ctx);
+                        self.open_report_export(ReportFormat::Pdf, ctx);
                     }
                     if button(ui, Icon::Preview, "Предпросмотр печати", ready) {
                         self.print_preview = !self.print_preview;
@@ -6785,6 +6946,7 @@ impl Workbench {
             || self.table_editor.is_some()
             || self.region_search.is_some()
             || self.page_dialog.is_some()
+            || self.report_dialog.is_some()
             || self.area_dialog.is_some()
             || self.animation.is_some()
         {
@@ -8200,7 +8362,7 @@ impl Workbench {
         }
         if self.print_preview {
             let settings = &self.document.page_settings;
-            let pages = report::compute_pages(&self.document.sheet, settings.pagination_height());
+            let pages = self.document.print_pages();
             let total = pages.len();
             let print_left = page.left() + 14.;
             let print_right = settings.paper.map_or(page.right() - 14., |paper| {
@@ -8850,7 +9012,9 @@ impl Workbench {
                 } else if i.key_pressed(Key::H) {
                     Some(SheetSearchMode::Replace(String::new()))
                 } else if i.key_pressed(Key::G) {
-                    Some(SheetSearchMode::Page(1))
+                    Some(SheetSearchMode::Page(
+                        self.document.page_settings.first_page,
+                    ))
                 } else {
                     None
                 }
@@ -8978,6 +9142,7 @@ impl Workbench {
             self.formula_dialog(ctx);
             self.table_dialog(ctx);
             self.page_setup_dialog(ctx);
+            self.report_export_dialog(ctx);
             self.insert_dialog(ctx);
             self.area_setup_dialog(ctx);
             self.region_properties_dialog(ctx);
@@ -11022,6 +11187,81 @@ mod tests {
         let (pasted, _) = editing::paste_regions(list_rs::BLANK, &copied, 18., 24.).unwrap();
         let pasted = Worksheet::load(&pasted, "Вставка".into(), None).unwrap();
         assert_eq!(pasted.sheet.regions[0].visual.text_format, Some(format));
+    }
+
+    #[test]
+    fn page_break_manager_removes_manual_break_and_undo_restores_it() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let note = app
+            .document
+            .insert(
+                Pos2::new(25., 35.),
+                editing::NewRegion::Text("Разрыв страницы"),
+            )
+            .unwrap();
+        let marker = app
+            .document
+            .insert(Pos2::new(25., 100.), editing::NewRegion::PageBreak)
+            .unwrap();
+        app.document
+            .insert(Pos2::new(25., 155.), editing::NewRegion::Formula("2^3 ="))
+            .unwrap();
+        let marker_id = app.document.sheet.regions[marker].source_id.clone();
+        let pages = app.document.print_pages();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].region_indices, vec![note]);
+        assert_eq!(pages[0].break_region, Some(marker));
+        app.open_sheet_search(SheetSearchMode::PageBreaks);
+        let tick = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.region_search_dialog(ctx),
+            )
+        };
+        let _ = tick(&mut app, vec![]);
+        let frame = tick(&mut app, vec![]);
+        let remove = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Удалить разрыв" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("manual break delete button");
+        for pressed in [true, false] {
+            let _ = tick(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(remove),
+                    egui::Event::PointerButton {
+                        pos: remove,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.document.print_pages().len(), 1);
+        assert!(app.document.by_id(&marker_id).is_err());
+        assert_eq!(
+            app.document.sheet.regions[note].text.as_deref(),
+            Some("Разрыв страницы")
+        );
+        app.undo();
+        let pages = app.document.print_pages();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(
+            pages[0].break_region,
+            Some(app.document.by_id(&marker_id).unwrap())
+        );
     }
 
     #[test]

@@ -30,10 +30,30 @@ pub struct PageSlice {
     pub top_y: f32,
     pub bottom_y: f32,
     pub region_indices: Vec<usize>,
+    pub break_region: Option<usize>,
 }
 
 pub fn is_page_break_region(sheet: &Sheet, index: usize) -> bool {
     sheet.regions[index].is_page_break()
+}
+
+pub fn printed_page_range(
+    first_page: usize,
+    count: usize,
+    from: usize,
+    through: usize,
+) -> Calc<std::ops::RangeInclusive<usize>> {
+    let last = count
+        .checked_sub(1)
+        .and_then(|offset| first_page.checked_add(offset))
+        .ok_or("нет доступных страниц")?;
+    if first_page <= from && from <= through && through <= last {
+        Ok((from - first_page + 1)..=(through - first_page + 1))
+    } else {
+        Err(format!(
+            "Укажите диапазон страниц от {first_page} до {last}"
+        ))
+    }
 }
 
 /// Splits visible regions of the sheet into printable pages.
@@ -61,6 +81,7 @@ pub fn compute_pages(sheet: &Sheet, page_height: f32) -> Vec<PageSlice> {
                 top_y: current_top,
                 bottom_y: cut,
                 region_indices: std::mem::take(&mut current_indices),
+                break_region: Some(idx),
             });
             current_top = bottom;
             continue;
@@ -72,6 +93,7 @@ pub fn compute_pages(sheet: &Sheet, page_height: f32) -> Vec<PageSlice> {
                 top_y: current_top,
                 bottom_y: cut,
                 region_indices: std::mem::take(&mut current_indices),
+                break_region: None,
             });
             current_top = cut;
         }
@@ -88,6 +110,7 @@ pub fn compute_pages(sheet: &Sheet, page_height: f32) -> Vec<PageSlice> {
             top_y: current_top,
             bottom_y: last_bottom,
             region_indices: current_indices,
+            break_region: None,
         });
     }
     pages
@@ -750,8 +773,32 @@ pub fn render_html_report_full(
     settings: &PageSettings,
     precision: Option<usize>,
 ) -> String {
+    render_html_report_range(
+        title, sheet, charts, plots3d, images, settings, precision, None,
+    )
+}
+
+pub fn render_html_report_range(
+    title: &str,
+    sheet: &Sheet,
+    charts: &HashMap<usize, ChartReport<'_>>,
+    plots3d: &HashMap<usize, Plot3dReport<'_>>,
+    images: &HashMap<usize, crate::editing::ImageSpec>,
+    settings: &PageSettings,
+    precision: Option<usize>,
+    range: Option<std::ops::RangeInclusive<usize>>,
+) -> String {
     let pages = compute_pages(sheet, settings.pagination_height());
     let total_pages = pages.len();
+    let pages: Vec<_> = pages
+        .iter()
+        .filter(|page| {
+            range
+                .as_ref()
+                .is_none_or(|range| range.contains(&page.number))
+        })
+        .collect();
+    let report_pages = pages.len();
     let paper = settings.paper.unwrap_or_default();
     let size = paper.size.name();
     let orientation = if paper.landscape {
@@ -815,14 +862,14 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
 </head>
 <body>
 <div class="toolbar no-print">
-  <span><strong>{title}</strong> · страниц: {total_pages}</span>
+  <span><strong>{title}</strong> · страниц: {report_pages}</span>
   <button onclick="window.print()">Печать / Сохранить в PDF</button>
 </div>
 "#,
         title = escape_html(title)
     );
 
-    for page in &pages {
+    for page in pages {
         let labels = page_labels(settings, title, page.number, total_pages);
         let _ = write!(
             html,
@@ -1238,6 +1285,23 @@ mod tests {
         assert!(html.contains("Расчёт &lt;А&gt; · 8/2"));
         assert!(html.contains("Стр. 8"));
         assert_eq!(html.matches("class=\"page\"").count(), 2);
+        let range = printed_page_range(reopened.first_page, pages.len(), 8, 8).unwrap();
+        let partial = render_html_report_range(
+            "Расчёт <А>",
+            &sheet,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &reopened,
+            None,
+            Some(range),
+        );
+        assert!(partial.contains("Расчёт &lt;А&gt; · 8/2"));
+        assert!(partial.contains("Стр. 8"));
+        assert!(!partial.contains("Первый раздел"));
+        assert!(partial.contains("страниц: 1"));
+        assert_eq!(partial.matches("class=\"page\"").count(), 1);
+        assert!(printed_page_range(reopened.first_page, pages.len(), 8, 7).is_err());
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub struct Region {
     pub label: String,
     pub text: Option<String>,
     pub imported: bool,
+    page_break: bool,
     disabled: bool,
     #[cfg(feature = "mcp")]
     pub visual: RegionVisual,
@@ -80,7 +81,7 @@ impl Region {
     }
 
     pub fn is_page_break(&self) -> bool {
-        !self.imported && self.formula.is_none() && self.text.as_deref() == Some("Разрыв страницы")
+        !self.imported && self.page_break
     }
 }
 
@@ -490,6 +491,7 @@ impl Sheet {
                     label: String::new(),
                     text: None,
                     imported: false,
+                    page_break: false,
                     disabled: false,
                     #[cfg(feature = "mcp")]
                     visual: RegionVisual::default(),
@@ -577,6 +579,7 @@ impl Sheet {
             label: String::new(),
             text: None,
             imported: false,
+            page_break: false,
             disabled: false,
             #[cfg(feature = "mcp")]
             visual: RegionVisual::new(node),
@@ -908,7 +911,10 @@ impl Sheet {
                     region.visual.graphical = true;
                 }
             }
-            Some("pageBreak") => region.text = Some("Разрыв страницы".into()),
+            Some("pageBreak") => {
+                region.page_break = true;
+                region.text = Some("Разрыв страницы".into());
+            }
             Some("solveBlock") => region.text = Some("Блок решения".into()),
             Some(tag) => {
                 return Err(format!(
