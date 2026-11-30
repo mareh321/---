@@ -284,14 +284,23 @@ fn extract_constraint<'a, 'input>(
 
 fn extract_solve_call<'a, 'input>(
     expr: Xml<'a, 'input>,
-) -> Option<(SolveMode, Vec<Xml<'a, 'input>>)> {
+) -> Option<(SolveMode, Xml<'a, 'input>, Vec<Xml<'a, 'input>>)> {
     let body = parse::eval_operand(expr);
     if !named(body, ML, "apply") {
         return None;
     }
     let mut items = elements(body);
     let op = items.next()?;
-    let name = identifier(op).ok()?;
+    if op.tag_name().namespace() != Some(ML) {
+        return None;
+    }
+    // Mathcad stores built-in solvers as operators. Text-authored worksheets
+    // can also contain a solver represented as a plain function identifier.
+    let name = match kind(op) {
+        "id" => identifier(op).ok()?,
+        name @ ("Find" | "Minerr" | "Minimize" | "Maximize") => name.to_owned(),
+        _ => return None,
+    };
     let mode = match name.to_ascii_lowercase().as_str() {
         "find" => SolveMode::Find,
         "minerr" => SolveMode::Minerr,
@@ -307,17 +316,44 @@ fn extract_solve_call<'a, 'input>(
             args.push(item);
         }
     }
-    Some((mode, args))
+    Some((mode, op, args))
 }
 
 fn compile_solve_block<'a, 'input>(
     mode: SolveMode,
+    operator: Xml<'a, 'input>,
     args: &[Xml<'a, 'input>],
     raw_constraints: &[PendingConstraint<'a, 'input>],
     names: &HashMap<String, usize>,
     deps: &mut Vec<usize>,
     default_origin: Value,
 ) -> Calc<Expr> {
+    if matches!(operator.attribute("auto-method"), Some("false" | "0")) {
+        let method = operator.attribute("method").unwrap_or("?");
+        return Err(format!(
+            "не поддерживается явно выбранный метод решателя Mathcad: {method}"
+        ));
+    }
+    for option in ["linear-check", "multistart", "evolutionary"] {
+        if matches!(operator.attribute(option), Some("true" | "1")) {
+            return Err(format!(
+                "не поддерживается параметр решателя Mathcad: {option}"
+            ));
+        }
+    }
+    for (option, supported) in [
+        ("derivative-estimation", "central"),
+        ("variable-estimation", "tangent"),
+    ] {
+        if let Some(value) = operator
+            .attribute(option)
+            .filter(|&value| value != supported)
+        {
+            return Err(format!(
+                "не поддерживается параметр решателя Mathcad: {option}={value}"
+            ));
+        }
+    }
     let (obj_node, var_nodes) = match mode {
         SolveMode::Find | SolveMode::Minerr => (None, args),
         SolveMode::Minimize | SolveMode::Maximize => {
@@ -760,16 +796,21 @@ impl Sheet {
                                 }
                             }
                             if pending_solve.is_some() {
-                                if let Some((mode, args)) = extract_solve_call(*expr) {
+                                if let Some((mode, op, args)) = extract_solve_call(*expr) {
                                     let raw_c = pending_solve.take().unwrap_or_default();
-                                    compile_solve_block(
-                                        mode,
-                                        &args,
-                                        &raw_c,
-                                        names,
-                                        &mut deps,
-                                        self.default_origin,
-                                    )
+                                    if matches!(target, parse::Target::Variable(_)) {
+                                        compile_solve_block(
+                                            mode,
+                                            op,
+                                            &args,
+                                            &raw_c,
+                                            names,
+                                            &mut deps,
+                                            self.default_origin,
+                                        )
+                                    } else {
+                                        Err("не поддерживается параметризованный или индексированный результат блока Given".into())
+                                    }
                                 } else {
                                     let mut compiler = Compiler {
                                         names,
@@ -812,10 +853,11 @@ impl Sheet {
                             Err(DISABLED_CALCULATION.into())
                         } else {
                             if pending_solve.is_some() {
-                                if let Some((mode, args)) = extract_solve_call(*expr) {
+                                if let Some((mode, op, args)) = extract_solve_call(*expr) {
                                     let raw_c = pending_solve.take().unwrap_or_default();
                                     compile_solve_block(
                                         mode,
+                                        op,
                                         &args,
                                         &raw_c,
                                         names,
@@ -2188,6 +2230,74 @@ mod tests {
         assert!(cyc_err.contains("цикл"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_find_calculates_saved_results_and_updates_only_its_dependencies() {
+        let xml = include_str!("../fixtures/mathcad15-given-find.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let report = sheet.verify_snapshots_report();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.matched, 7);
+        assert_eq!(sheet.display(20).unwrap(), "42");
+
+        assert!(sheet.set_input(0, Some(14.), None).unwrap());
+        assert_eq!(sheet.incremental(), 5);
+        for (index, expected) in [(8, 8.), (9, 6.), (14, 3.), (19, -3.)] {
+            let actual: f64 = sheet.display(index).unwrap().parse().unwrap();
+            assert!((actual - expected).abs() < 1e-8, "region {index}: {actual}");
+        }
+
+        let changed = xml.replacen("<ml:real>10</ml:real>", "<ml:real>14</ml:real>", 1);
+        let copy = crate::editing::export_xml(&changed, true).unwrap();
+        assert!(copy.contains("<ml:Find"));
+        let mut reopened = Sheet::import(&copy).unwrap();
+        reopened.full();
+        for (index, expected) in [(8, 8.), (9, 6.)] {
+            let actual: f64 = reopened.display(index).unwrap().parse().unwrap();
+            assert!((actual - expected).abs() < 1e-8, "region {index}: {actual}");
+        }
+        let direct: f64 = reopened.display(24).unwrap().parse().unwrap();
+        assert!((direct - 5.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn native_find_reports_unsupported_method_and_propagates_the_error() {
+        let xml = include_str!("../fixtures/mathcad15-given-find.xmcd").replacen(
+            "auto-method=\"true\" method=\"linear\"",
+            "auto-method=\"false\" method=\"linear\"",
+            1,
+        );
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        assert!(sheet
+            .display(6)
+            .unwrap_err()
+            .contains("метод решателя Mathcad: linear"));
+        assert_eq!(
+            sheet.display(7).unwrap_err(),
+            format!("{}7", crate::eval::DEPENDENCY_ERROR_PREFIX)
+        );
+        assert!(sheet.display(8).is_err());
+        assert!(sheet.display(9).is_err());
+        let direct: f64 = sheet.display(24).unwrap().parse().unwrap();
+        assert!((direct - 5.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn native_find_rejects_an_infeasible_system() {
+        let xml = include_str!("../fixtures/mathcad15-given-find-infeasible.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert!(sheet
+            .display(4)
+            .unwrap_err()
+            .contains("решатель не сошёлся"));
+        assert_eq!(
+            sheet.display(5).unwrap_err(),
+            format!("{}5", crate::eval::DEPENDENCY_ERROR_PREFIX)
+        );
     }
 
     #[test]

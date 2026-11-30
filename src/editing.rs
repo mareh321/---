@@ -768,6 +768,9 @@ fn print_formula(node: Xml<'_, '_>, level: usize) -> Calc<String> {
             let tag = kind(*op);
             match (tag, args) {
                 ("id", _) => format!("{}({})", print(*op)?, list(args)?),
+                ("Find" | "Minerr" | "Minimize" | "Maximize", _) => {
+                    format!("{tag}({})", list(args)?)
+                }
                 ("indexer", [array, indices @ ..]) => {
                     format!("{}[{}]", print(*array)?, list(indices)?)
                 }
