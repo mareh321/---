@@ -378,6 +378,7 @@ struct Worksheet {
     changed: usize,
     formula_changed: bool,
     unsaved: bool,
+    recovery_revision: u64,
     origin: Pos2,
     plots: HashMap<usize, PlotRegion>,
     chart_defaults: Option<editing::ChartOptions>,
@@ -701,6 +702,7 @@ impl Worksheet {
             changed: 0,
             formula_changed: false,
             unsaved: false,
+            recovery_revision: desktop_session::next_id(),
             origin: Pos2::new(left, top),
             plots,
             chart_defaults: editing::chart_defaults(xml)?,
@@ -735,7 +737,10 @@ impl Worksheet {
         let count = self.sheet.incremental();
         self.errors = self.sheet.counts().2;
         self.refresh_plots();
-        self.unsaved |= count > 0;
+        if count > 0 {
+            self.unsaved = true;
+            self.recovery_revision = desktop_session::next_id();
+        }
         Ok(count)
     }
 
@@ -850,6 +855,7 @@ impl Worksheet {
             plot.spec = spec;
         }
         self.unsaved = true;
+        self.recovery_revision = desktop_session::next_id();
         Ok(())
     }
 
@@ -941,9 +947,8 @@ impl Worksheet {
         Ok(xml)
     }
 
-    fn snapshot(&self) -> SheetSnapshot {
-        let overrides = self
-            .input_indices
+    fn input_overrides(&self) -> Vec<(String, f64)> {
+        self.input_indices
             .iter()
             .filter(|&&index| self.sheet.edited(index))
             .filter_map(|&index| {
@@ -952,17 +957,25 @@ impl Worksheet {
                     self.sheet.input_value(index)?,
                 ))
             })
-            .collect();
+            .collect()
+    }
+
+    fn snapshot(&self) -> SheetSnapshot {
         SheetSnapshot {
             xml: self.xml.clone(),
-            overrides,
+            overrides: self.input_overrides(),
             formula_changed: self.formula_changed,
             unsaved: self.unsaved,
         }
     }
 
     fn restore(&mut self, snap: SheetSnapshot) -> Calc<()> {
-        let mut candidate = Self::load(&snap.xml, self.name.clone(), self.path.clone())?;
+        *self = Self::from_snapshot(snap, self.name.clone(), self.path.clone())?;
+        Ok(())
+    }
+
+    fn from_snapshot(snap: SheetSnapshot, name: String, path: Option<PathBuf>) -> Calc<Self> {
+        let mut candidate = Self::load(&snap.xml, name, path)?;
         for (id, value) in snap.overrides {
             if let Ok(index) = candidate.by_id(&id) {
                 if candidate.sheet.editable(index) {
@@ -976,8 +989,7 @@ impl Worksheet {
         candidate.refresh_plots();
         candidate.formula_changed = snap.formula_changed;
         candidate.unsaved = snap.unsaved;
-        *self = candidate;
-        Ok(())
+        Ok(candidate)
     }
 
     fn move_regions(&mut self, moves: &[(String, f32, f32)]) -> Calc<()> {
@@ -1145,6 +1157,7 @@ impl Worksheet {
 enum Open {
     Picker,
     File(PathBuf),
+    Recovery,
     Demo,
     Blank,
     CloseTab,
@@ -1453,6 +1466,7 @@ struct Workbench {
     reload_pending: bool,
     command: Option<Open>,
     generation: u64,
+    recovery_id: u64,
     selected: Option<usize>,
     selected_ids: Vec<String>,
     jump: Option<usize>,
@@ -1528,6 +1542,7 @@ impl Workbench {
             reload_pending: false,
             command: None,
             generation: desktop_session::next_id(),
+            recovery_id: desktop_session::next_id(),
             selected: None,
             selected_ids: Vec::new(),
             jump: None,
@@ -4552,6 +4567,10 @@ impl Workbench {
                                 }
                             });
                         });
+                        if ui.button("Восстановление листов…").clicked() {
+                            self.request_open(Open::Recovery);
+                            ui.close();
+                        }
                         ui.separator();
                         if ui
                             .add_enabled(

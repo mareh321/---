@@ -4,6 +4,10 @@ use list_rs::mcp_json::{parse_json, Json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::time::Instant;
+
+mod recovery;
+use recovery::{Found, Recovery};
 
 const RECENT_LIMIT: usize = 12;
 
@@ -174,6 +178,12 @@ enum TabAction {
     Add,
 }
 
+struct RecoveryDialog {
+    found: Found,
+    confirm_discard: bool,
+    error: Option<String>,
+}
+
 pub(super) struct Session {
     editors: Vec<Workbench>,
     active: usize,
@@ -181,6 +191,9 @@ pub(super) struct Session {
     confirmation: Option<Confirmation>,
     allow_exit: bool,
     prefs: Preferences,
+    recovery: Option<Recovery>,
+    recovery_dialog: Option<RecoveryDialog>,
+    recovery_error: Option<String>,
 }
 
 impl Session {
@@ -192,18 +205,165 @@ impl Session {
     }
 
     fn with_preferences(mut editor: Workbench, path: Option<PathBuf>) -> Self {
+        let recovery = path
+            .as_deref()
+            .map(|path| Recovery::new(path.with_file_name("recovery")));
         let mut prefs = Preferences::load(path, PanelSettings::read(&editor));
         prefs.panels.apply(&mut editor);
         if let Some(path) = &editor.document.path {
             prefs.record_open(path.clone());
         }
-        Self {
+        let mut session = Self {
             editors: vec![editor],
             active: 0,
             load: None,
             confirmation: None,
             allow_exit: false,
             prefs,
+            recovery,
+            recovery_dialog: None,
+            recovery_error: None,
+        };
+        session.find_recovery(false);
+        session
+    }
+
+    fn find_recovery(&mut self, show_empty: bool) {
+        let Some(recovery) = &self.recovery else {
+            if show_empty {
+                self.editors[self.active].error = Some("Папка восстановления недоступна".into());
+            }
+            return;
+        };
+        match recovery.discover() {
+            Ok(found) if !found.files.is_empty() => {
+                self.recovery_dialog = Some(RecoveryDialog {
+                    found,
+                    confirm_discard: false,
+                    error: None,
+                });
+            }
+            Ok(_) if show_empty => {
+                self.editors[self.active].status = "Копий для восстановления нет".into()
+            }
+            Ok(_) => {}
+            Err(error) => self.recovery_error = Some(error),
+        }
+    }
+
+    fn sync_recovery(&mut self, ctx: &egui::Context) {
+        if self.allow_exit {
+            return;
+        }
+        if let Some(recovery) = &mut self.recovery {
+            match recovery.save_changed(&self.editors, Instant::now()) {
+                Err(error) => self.recovery_error = Some(error),
+                Ok(true) => self.recovery_error = None,
+                Ok(false) => {}
+            }
+            if self.editors.iter().any(|editor| editor.document.unsaved) {
+                ctx.request_repaint_after(recovery::INTERVAL);
+            }
+        }
+    }
+
+    fn finish_recovery(&mut self) {
+        if let Some(recovery) = &mut self.recovery {
+            recovery.finish();
+        }
+    }
+
+    fn show_recovery(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.recovery_dialog.take() else {
+            return;
+        };
+        let response = egui::Modal::new(egui::Id::new("recover_tabs")).show(ctx, |ui| {
+            ui.set_width(420.);
+            ui.heading("Восстановление листов");
+            let selected = dialog.found.files.iter().any(|file| file.checked);
+            if dialog.confirm_discard {
+                ui.label("Удалить выбранные резервные копии?");
+            } else {
+                ui.label("Выберите листы, которые нужно открыть с несохранёнными правками.");
+                egui::ScrollArea::vertical()
+                    .max_height(240.)
+                    .show(ui, |ui| {
+                        for file in &mut dialog.found.files {
+                            ui.checkbox(&mut file.checked, &file.title);
+                        }
+                    });
+            }
+            if let Some(error) = &dialog.error {
+                ui.label(error);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if dialog.confirm_discard {
+                    (
+                        false,
+                        ui.button("Удалить копии").clicked(),
+                        ui.button("Назад").clicked(),
+                    )
+                } else {
+                    (
+                        ui.add_enabled(selected, egui::Button::new("Восстановить"))
+                            .clicked(),
+                        ui.add_enabled(selected, egui::Button::new("Удалить выбранные…"))
+                            .clicked(),
+                        ui.button("Позже").clicked(),
+                    )
+                }
+            })
+            .inner
+        });
+        if response.should_close() || (response.inner.2 && !dialog.confirm_discard) {
+            return;
+        }
+        if response.inner.2 {
+            dialog.confirm_discard = false;
+        } else if response.inner.1 && !dialog.confirm_discard {
+            dialog.confirm_discard = true;
+        } else if response.inner.0 || response.inner.1 {
+            self.process_recovery(&mut dialog, response.inner.1, ctx);
+            dialog.confirm_discard = false;
+        }
+        if !dialog.found.files.is_empty() {
+            self.recovery_dialog = Some(dialog);
+        }
+    }
+
+    fn process_recovery(
+        &mut self,
+        dialog: &mut RecoveryDialog,
+        discard: bool,
+        ctx: &egui::Context,
+    ) {
+        let recovery = self.recovery.as_mut().unwrap();
+        let mut restored = Vec::new();
+        dialog.error = None;
+        dialog.found.files.retain(|file| {
+            if !file.checked {
+                return true;
+            }
+            let result = if discard {
+                file.remove()
+            } else {
+                file.read().and_then(|document| {
+                    let mut editor = Workbench::with_document(ctx, document, None);
+                    editor.status = "Восстановлена копия с несохранёнными правками".into();
+                    recovery.adopt(file, &editor)?;
+                    restored.push(editor);
+                    Ok(())
+                })
+            };
+            if let Err(error) = result {
+                dialog.error = Some(error);
+                return true;
+            }
+            false
+        });
+        if !restored.is_empty() {
+            self.editors.extend(restored);
+            self.switch(self.editors.len() - 1, ctx);
         }
     }
 
@@ -315,6 +475,7 @@ impl Session {
     }
 
     fn remove_tab(&mut self, index: usize, ctx: &egui::Context) {
+        let id = self.editors[index].recovery_id;
         if self.editors.len() == 1 {
             match Worksheet::blank() {
                 Ok(document) => self.editors[0].replace(document),
@@ -337,6 +498,11 @@ impl Session {
                 self.active -= 1;
             }
         }
+        if let Some(recovery) = &mut self.recovery {
+            if let Err(error) = recovery.forget(id) {
+                self.recovery_error = Some(error);
+            }
+        }
     }
 
     fn request_exit(&mut self, start: usize, ctx: &egui::Context) {
@@ -344,6 +510,7 @@ impl Session {
             self.switch(dirty, ctx);
             self.confirmation = Some(Confirmation::Exit);
         } else {
+            self.finish_recovery();
             self.allow_exit = true;
             self.confirmation = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -404,6 +571,7 @@ impl Session {
             }
             Open::Picker => {}
             Open::File(path) => self.open_file(path, ctx),
+            Open::Recovery => self.find_recovery(true),
             Open::Blank | Open::Demo => {
                 let result = if matches!(command, Open::Blank) {
                     Worksheet::blank()
@@ -454,13 +622,21 @@ impl Session {
             {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if self.confirmation.is_none() {
+                    self.recovery_dialog = None;
                     self.request_exit(0, ctx);
                 }
+            } else {
+                self.finish_recovery();
+                self.allow_exit = true;
             }
         }
-        self.poll_open(ctx);
-        let can_navigate = self.confirmation.is_none() && !self.editors[self.active].has_modal();
-        if can_navigate {
+        if self.recovery_dialog.is_none() {
+            self.poll_open(ctx);
+        }
+        if self.confirmation.is_none()
+            && self.recovery_dialog.is_none()
+            && !self.editors[self.active].has_modal()
+        {
             self.navigate_tabs(ctx);
         }
 
@@ -477,19 +653,24 @@ impl Session {
             })
             .collect();
         let active = self.active;
-        let can_navigate = self.confirmation.is_none() && !self.editors[active].has_modal();
+        let session_modal = self.confirmation.is_some() || self.recovery_dialog.is_some();
+        let can_navigate = !session_modal && !self.editors[active].has_modal();
         let mut action = None;
-        self.editors[active].update(
-            ctx,
-            &self.prefs.recent,
-            self.confirmation.is_some(),
-            |ctx| {
-                action = draw_tabs(ctx, &tabs, active, can_navigate, self.load.is_some());
-            },
-        );
+        self.editors[active].update(ctx, &self.prefs.recent, session_modal, |ctx| {
+            action = draw_tabs(
+                ctx,
+                &tabs,
+                active,
+                can_navigate,
+                self.load.is_some(),
+                self.recovery_error.as_deref(),
+            );
+        });
         self.capture_panels();
         if self.confirmation.is_some() {
             self.show_confirmation(ctx);
+        } else if self.recovery_dialog.is_some() {
+            self.show_recovery(ctx);
         } else if let Some(command) = self.editors[active].command.take() {
             self.run_command(command, ctx);
         } else if let Some(action) = action {
@@ -499,6 +680,7 @@ impl Session {
                 TabAction::Add => self.run_command(Open::Blank, ctx),
             }
         }
+        self.sync_recovery(ctx);
     }
 }
 
@@ -518,6 +700,7 @@ fn draw_tabs(
     active: usize,
     enabled: bool,
     opening: bool,
+    recovery_error: Option<&str>,
 ) -> Option<TabAction> {
     let mut action = None;
     egui::TopBottomPanel::top("worksheet_tabs")
@@ -570,6 +753,9 @@ fn draw_tabs(
                                 ui.spinner();
                                 ui.label("Открывается лист…");
                             }
+                            if let Some(error) = recovery_error {
+                                ui.label("Ошибка автосохранения").on_hover_text(error);
+                            }
                         });
                     });
             });
@@ -585,6 +771,196 @@ mod tests {
 
     fn scratch() -> PathBuf {
         std::env::temp_dir().join(format!("list-tabs-{}-{}", std::process::id(), next_id()))
+    }
+
+    #[test]
+    fn restores_latest_tabs_after_ungraceful_process_exit() {
+        const CHILD: &str = "LIST_RS_TEST_RECOVERY_CHILD";
+        const TEST: &str =
+            "desktop_session::tests::restores_latest_tabs_after_ungraceful_process_exit";
+        let ctx = egui::Context::default();
+        if let Some(dir) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let original = dir.join("Расчёт.xmcd");
+            let mut session = Session::with_preferences(
+                Workbench::new(&ctx, Some(original)).unwrap(),
+                Some(dir.join("session.json")),
+            );
+            let document = &mut session.editors[0].document;
+            let input = document
+                .sheet
+                .regions
+                .iter()
+                .position(|region| !region.imported && region.label == "x")
+                .unwrap();
+            document.update_input(input, Some(3.)).unwrap();
+            let now = Instant::now();
+            assert!(session
+                .recovery
+                .as_mut()
+                .unwrap()
+                .save_changed(&session.editors, now)
+                .unwrap());
+            assert!(session
+                .recovery
+                .as_ref()
+                .unwrap()
+                .discover()
+                .unwrap()
+                .files
+                .is_empty());
+            session.editors[0]
+                .document
+                .update_input(input, Some(7.))
+                .unwrap();
+            session.run_command(Open::Blank, &ctx);
+            session.editors[1]
+                .document
+                .insert(
+                    Pos2::new(12., 25.),
+                    editing::NewRegion::Text("Несохранённая заметка"),
+                )
+                .unwrap();
+            assert!(session
+                .recovery
+                .as_mut()
+                .unwrap()
+                .save_changed(&session.editors, now + recovery::INTERVAL)
+                .unwrap());
+            std::process::exit(73);
+        }
+
+        let dir = scratch();
+        std::fs::create_dir(&dir).unwrap();
+        let original = dir.join("Расчёт.xmcd");
+        let leaf = dir.join("const.xmcd");
+        let (xml, _) = editing::insert_region(
+            list_rs::BLANK,
+            12.,
+            15.,
+            editing::NewRegion::Formula("a := 5"),
+        )
+        .unwrap();
+        editing::write_copy(&leaf, &xml).unwrap();
+        let (xml, _) = editing::insert_region(
+            list_rs::BLANK,
+            12.,
+            15.,
+            editing::NewRegion::Reference("const.xmcd"),
+        )
+        .unwrap();
+        let (xml, _) =
+            editing::insert_region(&xml, 12., 55., editing::NewRegion::Formula("x := 2")).unwrap();
+        let (xml, _) =
+            editing::insert_region(&xml, 12., 85., editing::NewRegion::Formula("x + a =")).unwrap();
+        editing::write_copy(&original, &xml).unwrap();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, &dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        let settings = dir.join("session.json");
+        let mut session =
+            Session::with_preferences(Workbench::new(&ctx, None).unwrap(), Some(settings.clone()));
+        assert_eq!(
+            session.recovery_dialog.as_ref().unwrap().found.files.len(),
+            2
+        );
+        let frame = |session: &mut Session, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(880., 600.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| session.update_frame(ctx),
+            )
+        };
+        frame(&mut session, vec![]);
+        let rendered = frame(&mut session, vec![]);
+        let button = rendered
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Восстановить" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            frame(
+                &mut session,
+                vec![
+                    egui::Event::PointerMoved(button),
+                    egui::Event::PointerButton {
+                        pos: button,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(session.recovery_dialog.is_none());
+        let recovered = session
+            .editors
+            .iter()
+            .find(|editor| editor.document.path.as_deref() == Some(original.as_path()))
+            .unwrap();
+        assert!(recovered.document.unsaved);
+        assert!(recovered
+            .document
+            .input_overrides()
+            .iter()
+            .any(|(_, value)| *value == 7.));
+        assert!(recovered
+            .document
+            .sheet
+            .regions
+            .iter()
+            .enumerate()
+            .any(|(index, _)| { recovered.document.sheet.display(index).as_deref() == Ok("12") }));
+        assert!(session
+            .editors
+            .iter()
+            .any(|editor| editor.document.sheet.regions.iter().any(|region| {
+                region.text.as_deref() == Some("Несохранённая заметка")
+            })));
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), xml);
+        assert!(session
+            .recovery
+            .as_ref()
+            .unwrap()
+            .discover()
+            .unwrap()
+            .files
+            .is_empty());
+
+        drop(session);
+        let mut session =
+            Session::with_preferences(Workbench::new(&ctx, None).unwrap(), Some(settings.clone()));
+        let mut dialog = session.recovery_dialog.take().unwrap();
+        assert_eq!(dialog.found.files.len(), 2);
+        session.process_recovery(&mut dialog, false, &ctx);
+        drop(dialog);
+        session.remove_tab(session.active, &ctx);
+        session.finish_recovery();
+        drop(session);
+        assert!(Recovery::new(dir.join("recovery"))
+            .discover()
+            .unwrap()
+            .files
+            .is_empty());
+        std::fs::remove_dir(dir.join("recovery")).unwrap();
+        std::fs::remove_file(settings).unwrap();
+        std::fs::remove_file(original).unwrap();
+        std::fs::remove_file(leaf).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
