@@ -142,6 +142,7 @@ pub struct SearchState {
     pub has_focus: bool,
     pub enter_consumed: bool,
     pub escape_consumed: bool,
+    pub context_item: Option<&'static ToolItem>,
 }
 
 impl Default for SearchState {
@@ -157,6 +158,7 @@ impl Default for SearchState {
             has_focus: false,
             enter_consumed: false,
             escape_consumed: false,
+            context_item: None,
         }
     }
 }
@@ -2323,6 +2325,7 @@ pub fn show_ribbon(
     selected_chart: bool,
     region_available: bool,
 ) -> Option<ToolAction> {
+    search.context_item = None;
     let mut triggered: Option<ToolAction> = None;
     let mut search_bar_rect: Option<Rect> = None;
     let mut popup_rect: Option<Rect> = None;
@@ -2642,6 +2645,9 @@ pub fn show_ribbon(
                                         };
                                         if should_scroll {
                                             search.scroll_to_highlight = false;
+                                        }
+                                        if resp.hovered() || resp.has_focus() {
+                                            search.context_item = Some(item);
                                         }
                                         if resp.clicked() {
                                             triggered = Some(item.action);

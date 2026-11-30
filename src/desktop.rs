@@ -3,6 +3,7 @@
 mod chart_view;
 mod command_icons;
 mod desktop_session;
+mod formula_catalog;
 mod math_view;
 mod plot3d_view;
 mod spellcheck;
@@ -1657,6 +1658,7 @@ struct Workbench {
     drag: Option<DragState>,
     resize_drag: Option<ResizeDrag>,
     region_search: Option<RegionSearch>,
+    formula_catalog: Option<formula_catalog::Catalog>,
     trace_calculations: bool,
     calculation_trace: Option<CalculationTrace>,
     warn_redefinitions: bool,
@@ -1735,6 +1737,7 @@ impl Workbench {
             drag: None,
             resize_drag: None,
             region_search: None,
+            formula_catalog: None,
             trace_calculations: false,
             calculation_trace: None,
             warn_redefinitions: true,
@@ -1814,6 +1817,7 @@ impl Workbench {
         self.marquee = None;
         self.resize_drag = None;
         self.region_search = None;
+        self.formula_catalog = None;
         self.jump_page = None;
         self.error = None;
         self.file_stamp = self.document.path.as_deref().and_then(file_stamp);
@@ -1911,6 +1915,7 @@ impl Workbench {
             || self.editor.is_some()
             || self.table_editor.is_some()
             || self.region_search.is_some()
+            || self.formula_catalog.is_some()
             || self.page_dialog.is_some()
             || self.area_dialog.is_some()
             || self.region_properties.is_some()
@@ -4449,6 +4454,9 @@ impl Workbench {
     }
 
     fn formula_dialog(&mut self, ctx: &egui::Context) {
+        if self.formula_catalog.is_some() {
+            return;
+        }
         let Some(mut editor) = self.editor.take() else {
             return;
         };
@@ -4473,6 +4481,17 @@ impl Workbench {
                         editor.synced_draft = editor.draft.clone();
                     }
                 });
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Функции…").clicked() {
+                    self.formula_catalog = Some(formula_catalog::Catalog::new(
+                        formula_catalog::Kind::Function,
+                    ));
+                }
+                if ui.button("Единицы…").clicked() {
+                    self.formula_catalog =
+                        Some(formula_catalog::Catalog::new(formula_catalog::Kind::Unit));
+                }
             });
             ui.add_space(4.);
             if !editor.text_mode {
@@ -4563,6 +4582,10 @@ impl Workbench {
             });
             (apply, cancel)
         });
+        if self.formula_catalog.is_some() {
+            self.editor = Some(editor);
+            return;
+        }
         let apply = result.inner.0 || ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter));
         if apply {
             let before = self.document.snapshot();
@@ -4914,6 +4937,96 @@ impl Workbench {
             math,
             text,
             text_mode: false,
+        });
+    }
+
+    fn catalog_available(&self) -> bool {
+        self.load.is_none()
+            && self.formula_catalog.is_none()
+            && (self.editor.is_some() || !self.has_modal())
+    }
+
+    fn catalog_help_token(&self) -> String {
+        let editor = self.editor.as_ref().map(|editor| &editor.math).or_else(|| {
+            if let DraftRegion::Formula { math, .. } = &self.insertion.as_ref()?.draft {
+                Some(math)
+            } else {
+                None
+            }
+        });
+        if let Some(editor) = editor {
+            if let Some(selected) = editor.selected_items() {
+                return selected.to_source().trim().to_owned();
+            }
+            if let Some(slot) = editor.slot_at(&editor.cursor.path) {
+                let offset = editor.cursor.offset.min(slot.items.len());
+                let identifier_char = |item: &list_rs::math_editor::MathItem| match item {
+                    list_rs::math_editor::MathItem::Char(c)
+                        if c.is_alphanumeric() || matches!(c, '_' | '°') =>
+                    {
+                        Some(*c)
+                    }
+                    _ => None,
+                };
+                let mut left: Vec<_> = slot.items[..offset]
+                    .iter()
+                    .rev()
+                    .map_while(identifier_char)
+                    .collect();
+                left.reverse();
+                left.extend(slot.items[offset..].iter().map_while(identifier_char));
+                let token: String = left.into_iter().collect();
+                if formula_catalog::Catalog::recognizes(&token) {
+                    return token;
+                }
+            }
+        }
+        let selected = self
+            .selected
+            .map(|index| self.document.sheet.regions[index].visual.formula.as_str());
+        selected
+            .into_iter()
+            .flat_map(|source| {
+                source.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '°'))
+            })
+            .find(|token| formula_catalog::Catalog::recognizes(token))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn formula_catalog_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut catalog) = self.formula_catalog.take() else {
+            return;
+        };
+        let (action, close) = catalog.show(ctx);
+        if let Some(action) = action {
+            self.apply_palette_action(action);
+            ctx.request_repaint();
+        }
+        if !close {
+            self.formula_catalog = Some(catalog);
+        } else if let Some(insert) = &mut self.insertion {
+            insert.focus = true;
+        }
+    }
+
+    fn open_command_help(&mut self) {
+        let command = self
+            .show_palette
+            .then(|| {
+                self.tool_search.context_item.or_else(|| {
+                    let Some(tool_ribbon::SearchHighlight::Item { item_id, .. }) =
+                        self.tool_search.highlight
+                    else {
+                        return None;
+                    };
+                    tool_ribbon::TOOLS.iter().find(|item| item.id == item_id)
+                })
+            })
+            .flatten();
+        self.formula_catalog = Some(match command {
+            Some(command) => formula_catalog::Catalog::command_help(command),
+            None => formula_catalog::Catalog::help(&self.catalog_help_token()),
         });
     }
 
@@ -5322,6 +5435,17 @@ impl Workbench {
                         }
                     });
                     ui.menu_button("Вставка", |ui| {
+                        for (label, kind) in [
+                            ("Функции… (Ctrl+E)", formula_catalog::Kind::Function),
+                            ("Единицы… (Ctrl+U)", formula_catalog::Kind::Unit),
+                            ("Операторы…", formula_catalog::Kind::Operator),
+                        ] {
+                            if ui.add_enabled(self.catalog_available(), egui::Button::new(label)).clicked() {
+                                self.formula_catalog = Some(formula_catalog::Catalog::new(kind));
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
                         self.insert_region_menu(ui, None);
                         if ui
                             .add_enabled(
@@ -5593,7 +5717,18 @@ impl Workbench {
     fn help_menu(&mut self, ui: &mut egui::Ui) {
         ui.label(format!("Лист {}", env!("CARGO_PKG_VERSION")));
         ui.separator();
+        if ui
+            .add_enabled(
+                self.catalog_available(),
+                egui::Button::new("Справка по формуле (F1)"),
+            )
+            .clicked()
+        {
+            self.formula_catalog = Some(formula_catalog::Catalog::help(&self.catalog_help_token()));
+            ui.close();
+        }
         ui.label("Ctrl+K — поиск инструмента");
+        ui.label("Shift+F1 — справка по кнопке математической полосы");
         ui.label("Ctrl+R — перечитать лист с диска, F5 — перечитать подключения");
         ui.label("F2 — правка выбранной формулы");
         ui.label("F9 — пересчёт региона, Ctrl+F9 — пересчёт листа");
@@ -8196,7 +8331,8 @@ impl Workbench {
             }
         }
 
-        let search_blocks = self.tool_search.is_blocking_sheet(ui.ctx());
+        let search_blocks =
+            self.formula_catalog.is_some() || self.tool_search.is_blocking_sheet(ui.ctx());
         let formula_shortcuts = !search_blocks && !matrix_popup_open;
         let (field, enter) = if *text_mode {
             self.last_inline_caret = None;
@@ -8627,6 +8763,25 @@ impl Workbench {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if !session_modal && self.catalog_available() {
+            let shortcut = ctx.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::CTRL, Key::E) {
+                    Some(formula_catalog::Kind::Function)
+                } else if input.consume_key(egui::Modifiers::CTRL, Key::U) {
+                    Some(formula_catalog::Kind::Unit)
+                } else {
+                    None
+                }
+            });
+            if let Some(kind) = shortcut {
+                self.formula_catalog = Some(formula_catalog::Catalog::new(kind));
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::F1)) {
+                self.open_command_help();
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F1)) {
+                self.formula_catalog =
+                    Some(formula_catalog::Catalog::help(&self.catalog_help_token()));
+            }
+        }
         let no_modal = !session_modal && !self.has_modal() && self.load.is_none();
         if no_modal {
             if let Some(mode) = ctx.input(|i| {
@@ -8770,6 +8925,7 @@ impl Workbench {
             self.area_setup_dialog(ctx);
             self.region_properties_dialog(ctx);
             self.animation_window(ctx);
+            self.formula_catalog_dialog(ctx);
         }
     }
 }
@@ -11694,6 +11850,105 @@ mod tests {
         let _ = tick(&mut app, vec![f2(false)]);
         let _ = tick(&mut app, vec![f2(true)]);
         assert!(app.insertion.is_none());
+    }
+
+    #[test]
+    fn formula_catalog_inserts_into_current_slot_and_preserves_draft_in_help() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.apply_palette_action(math_view::PaletteAction::Fraction);
+        let Some(DraftRegion::Formula { math, text, .. }) =
+            app.insertion.as_mut().map(|insert| &mut insert.draft)
+        else {
+            panic!("expected a fraction draft");
+        };
+        math.insert_raw("2*");
+        *text = math.to_source();
+        let numerator_path = math.cursor.path.clone();
+        let tick = |app: &mut Workbench, modifiers, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            )
+        };
+        let key = |key, modifiers, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers::CTRL;
+        let _ = tick(&mut app, none, vec![]);
+        let _ = tick(&mut app, ctrl, vec![key(Key::U, ctrl, true)]);
+        assert!(app.formula_catalog.is_some());
+        let _ = tick(
+            &mut app,
+            none,
+            vec![
+                key(Key::U, ctrl, false),
+                egui::Event::Text("megapascal".into()),
+            ],
+        );
+        let _ = tick(&mut app, none, vec![key(Key::Enter, none, true)]);
+        assert!(app.formula_catalog.is_none());
+        let Some(DraftRegion::Formula { math, .. }) =
+            app.insertion.as_ref().map(|insert| &insert.draft)
+        else {
+            panic!("catalog must preserve the draft");
+        };
+        assert_eq!(math.cursor.path, numerator_path);
+        assert_eq!(math.slot_at(&numerator_path).unwrap().to_source(), "2*MPa");
+        let draft = math.to_source();
+        let _ = tick(&mut app, none, vec![key(Key::Enter, none, false)]);
+        let _ = tick(&mut app, none, vec![key(Key::F1, none, true)]);
+        let frame = tick(&mut app, none, vec![key(Key::F1, none, false)]);
+        assert!(frame.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Пример записи: 2 * MPa ="
+        )));
+        let _ = tick(&mut app, none, vec![key(Key::Escape, none, true)]);
+        assert!(app.formula_catalog.is_none());
+        assert!(matches!(app.insertion.as_ref().map(|insert| &insert.draft),
+            Some(DraftRegion::Formula { math, .. }) if math.to_source() == draft));
+        assert!(app.document.sheet.regions.is_empty());
+
+        app.insertion = None;
+        let _ = tick(
+            &mut app,
+            ctrl,
+            vec![key(Key::Escape, none, false), key(Key::E, ctrl, true)],
+        );
+        let _ = tick(
+            &mut app,
+            none,
+            vec![
+                key(Key::E, ctrl, false),
+                egui::Event::Text("логарифм log".into()),
+            ],
+        );
+        let _ = tick(&mut app, none, vec![key(Key::ArrowDown, none, true)]);
+        let _ = tick(&mut app, none, vec![key(Key::Enter, none, true)]);
+        assert!(matches!(app.insertion.as_ref().map(|insert| &insert.draft),
+            Some(DraftRegion::Formula { math, .. }) if math.to_source() == "log()" && math.cursor.offset == 4));
+        app.tool_search.highlight = Some(tool_ribbon::SearchHighlight::Item {
+            group: math_view::PaletteTab::Symbolic,
+            item_id: "sym.sin",
+        });
+        let shift = egui::Modifiers::SHIFT;
+        let frame = tick(
+            &mut app,
+            shift,
+            vec![key(Key::Enter, none, false), key(Key::F1, shift, true)],
+        );
+        assert!(frame.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "sin(π / 2) = 1"
+        )));
     }
 
     #[test]
