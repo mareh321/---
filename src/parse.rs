@@ -324,10 +324,17 @@ pub fn target<'a, 'i>(node: Xml<'a, 'i>) -> Calc<Target<'a, 'i>> {
     Ok(Target::Variable(identifier(node)?))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct WorksheetDefaults {
+    pub origin: Value,
+    pub tol: Value,
+    pub ctol: Value,
+}
+
 pub struct Compiler<'a> {
     pub names: &'a HashMap<String, usize>,
     pub deps: &'a mut Vec<usize>,
-    pub default_origin: Value,
+    pub(crate) defaults: WorksheetDefaults,
 }
 
 impl Compiler<'_> {
@@ -340,7 +347,13 @@ impl Compiler<'_> {
     fn origin(&mut self) -> Expr {
         self.reference("ORIGIN")
             .map(Expr::Ref)
-            .unwrap_or(Expr::Literal(self.default_origin))
+            .unwrap_or(Expr::Literal(self.defaults.origin))
+    }
+
+    pub(crate) fn constraint_tolerance(&mut self) -> Expr {
+        self.reference("CTOL")
+            .map(Expr::Ref)
+            .unwrap_or(Expr::Literal(self.defaults.ctol))
     }
 
     fn resolve_name(&mut self, name: String, params: &[String], locals: &[String]) -> Calc<Expr> {
@@ -353,10 +366,13 @@ impl Compiler<'_> {
         if let Some(index) = self.reference(&name) {
             return Ok(Expr::Ref(index));
         }
-        if name == "ORIGIN" {
-            return Ok(Expr::Literal(self.default_origin));
-        }
-        Value::constant(&name)
+        let value = match name.as_str() {
+            "ORIGIN" => Some(self.defaults.origin),
+            "TOL" => Some(self.defaults.tol),
+            "CTOL" => Some(self.defaults.ctol),
+            _ => Value::constant(&name),
+        };
+        value
             .map(Expr::Literal)
             .ok_or_else(|| format!("неизвестное имя {name}"))
     }

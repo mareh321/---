@@ -1,5 +1,5 @@
 use crate::eval::{ConstraintKind, Datum, Expr, SolveBlockExpr, SolveMode};
-use crate::parse::{self, elements, identifier, kind, named, Compiler, Xml, ML};
+use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
 use crate::value::{Calc, Value};
@@ -111,7 +111,7 @@ pub struct SnapshotReport {
 pub struct Sheet {
     pub regions: Vec<Region>,
     cache: Vec<Option<Calc<Datum>>>,
-    default_origin: Value,
+    defaults: WorksheetDefaults,
     overrides: Vec<Option<Value>>,
     dependents: Vec<Vec<usize>>,
     dirty: Vec<usize>,
@@ -208,7 +208,7 @@ fn unit_label(node: Xml<'_, '_>) -> String {
 fn input_literal(
     node: Xml<'_, '_>,
     names: &HashMap<String, usize>,
-    default_origin: Value,
+    defaults: WorksheetDefaults,
 ) -> Option<(Value, f64)> {
     if named(node, ML, "real") {
         return Some((Value::scalar(1.).ok()?, parse::real(node).ok()?));
@@ -223,7 +223,7 @@ fn input_literal(
             let unit = Compiler {
                 names,
                 deps: &mut deps,
-                default_origin,
+                defaults,
             }
             .expression(*unit)
             .ok()?;
@@ -326,7 +326,7 @@ fn compile_solve_block<'a, 'input>(
     raw_constraints: &[PendingConstraint<'a, 'input>],
     names: &HashMap<String, usize>,
     deps: &mut Vec<usize>,
-    default_origin: Value,
+    defaults: WorksheetDefaults,
 ) -> Calc<Expr> {
     if matches!(operator.attribute("auto-method"), Some("false" | "0")) {
         let method = operator.attribute("method").unwrap_or("?");
@@ -380,7 +380,7 @@ fn compile_solve_block<'a, 'input>(
     let mut compiler = Compiler {
         names,
         deps,
-        default_origin,
+        defaults,
     };
     let objective = if let Some(node) = obj_node {
         if let Ok(fn_name) = identifier(node) {
@@ -403,8 +403,10 @@ fn compile_solve_block<'a, 'input>(
         let r = compiler.expression_with_locals(rhs, &var_names)?;
         constraints.push((ckind, Expr::Builtin("minus".into(), vec![l, r])));
     }
+    let constraint_tolerance = (mode == SolveMode::Find).then(|| compiler.constraint_tolerance());
     Ok(Expr::SolveBlock(Box::new(SolveBlockExpr {
         mode,
+        constraint_tolerance,
         vars,
         objective,
         constraints,
@@ -501,25 +503,36 @@ impl Sheet {
         }
         collect_regions(container, &mut ordered)?;
         ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let default_origin = elements(root)
-            .find(|&node| named(node, WS, "settings"))
-            .and_then(|settings| {
-                settings
+        let settings = elements(root).find(|&node| named(node, WS, "settings"));
+        let builtin = settings.and_then(|node| {
+            node.descendants()
+                .find(|&item| named(item, WS, "builtInVariables"))
+        });
+        let origin = builtin
+            .and_then(|node| node.attribute("array-origin"))
+            .or_else(|| {
+                settings?
                     .descendants()
-                    .find(|&node| named(node, WS, "builtInVariables"))
-                    .and_then(|node| node.attribute("array-origin"))
-                    .or_else(|| {
-                        settings
-                            .descendants()
-                            .find(|&node| named(node, WS, "calculationBehavior"))
-                            .and_then(|node| node.attribute("array-origin"))
-                    })
+                    .find(|&node| named(node, WS, "calculationBehavior"))?
+                    .attribute("array-origin")
             })
             .unwrap_or("0")
             .parse::<i32>()
             .map_err(|_| "некорректное значение array-origin")?;
+        let read_tolerance = |name| -> Calc<Value> {
+            let tolerance = builtin
+                .and_then(|node| node.attribute(name))
+                .unwrap_or("0.001")
+                .parse::<f64>()
+                .map_err(|_| format!("некорректное значение {name}"))?;
+            Value::scalar(tolerance)
+        };
+        let defaults = WorksheetDefaults {
+            origin: Value::scalar(f64::from(origin))?,
+            tol: read_tolerance("convergence-tolerance")?,
+            ctol: read_tolerance("constraint-tolerance")?,
+        };
         let size = ordered.len();
-        let default_origin = Value::scalar(f64::from(default_origin))?;
         let mut sheet = Self {
             regions: (0..size)
                 .map(|_| Region {
@@ -544,7 +557,7 @@ impl Sheet {
                 })
                 .collect(),
             cache: vec![None; size],
-            default_origin,
+            defaults,
             overrides: vec![None; size],
             dependents: vec![Vec::new(); size],
             dirty: Vec::new(),
@@ -712,7 +725,7 @@ impl Sheet {
                         let mut compiler = Compiler {
                             names,
                             deps: &mut deps,
-                            default_origin: self.default_origin,
+                            defaults: self.defaults,
                         };
                         region.inline_math = inline_calculations(&rich.body, &mut compiler);
                     }
@@ -784,11 +797,8 @@ impl Sheet {
                             Err(DISABLED_CALCULATION.into())
                         } else {
                             if matches!(target, parse::Target::Variable(_)) {
-                                let input = input_literal(
-                                    parse::eval_operand(*expr),
-                                    names,
-                                    self.default_origin,
-                                );
+                                let input =
+                                    input_literal(parse::eval_operand(*expr), names, self.defaults);
                                 region.input_unit = input.map(|(unit, _)| unit);
                                 #[cfg(feature = "mcp")]
                                 {
@@ -806,7 +816,7 @@ impl Sheet {
                                             &raw_c,
                                             names,
                                             &mut deps,
-                                            self.default_origin,
+                                            self.defaults,
                                         )
                                     } else {
                                         Err("не поддерживается параметризованный или индексированный результат блока Given".into())
@@ -815,7 +825,7 @@ impl Sheet {
                                     let mut compiler = Compiler {
                                         names,
                                         deps: &mut deps,
-                                        default_origin: self.default_origin,
+                                        defaults: self.defaults,
                                     };
                                     let result = compiler.definition(target, *expr);
                                     region.display_unit = parse::display_unit(*expr)
@@ -829,7 +839,7 @@ impl Sheet {
                                 let mut compiler = Compiler {
                                     names,
                                     deps: &mut deps,
-                                    default_origin: self.default_origin,
+                                    defaults: self.defaults,
                                 };
                                 let result = compiler.definition(target, *expr);
                                 region.display_unit = parse::display_unit(*expr)
@@ -862,13 +872,13 @@ impl Sheet {
                                         &raw_c,
                                         names,
                                         &mut deps,
-                                        self.default_origin,
+                                        self.defaults,
                                     )
                                 } else {
                                     let mut compiler = Compiler {
                                         names,
                                         deps: &mut deps,
-                                        default_origin: self.default_origin,
+                                        defaults: self.defaults,
                                     };
                                     compiler.expression(*expr).and_then(|expr| {
                                         region.display_unit = parse::display_unit(statement)
@@ -885,7 +895,7 @@ impl Sheet {
                                 let mut compiler = Compiler {
                                     names,
                                     deps: &mut deps,
-                                    default_origin: self.default_origin,
+                                    defaults: self.defaults,
                                 };
                                 compiler.expression(*expr).and_then(|expr| {
                                     region.display_unit = parse::display_unit(statement)
@@ -929,7 +939,7 @@ impl Sheet {
                             Compiler {
                                 names,
                                 deps: &mut deps,
-                                default_origin: self.default_origin,
+                                defaults: self.defaults,
                             }
                             .expression(statement)
                         });
@@ -1419,7 +1429,7 @@ impl Sheet {
                     let function = Compiler {
                         names: &names,
                         deps: &mut deps,
-                        default_origin: self.default_origin,
+                        defaults: self.defaults,
                     }
                     .definition(target, body)?;
                     let Datum::Function(function) = function.eval(&self.cache)? else {
@@ -1488,7 +1498,7 @@ impl Sheet {
                         let function = Compiler {
                             names: &names,
                             deps: &mut deps,
-                            default_origin: self.default_origin,
+                            defaults: self.defaults,
                         }
                         .definition(target, body)?;
                         match function.eval(&self.cache)? {
@@ -1566,7 +1576,7 @@ impl Sheet {
                     let function = Compiler {
                         names: &names,
                         deps: &mut deps,
-                        default_origin: self.default_origin,
+                        defaults: self.defaults,
                     }
                     .definition(target, body)?;
                     let Datum::Function(function) = function.eval(&self.cache)? else {
@@ -1691,7 +1701,7 @@ impl Sheet {
                 let function = Compiler {
                     names: &names,
                     deps: &mut deps,
-                    default_origin: self.default_origin,
+                    defaults: self.defaults,
                 }
                 .definition(target, body)?;
                 let Datum::Function(function) = function.eval(&self.cache)? else {
@@ -2230,6 +2240,45 @@ mod tests {
         assert!(cyc_err.contains("цикл"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worksheet_tolerances_match_mathcad_and_ctol_recalculates_find() {
+        let xml = include_str!("../fixtures/mathcad15-tolerances.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let report = sheet.verify_snapshots_report();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.matched, 5);
+        assert_eq!(sheet.display(0).unwrap(), "0.002");
+        assert_eq!(sheet.display(1).unwrap(), "0.004");
+
+        assert!(sheet.set_input(2, Some(0.0001), None).unwrap());
+        assert_eq!(sheet.incremental(), 2);
+        assert!(sheet.display(8).unwrap_err().contains("CTOL"));
+        assert!(sheet.display(15).is_ok());
+        sheet.set_input(2, None, None).unwrap();
+        sheet.incremental();
+        assert!(sheet.verify_snapshots_report().ok);
+
+        let without_settings = xml
+            .replace(" convergence-tolerance=\"0.002\"", "")
+            .replace(" constraint-tolerance=\"0.004\"", "");
+        let mut defaults = Sheet::import(&without_settings).unwrap();
+        defaults.full();
+        assert_eq!(defaults.display(0).unwrap(), "0.001");
+        assert_eq!(defaults.display(1).unwrap(), "0.001");
+    }
+
+    #[test]
+    fn native_find_rejects_residuals_above_ctol_and_invalid_ctol() {
+        let xml = include_str!("../fixtures/mathcad15-tolerances-errors.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        for region in [6, 13, 20] {
+            assert!(sheet.display(region).unwrap_err().contains("выше CTOL"));
+        }
+        assert!(sheet.display(27).unwrap_err().contains("неотрицательным"));
     }
 
     #[test]

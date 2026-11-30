@@ -640,6 +640,7 @@ pub enum ConstraintKind {
 #[derive(Debug, PartialEq)]
 pub struct SolveBlockExpr {
     pub mode: SolveMode,
+    pub constraint_tolerance: Option<Expr>,
     pub vars: Vec<(String, usize)>,
     pub objective: Option<Expr>,
     pub constraints: Vec<(ConstraintKind, Expr)>,
@@ -861,6 +862,9 @@ impl Expr {
                 }
                 if let Some(obj) = &mut sb.objective {
                     obj.shift_refs(offset);
+                }
+                if let Some(tolerance) = &mut sb.constraint_tolerance {
+                    tolerance.shift_refs(offset);
                 }
                 for (_, c) in &mut sb.constraints {
                     c.shift_refs(offset);
@@ -2344,24 +2348,42 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<Datum> {
                     "блок Given … Find требует хотя бы одно уравнение или ограничение".into(),
                 );
             }
-            let sol = solve_lm(
-                |x| {
-                    let mut out = Vec::with_capacity(sb.constraints.len());
-                    for (kind, expr) in &sb.constraints {
-                        let v = eval_with_vars(expr, x)?;
-                        let r = match kind {
-                            ConstraintKind::Eq => v,
-                            ConstraintKind::Le => v.max(0.0),
-                            ConstraintKind::Ge => (-v).max(0.0),
-                        };
-                        out.push(r);
+            let tolerance = sb
+                .constraint_tolerance
+                .as_ref()
+                .map(|expr| -> Calc<f64> {
+                    let value = expr.evaluate(ctx)?.scalar()?.real_scalar()?;
+                    if value < 0. {
+                        return Err("CTOL должен быть неотрицательным".into());
                     }
-                    Ok(out)
-                },
-                &x0,
-                sb.mode == SolveMode::Find,
-                ctx,
-            )?;
+                    Ok(value)
+                })
+                .transpose()?;
+            let mut residuals = |x: &[f64]| -> Calc<Vec<f64>> {
+                sb.constraints
+                    .iter()
+                    .map(|(kind, expr)| {
+                        let error = eval_with_vars(expr, x)?;
+                        Ok(match kind {
+                            ConstraintKind::Eq => error,
+                            ConstraintKind::Le => error.max(0.0),
+                            ConstraintKind::Ge => (-error).max(0.0),
+                        })
+                    })
+                    .collect()
+            };
+            let sol = solve_lm(&mut residuals, &x0, false, ctx)?;
+            if let Some(tolerance) = tolerance {
+                let max_error = residuals(&sol)?
+                    .into_iter()
+                    .map(f64::abs)
+                    .fold(0., f64::max);
+                if max_error > tolerance {
+                    return Err(format!(
+                        "решатель не сошёлся (макс. невязка {max_error:.2e} выше CTOL={tolerance:.2e}); уточните начальное приближение или используйте minerr"
+                    ));
+                }
+            }
             f64_vec_to_datum(&sol, scalar_out)
         }
         SolveMode::Minimize | SolveMode::Maximize => {
