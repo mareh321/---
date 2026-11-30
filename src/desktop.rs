@@ -364,8 +364,12 @@ fn paper_edit_visuals(ui: &mut egui::Ui) {
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, INK);
 }
 
+const CALCULATION_PENDING: &str = "Ожидает пересчёта";
+
 struct Worksheet {
     sheet: Sheet,
+    automatic_recalculation: bool,
+    plots_pending: bool,
     xml: String,
     name: String,
     path: Option<PathBuf>,
@@ -515,6 +519,7 @@ struct Plot3dRegion {
 struct SheetSnapshot {
     xml: String,
     overrides: Vec<(String, f64)>,
+    automatic_recalculation: Option<bool>,
     formula_changed: bool,
     unsaved: bool,
 }
@@ -567,9 +572,26 @@ impl Worksheet {
     }
 
     fn load(xml: &str, name: String, path: Option<PathBuf>) -> Calc<Self> {
+        Self::load_with_mode(xml, name, path, None)
+    }
+
+    fn load_with_mode(
+        xml: &str,
+        name: String,
+        path: Option<PathBuf>,
+        automatic: Option<bool>,
+    ) -> Calc<Self> {
         let mut sheet = Sheet::import_with_base(xml, path.as_deref().and_then(Path::parent))?;
+        let automatic_recalculation = match automatic {
+            Some(automatic) => automatic,
+            None => editing::automatic_recalculation(xml)?,
+        };
         let img_specs = editing::images(xml)?;
-        sheet.full();
+        if automatic_recalculation {
+            sheet.full();
+        } else {
+            sheet.defer_all();
+        }
         let (_, formulas, errors) = sheet.counts();
         let mut input_indices = Vec::new();
         let mut rows = HashMap::<i32, Vec<usize>>::new();
@@ -638,7 +660,11 @@ impl Worksheet {
                 }
                 let spec = specs.get(&region.source_id)?.clone();
                 let options = opts.get(&region.source_id).cloned().unwrap_or_default();
-                let curves = sheet.chart_curves(index, &spec);
+                let curves = if automatic_recalculation {
+                    sheet.chart_curves(index, &spec)
+                } else {
+                    Err(CALCULATION_PENDING.into())
+                };
                 Some((
                     index,
                     PlotRegion {
@@ -660,7 +686,11 @@ impl Worksheet {
                     return None;
                 }
                 let spec = specs3d.get(&region.source_id)?.clone();
-                let grid = sheet.surface_grid(index, &spec);
+                let grid = if automatic_recalculation {
+                    sheet.surface_grid(index, &spec)
+                } else {
+                    Err(CALCULATION_PENDING.into())
+                };
                 Some((index, Plot3dRegion { spec, grid }))
             })
             .collect();
@@ -689,7 +719,9 @@ impl Worksheet {
             })
             .count();
         Ok(Self {
+            plots_pending: !automatic_recalculation && (!plots.is_empty() || !plots3d.is_empty()),
             sheet,
+            automatic_recalculation,
             xml: xml.into(),
             name,
             path,
@@ -728,28 +760,55 @@ impl Worksheet {
     fn update_input(&mut self, index: usize, number: Option<f64>) -> Calc<usize> {
         self.require_region_edit(index)?;
         let was_edited = self.sheet.edited(index);
-        self.sheet.set(index, number, None)?;
+        if !self.sheet.set_input(index, number, None)? {
+            return Ok(0);
+        }
         match (was_edited, self.sheet.edited(index)) {
             (false, true) => self.changed += 1,
             (true, false) => self.changed -= 1,
             _ => {}
         }
-        let count = self.sheet.incremental();
-        self.errors = self.sheet.counts().2;
-        self.refresh_plots();
-        if count > 0 {
-            self.unsaved = true;
-            self.recovery_revision = desktop_session::next_id();
-        }
+        let count = self.update_calculations();
+        self.unsaved = true;
+        self.recovery_revision = desktop_session::next_id();
         Ok(count)
     }
 
-    fn refresh_plots(&mut self) {
+    fn update_calculations(&mut self) -> usize {
+        if self.automatic_recalculation {
+            let count = self.sheet.incremental();
+            self.refresh_calculation_results();
+            return count;
+        }
+        self.errors = self.sheet.counts().2;
+        self.refresh_plots(true);
+        0
+    }
+
+    fn calculation_pending(&self) -> bool {
+        self.sheet.has_pending_calculations() || self.plots_pending
+    }
+
+    fn refresh_calculation_results(&mut self) {
+        self.errors = self.sheet.counts().2;
+        self.refresh_plots(self.sheet.has_pending_calculations());
+    }
+
+    fn refresh_plots(&mut self, pending: bool) {
+        self.plots_pending = pending && (!self.plots.is_empty() || !self.plots3d.is_empty());
         for (&index, graph) in &mut self.plots {
-            graph.curves = self.sheet.chart_curves(index, &graph.spec);
+            graph.curves = if pending {
+                Err(CALCULATION_PENDING.into())
+            } else {
+                self.sheet.chart_curves(index, &graph.spec)
+            };
         }
         for (&index, graph) in &mut self.plots3d {
-            graph.grid = self.sheet.surface_grid(index, &graph.spec);
+            graph.grid = if pending {
+                Err(CALCULATION_PENDING.into())
+            } else {
+                self.sheet.surface_grid(index, &graph.spec)
+            };
         }
     }
 
@@ -770,8 +829,29 @@ impl Worksheet {
         Ok(index)
     }
 
+    fn set_automatic_recalculation(&mut self, automatic: bool) {
+        self.automatic_recalculation = automatic;
+        if automatic {
+            self.sheet.incremental();
+            self.refresh_calculation_results();
+        }
+        self.unsaved = true;
+        self.recovery_revision = desktop_session::next_id();
+    }
+
+    fn calculation_status(&self, message: &str) -> String {
+        if self.calculation_pending() {
+            format!("{message} · ожидается пересчёт")
+        } else {
+            format!(
+                "{message} · рассчитано формул {}",
+                self.formulas - self.errors
+            )
+        }
+    }
+
     fn rebuild(&self, xml: &str, replacing: Option<usize>) -> Calc<Self> {
-        let mut candidate = Self::load(xml, self.name.clone(), self.path.clone())?;
+        let mut candidate = self.load_edited_xml(xml)?;
         for &old in &self.input_indices {
             if Some(old) == replacing || !self.sheet.edited(old) {
                 continue;
@@ -787,12 +867,19 @@ impl Worksheet {
             candidate.sheet.set(other, Some(value), None)?;
             candidate.changed += 1;
         }
-        candidate.sheet.incremental();
-        candidate.errors = candidate.sheet.counts().2;
-        candidate.refresh_plots();
+        candidate.update_calculations();
         candidate.formula_changed = true;
         candidate.unsaved = true;
         Ok(candidate)
+    }
+
+    fn load_edited_xml(&self, xml: &str) -> Calc<Self> {
+        Self::load_with_mode(
+            xml,
+            self.name.clone(),
+            self.path.clone(),
+            Some(self.automatic_recalculation),
+        )
     }
 
     fn insert(&mut self, at: Pos2, region: editing::NewRegion<'_>) -> Calc<usize> {
@@ -813,13 +900,21 @@ impl Worksheet {
         };
         let candidate = self.rebuild(&xml, None)?;
         let index = candidate.by_id(&id)?;
-        if math {
+        if math && candidate.automatic_recalculation {
             candidate.sheet.display(index)?;
         }
-        if let Some(graph) = candidate.plots.get(&index) {
+        if let Some(graph) = candidate
+            .plots
+            .get(&index)
+            .filter(|_| candidate.automatic_recalculation)
+        {
             graph.curves.as_ref().map_err(Clone::clone)?;
         }
-        if let Some(graph3d) = candidate.plots3d.get(&index) {
+        if let Some(graph3d) = candidate
+            .plots3d
+            .get(&index)
+            .filter(|_| candidate.automatic_recalculation)
+        {
             graph3d.grid.as_ref().map_err(Clone::clone)?;
         }
         *self = candidate;
@@ -831,13 +926,14 @@ impl Worksheet {
         let id = &self.sheet.regions[index].source_id;
         let xml = editing::replace_plot3d(&self.xml, id, spec)?;
         let candidate = self.rebuild(&xml, None)?;
-        candidate
+        let grid = &candidate
             .plots3d
             .get(&index)
             .ok_or("не найден 3D-график")?
-            .grid
-            .as_ref()
-            .map_err(Clone::clone)?;
+            .grid;
+        if candidate.automatic_recalculation {
+            grid.as_ref().map_err(Clone::clone)?;
+        }
         *self = candidate;
         Ok(())
     }
@@ -875,13 +971,14 @@ impl Worksheet {
             xml
         };
         let candidate = self.rebuild(&xml, None)?;
-        candidate
+        let curves = &candidate
             .plots
             .get(&index)
             .ok_or("не найден график")?
-            .curves
-            .as_ref()
-            .map_err(Clone::clone)?;
+            .curves;
+        if candidate.automatic_recalculation {
+            curves.as_ref().map_err(Clone::clone)?;
+        }
         *self = candidate;
         Ok(())
     }
@@ -918,7 +1015,9 @@ impl Worksheet {
             None => xml,
         };
         let candidate = self.rebuild(&xml, Some(index))?;
-        if !candidate.sheet.regions[index].calculation_disabled() {
+        if candidate.automatic_recalculation
+            && !candidate.sheet.regions[index].calculation_disabled()
+        {
             candidate.sheet.display(index)?;
         }
         *self = candidate;
@@ -970,6 +1069,11 @@ impl Worksheet {
             changes.push((range, editing::literal(value)));
         }
         let xml = editing::patch(&self.xml, changes)?;
+        let xml = if editing::automatic_recalculation(&xml)? == self.automatic_recalculation {
+            xml
+        } else {
+            editing::set_automatic_recalculation(&xml, self.automatic_recalculation)?
+        };
         let xml = editing::export_xml(&xml, self.formula_changed || self.changed > 0)?;
         Sheet::import_with_base(&xml, self.path.as_deref().and_then(Path::parent))?;
         Ok(xml)
@@ -992,6 +1096,7 @@ impl Worksheet {
         SheetSnapshot {
             xml: self.xml.clone(),
             overrides: self.input_overrides(),
+            automatic_recalculation: Some(self.automatic_recalculation),
             formula_changed: self.formula_changed,
             unsaved: self.unsaved,
         }
@@ -1003,7 +1108,8 @@ impl Worksheet {
     }
 
     fn from_snapshot(snap: SheetSnapshot, name: String, path: Option<PathBuf>) -> Calc<Self> {
-        let mut candidate = Self::load(&snap.xml, name, path)?;
+        let mut candidate =
+            Self::load_with_mode(&snap.xml, name, path, snap.automatic_recalculation)?;
         for (id, value) in snap.overrides {
             if let Ok(index) = candidate.by_id(&id) {
                 if candidate.sheet.editable(index) {
@@ -1012,9 +1118,7 @@ impl Worksheet {
                 }
             }
         }
-        candidate.sheet.incremental();
-        candidate.errors = candidate.sheet.counts().2;
-        candidate.refresh_plots();
+        candidate.update_calculations();
         candidate.formula_changed = snap.formula_changed;
         candidate.unsaved = snap.unsaved;
         Ok(candidate)
@@ -1029,7 +1133,7 @@ impl Worksheet {
 
     fn delete_regions(&mut self, ids: &[String]) -> Calc<()> {
         let xml = editing::delete_regions(&self.xml, ids)?;
-        let mut candidate = Self::load(&xml, self.name.clone(), self.path.clone())?;
+        let mut candidate = self.load_edited_xml(&xml)?;
         for &old in &self.input_indices {
             if !self.sheet.edited(old) {
                 continue;
@@ -1047,9 +1151,7 @@ impl Worksheet {
                 }
             }
         }
-        candidate.sheet.incremental();
-        candidate.errors = candidate.sheet.counts().2;
-        candidate.refresh_plots();
+        candidate.update_calculations();
         candidate.formula_changed = true;
         candidate.unsaved = true;
         *self = candidate;
@@ -1080,9 +1182,11 @@ impl Worksheet {
         let xml = editing::set_display_unit(&self.xml, &id, unit)?;
         let candidate = self.rebuild(&xml, None)?;
         let new_idx = candidate.by_id(&id)?;
-        candidate
-            .sheet
-            .display_with_precision(new_idx, candidate.precision)?;
+        if candidate.automatic_recalculation {
+            candidate
+                .sheet
+                .display_with_precision(new_idx, candidate.precision)?;
+        }
         *self = candidate;
         Ok(())
     }
@@ -1560,10 +1664,7 @@ impl Workbench {
         let fit = document.extent.x > 760.;
         let file_stamp = document.path.as_deref().and_then(file_stamp);
         let status = if document.path.is_some() {
-            format!(
-                "Лист открыт · рассчитано формул {}",
-                document.formulas - document.errors
-            )
+            document.calculation_status("Лист открыт")
         } else {
             "Лист открыт".into()
         };
@@ -1682,10 +1783,7 @@ impl Workbench {
         self.last_watch_check = Instant::now();
         self.fit = self.document.extent.x > 760.;
         self.zoom = NORMAL_ZOOM;
-        self.status = format!(
-            "Лист открыт · рассчитано формул {}",
-            self.document.formulas - self.document.errors
-        );
+        self.status = self.document.calculation_status("Лист открыт");
     }
 
     fn reload_from_disk_if_changed(&mut self) -> bool {
@@ -1715,10 +1813,7 @@ impl Workbench {
         self.redo_stack.clear();
         self.sync_selection_from_ids();
         self.error = None;
-        self.status = format!(
-            "Лист обновлён с диска · рассчитано формул {}",
-            self.document.formulas - self.document.errors
-        );
+        self.status = self.document.calculation_status("Лист обновлён с диска");
         true
     }
 
@@ -2607,6 +2702,8 @@ impl Workbench {
             text.clone()
         } else if region.calculation_disabled() {
             "Вычисление отключено".into()
+        } else if self.document.sheet.calculation_pending(index) {
+            CALCULATION_PENDING.into()
         } else if region.visual.function {
             String::new()
         } else {
@@ -2768,6 +2865,9 @@ impl Workbench {
     }
 
     fn export_html_report_picker(&mut self) {
+        if !self.calculations_ready_for_export() {
+            return;
+        }
         let html = self.document.build_html_report();
         let stem = self.document.name.trim();
         let file_stem = if stem.is_empty() { "Отчёт" } else { stem };
@@ -2791,6 +2891,9 @@ impl Workbench {
     }
 
     fn export_pdf_report_picker(&mut self, ctx: &egui::Context) {
+        if !self.calculations_ready_for_export() {
+            return;
+        }
         let stem = self.document.name.trim();
         let file_stem = if stem.is_empty() { "Отчёт" } else { stem };
         let Some(mut path) = rfd::FileDialog::new()
@@ -3070,7 +3173,8 @@ impl Workbench {
         let Some(mut anim) = self.animation.take() else {
             return;
         };
-        if !self.document.sheet.editable(anim.input_index) {
+        if !self.document.automatic_recalculation || !self.document.sheet.editable(anim.input_index)
+        {
             return;
         }
         let mut keep_open = true;
@@ -4002,6 +4106,9 @@ impl Workbench {
     }
 
     fn export_selected_csv(&mut self) {
+        if !self.calculations_ready_for_export() {
+            return;
+        }
         let Some(index) = self.selected else {
             self.error =
                 Some("Выберите регион с матрицей, диапазоном или числом для экспорта".into());
@@ -4363,10 +4470,14 @@ impl Workbench {
                     .map(|value| value.to_string())
                     .unwrap_or_default();
                 self.error = None;
-                self.status = format!(
-                    "Пересчитано формул: {regions} · {:.2} мс",
-                    start.elapsed().as_secs_f64() * 1e3
-                );
+                self.status = if self.document.automatic_recalculation {
+                    format!(
+                        "Пересчитано формул: {regions} · {:.2} мс",
+                        start.elapsed().as_secs_f64() * 1e3
+                    )
+                } else {
+                    "Вход изменён · ожидается пересчёт".into()
+                };
             }
             Err(error) => self.error = Some(error),
         }
@@ -4412,10 +4523,7 @@ impl Workbench {
                 self.chart_zoom = None;
                 self.sync_selection_from_ids();
                 self.error = None;
-                self.status = format!(
-                    "Подключения обновлены · рассчитано формул {}",
-                    self.document.formulas - self.document.errors
-                );
+                self.status = self.document.calculation_status("Подключения обновлены");
             }
             Err(error) => self.error = Some(error),
         }
@@ -4428,6 +4536,28 @@ impl Workbench {
                     || self.document.plots.contains_key(&index)
                     || self.document.plots3d.contains_key(&index))
         })
+    }
+
+    fn calculations_ready_for_export(&mut self) -> bool {
+        if self.document.calculation_pending() {
+            self.error = Some("Перед экспортом результатов пересчитайте лист (Ctrl+F9)".into());
+            return false;
+        }
+        true
+    }
+
+    fn set_automatic_recalculation(&mut self, automatic: bool) {
+        let before = self.document.snapshot();
+        self.document.set_automatic_recalculation(automatic);
+        self.record_undo(before);
+        self.sync_selection_from_ids();
+        self.error = None;
+        self.status = if automatic {
+            "Авторасчёт включён".into()
+        } else {
+            self.animation = None;
+            "Ручной режим расчёта".into()
+        };
     }
 
     fn formula_calculation_toggle(
@@ -4479,12 +4609,16 @@ impl Workbench {
 
     fn recalculate(&mut self, region: Option<usize>) {
         let count = if let Some(index) = region {
-            self.document.sheet.recalculate_from(index)
+            if self.document.sheet.regions[index].has_calculation() {
+                self.document.sheet.recalculate_from(index)
+            } else {
+                self.document.sheet.incremental();
+                0
+            }
         } else {
             self.document.sheet.full()
         };
-        self.document.errors = self.document.sheet.counts().2;
-        self.document.refresh_plots();
+        self.document.refresh_calculation_results();
         if let Some(index) = self.selected {
             self.refresh_details(index);
         }
@@ -4977,7 +5111,7 @@ impl Workbench {
                         ui.checkbox(&mut self.auto_reload, "Автообновление файла с диска");
                         if ui
                             .add_enabled(
-                                !self.document.input_indices.is_empty(),
+                                self.document.automatic_recalculation && !self.document.input_indices.is_empty(),
                                 egui::Button::new("Анимация параметра…"),
                             )
                             .clicked()
@@ -5164,6 +5298,15 @@ impl Workbench {
                     });
                     ui.menu_button("Инструменты", |ui| {
                         let available = self.sheet_commands_available(ctx);
+                        let mut automatic = self.document.automatic_recalculation;
+                        if ui
+                            .add_enabled(available, egui::Checkbox::new(&mut automatic, "Авторасчёт листа"))
+                            .on_hover_text("В ручном режиме пересчитывайте регионы клавишей F9 или весь лист через Ctrl+F9")
+                            .changed()
+                        {
+                            self.set_automatic_recalculation(automatic);
+                            ui.close();
+                        }
                         let selected = self.selected_calculation().filter(|_| available);
                         let region = ui.add_enabled(
                             selected.is_some(),
@@ -5686,9 +5829,16 @@ impl Workbench {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let mode = if self.document.automatic_recalculation {
+                            "Авто"
+                        } else if self.document.calculation_pending() {
+                            "Ручной · ждёт пересчёта"
+                        } else {
+                            "Ручной"
+                        };
                         let summary = if self.document.skipped_visual > 0 {
                             format!(
-                                "Авто · {} формул · {} входов · {} ошибок · {} пропущ.",
+                                "{mode} · {} формул · {} входов · {} ошибок · {} пропущ.",
                                 self.document.formulas,
                                 self.document.input_indices.len(),
                                 self.document.errors,
@@ -5696,7 +5846,7 @@ impl Workbench {
                             )
                         } else {
                             format!(
-                                "Авто · {} формул · {} входов · {} ошибок",
+                                "{mode} · {} формул · {} входов · {} ошибок",
                                 self.document.formulas,
                                 self.document.input_indices.len(),
                                 self.document.errors
@@ -7407,6 +7557,11 @@ impl Workbench {
                 .sheet
                 .display_with_precision(index, self.document.precision);
             let (suffix, color) = match &result {
+                _ if self.document.sheet.calculation_pending(index)
+                    && !region.calculation_disabled() =>
+                {
+                    ("  · ждёт пересчёта".into(), MUTED)
+                }
                 Err(_) if region.calculation_disabled() => ("  · отключено".into(), MUTED),
                 Ok(_) if region.visual.function => (String::new(), ACCENT),
                 Ok(v) if formula.ends_with('→') => (format!("  {v}"), ACCENT),
@@ -11298,6 +11453,88 @@ mod tests {
         let _ = tick(&mut app, vec![f2(false)]);
         let _ = tick(&mut app, vec![f2(true)]);
         assert!(app.insertion.is_none());
+    }
+
+    #[test]
+    fn manual_mode_keeps_independent_branches_pending_and_saves_current_inputs() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (row, formula) in ["x := 2", "y := 10", "x^2 =", "y + 1 ="]
+            .into_iter()
+            .enumerate()
+        {
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 55. * row as f32),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+        }
+        app.set_automatic_recalculation(false);
+        assert!(!app.document.calculation_pending());
+        assert_eq!(app.document.update_input(0, Some(3.)).unwrap(), 0);
+        assert_eq!(app.document.update_input(1, Some(20.)).unwrap(), 0);
+        assert_eq!(app.document.sheet.input_value(0), Some(3.));
+        assert!(app.document.sheet.calculation_pending(2));
+        assert!(app.document.sheet.calculation_pending(3));
+        assert!(!app.calculations_ready_for_export());
+
+        app.select(2);
+        let hotkey = |app: &mut Workbench, modifiers, pressed| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key: Key::F9,
+                        physical_key: Some(Key::F9),
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            );
+        };
+        hotkey(&mut app, egui::Modifiers::NONE, true);
+        hotkey(&mut app, egui::Modifiers::NONE, false);
+        assert_eq!(app.document.sheet.display(2).unwrap(), "9");
+        assert!(!app.document.sheet.calculation_pending(2));
+        assert!(app.document.sheet.calculation_pending(3));
+
+        app.document.apply_formula(2, "x^3 =").unwrap();
+        assert!(app.document.sheet.calculation_pending(2));
+        assert_eq!(app.document.sheet.input_value(1), Some(20.));
+        let xml = app.document.export().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "list-manual-{}-{}.xmcd",
+            std::process::id(),
+            app.generation
+        ));
+        editing::write_copy(&path, &xml).unwrap();
+        let reopened = Worksheet::from_path(path.clone()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!reopened.automatic_recalculation);
+        assert_eq!(reopened.sheet.input_value(0), Some(3.));
+        assert_eq!(reopened.sheet.input_value(1), Some(20.));
+        assert!(reopened.sheet.calculation_pending(2));
+        assert!(reopened.sheet.display(2).is_err());
+
+        hotkey(&mut app, egui::Modifiers::CTRL, true);
+        hotkey(&mut app, egui::Modifiers::CTRL, false);
+        assert_eq!(app.document.sheet.display(2).unwrap(), "27");
+        assert_eq!(app.document.sheet.display(3).unwrap(), "21");
+        assert!(!app.document.calculation_pending());
+        assert!(app.calculations_ready_for_export());
+
+        app.document.update_input(1, Some(30.)).unwrap();
+        app.set_automatic_recalculation(true);
+        assert_eq!(app.document.sheet.display(3).unwrap(), "31");
+        app.undo();
+        assert!(!app.document.automatic_recalculation);
+        assert!(app.document.sheet.calculation_pending(3));
+        assert_eq!(app.document.sheet.input_value(1), Some(30.));
     }
 
     #[test]

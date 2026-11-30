@@ -39,7 +39,7 @@ pub fn identifier(node: Xml<'_, '_>) -> Calc<String> {
     Ok(name.into())
 }
 
-fn real(node: Xml<'_, '_>) -> Calc<f64> {
+pub(crate) fn real(node: Xml<'_, '_>) -> Calc<f64> {
     let data = node.text().ok_or("пустое число")?.trim();
     data.parse().map_err(|_| format!("неверное число {data}"))
 }

@@ -293,6 +293,9 @@ impl Backup {
                 SheetSnapshot {
                     xml,
                     overrides,
+                    automatic_recalculation: header
+                        .get("automatic-recalculation")
+                        .and_then(Json::as_bool),
                     unsaved: true,
                     formula_changed: header
                         .get("changed")
@@ -345,6 +348,10 @@ fn write_backup(path: &Path, sheet: &Worksheet) -> Calc<()> {
         ("name", Json::s(&sheet.name)),
         ("source", source),
         ("inputs", Json::arr(inputs)),
+        (
+            "automatic-recalculation",
+            Json::Bool(sheet.automatic_recalculation),
+        ),
         ("changed", Json::Bool(sheet.formula_changed)),
     ])
     .to_json_string();

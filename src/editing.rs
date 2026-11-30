@@ -4234,6 +4234,48 @@ pub fn replace_rich_text_region(
     patch(&plain, changes)
 }
 
+pub fn automatic_recalculation(xml: &str) -> Calc<bool> {
+    let doc = document(xml)?;
+    let child = |node, name| elements(node).find(|&node| named(node, WS, name));
+    Ok(child(doc.root_element(), "settings")
+        .and_then(|node| child(node, "calculation"))
+        .and_then(|node| child(node, "calculationBehavior"))
+        .is_none_or(|node| {
+            !matches!(
+                node.attribute("automatic-recalculation"),
+                Some("false" | "0")
+            )
+        }))
+}
+
+pub fn set_automatic_recalculation(xml: &str, automatic: bool) -> Calc<String> {
+    let doc = document(xml)?;
+    let root = doc.root_element();
+    let child = |node, name| elements(node).find(|&node| named(node, WS, name));
+    let value = if automatic { "true" } else { "false" };
+    let behavior =
+        format!("<calculationBehavior xmlns=\"{WS}\" automatic-recalculation=\"{value}\"/>");
+    if let Some(settings) = child(root, "settings") {
+        if let Some(calculation) = child(settings, "calculation") {
+            if let Some(node) = child(calculation, "calculationBehavior") {
+                let (start, end) = region_open_range(xml, node)?;
+                let opening = set_xml_attr(&xml[start..end], "automatic-recalculation", value);
+                return patch(xml, vec![(start..end, opening)]);
+            }
+            return patch(xml, vec![append_child(xml, calculation, &behavior)]);
+        }
+        let tag = format!("<calculation xmlns=\"{WS}\">{behavior}</calculation>");
+        return patch(xml, vec![append_child(xml, settings, &tag)]);
+    }
+    let at = child(root, "regions")
+        .ok_or("лист без блока regions")?
+        .range()
+        .start;
+    let tag =
+        format!("<settings xmlns=\"{WS}\"><calculation>{behavior}</calculation></settings>\n");
+    patch(xml, vec![(at..at, tag)])
+}
+
 pub fn read_page_settings(xml: &str) -> Calc<PageSettings> {
     let doc = document(xml)?;
     let Some(point) = elements(doc.root_element()).find(|&n| named(n, WS, "pointReleaseData"))

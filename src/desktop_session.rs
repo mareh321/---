@@ -820,6 +820,9 @@ mod tests {
                 .is_empty());
             session.editors[0]
                 .document
+                .set_automatic_recalculation(false);
+            session.editors[0]
+                .document
                 .update_input(input, Some(7.))
                 .unwrap();
             session.run_command(Open::Blank, &ctx);
@@ -919,15 +922,18 @@ mod tests {
         assert!(session.recovery_dialog.is_none());
         let recovered = session
             .editors
-            .iter()
+            .iter_mut()
             .find(|editor| editor.document.path.as_deref() == Some(original.as_path()))
             .unwrap();
         assert!(recovered.document.unsaved);
+        assert!(!recovered.document.automatic_recalculation);
+        assert!(recovered.document.calculation_pending());
         assert!(recovered
             .document
             .input_overrides()
             .iter()
             .any(|(_, value)| *value == 7.));
+        recovered.recalculate(None);
         assert!(recovered
             .document
             .sheet

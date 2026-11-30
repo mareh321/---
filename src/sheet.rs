@@ -23,6 +23,8 @@ pub struct Region {
     #[cfg(feature = "mcp")]
     inline_math: Vec<InlineCalculation>,
     input_unit: Option<Value>,
+    #[cfg(feature = "mcp")]
+    original_input: Option<f64>,
     formula: Option<Calc<Expr>>,
     snapshot: Option<Calc<Datum>>,
     display_unit: Option<(String, Expr)>,
@@ -189,13 +191,13 @@ fn unit_label(node: Xml<'_, '_>) -> String {
     "ед. листа".into()
 }
 
-fn input_unit(
+fn input_literal(
     node: Xml<'_, '_>,
     names: &HashMap<String, usize>,
     default_origin: Value,
-) -> Option<Value> {
+) -> Option<(Value, f64)> {
     if named(node, ML, "real") {
-        return Value::scalar(1.).ok();
+        return Some((Value::scalar(1.).ok()?, parse::real(node).ok()?));
     }
     let children: Vec<_> = elements(node).collect();
     if let [op, number, unit] = children.as_slice() {
@@ -212,12 +214,13 @@ fn input_unit(
             .expression(*unit)
             .ok()?;
             if deps.is_empty() {
-                return unit
+                let unit = unit
                     .eval(&[])
                     .ok()?
                     .scalar()
                     .ok()
-                    .filter(|unit| unit.number != 0. && unit.imaginary == 0.);
+                    .filter(|unit| unit.number != 0. && unit.imaginary == 0.)?;
+                return Some((unit, parse::real(*number).ok()?));
             }
         }
     }
@@ -482,6 +485,8 @@ impl Sheet {
                     #[cfg(feature = "mcp")]
                     inline_math: Vec::new(),
                     input_unit: None,
+                    #[cfg(feature = "mcp")]
+                    original_input: None,
                     formula: None,
                     snapshot: None,
                     display_unit: None,
@@ -563,6 +568,8 @@ impl Sheet {
             #[cfg(feature = "mcp")]
             inline_math: Vec::new(),
             input_unit: None,
+            #[cfg(feature = "mcp")]
+            original_input: None,
             formula: None,
             snapshot: None,
             display_unit: None,
@@ -721,11 +728,16 @@ impl Sheet {
                             Err(DISABLED_CALCULATION.into())
                         } else {
                             if matches!(target, parse::Target::Variable(_)) {
-                                region.input_unit = input_unit(
+                                let input = input_literal(
                                     parse::eval_operand(*expr),
                                     names,
                                     self.default_origin,
                                 );
+                                region.input_unit = input.map(|(unit, _)| unit);
+                                #[cfg(feature = "mcp")]
+                                {
+                                    region.original_input = input.map(|(_, number)| number);
+                                }
                             }
                             if pending_solve.is_some() {
                                 if let Some((mode, args)) = extract_solve_call(*expr) {
@@ -931,10 +943,12 @@ impl Sheet {
             return Some(Cow::Borrowed(rich));
         }
         let digits = precision.unwrap_or(12);
+        let pending = self.calculation_pending(index);
         let rendered = rich.with_inline_results(region.inline_math.iter().map(|calculation| {
             let expression =
                 rich.body[calculation.source.start + 2..calculation.source.end - 2].trim();
             let value = match &calculation.result {
+                _ if pending => "[ожидает пересчёта]".into(),
                 Some(Ok(value)) => value.format_precision(digits),
                 Some(Err(error)) => format!(
                     "[ошибка: {}]",
@@ -975,12 +989,64 @@ impl Sheet {
     }
 
     #[cfg(feature = "mcp")]
+    pub fn defer_all(&mut self) {
+        for &index in &self.eval_order {
+            let region = &self.regions[index];
+            if !self.queued[index] && (region.has_formula() || !region.inline_math.is_empty()) {
+                self.queued[index] = true;
+                self.dirty.push(index);
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn calculation_pending(&self, index: usize) -> bool {
+        self.queued.get(index).copied().unwrap_or(false)
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn has_pending_calculations(&self) -> bool {
+        !self.dirty.is_empty()
+    }
+
+    #[cfg(feature = "mcp")]
     pub fn recalculate_from(&mut self, index: usize) -> usize {
         if !self.regions.get(index).is_some_and(Region::has_calculation) {
             return 0;
         }
-        self.queue_dependents(index);
-        self.incremental()
+        if self.dirty.is_empty() {
+            self.queue_dependents(index);
+            return self.incremental();
+        }
+        let mut selected = vec![false; self.regions.len()];
+        let mut work = vec![index];
+        selected[index] = true;
+        let mut cursor = 0;
+        while cursor < work.len() {
+            for &dependent in &self.dependents[work[cursor]] {
+                if !std::mem::replace(&mut selected[dependent], true) {
+                    work.push(dependent);
+                }
+            }
+            cursor += 1;
+        }
+        // A selected consumer can also need a queued input from another branch.
+        for &index in self.eval_order.iter().rev() {
+            if self.queued[index] && self.dependents[index].iter().any(|&next| selected[next]) {
+                selected[index] = true;
+            }
+        }
+        let mut count = 0;
+        for rank in 0..self.eval_order.len() {
+            let index = self.eval_order[rank];
+            if selected[index] {
+                self.evaluate(index);
+                self.queued[index] = false;
+                count += 1;
+            }
+        }
+        self.dirty.retain(|&index| self.queued[index]);
+        count
     }
 
     fn replace(&mut self, index: usize, number: Option<f64>, unit: Option<&str>) -> Calc<bool> {
@@ -1009,10 +1075,20 @@ impl Sheet {
     }
 
     pub fn set(&mut self, index: usize, number: Option<f64>, unit: Option<&str>) -> Calc<()> {
-        if self.replace(index, number, unit)? {
+        self.set_input(index, number, unit).map(|_| ())
+    }
+
+    pub fn set_input(
+        &mut self,
+        index: usize,
+        number: Option<f64>,
+        unit: Option<&str>,
+    ) -> Calc<bool> {
+        let changed = self.replace(index, number, unit)?;
+        if changed {
             self.queue_dependents(index);
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn queue_dependents(&mut self, index: usize) {
@@ -1036,6 +1112,9 @@ impl Sheet {
 
     #[cfg(feature = "mcp")]
     pub fn calculation_error(&self, index: usize) -> Option<&str> {
+        if self.calculation_pending(index) {
+            return None;
+        }
         self.cache
             .get(index)?
             .as_ref()?
@@ -1076,16 +1155,11 @@ impl Sheet {
 
     #[cfg(feature = "mcp")]
     pub fn input_value(&self, index: usize) -> Option<f64> {
-        let unit = self.regions.get(index)?.input_unit?;
-        let actual = self
-            .cache
-            .get(index)?
-            .as_ref()?
-            .as_ref()
-            .ok()?
-            .scalar()
-            .ok()?;
-        actual.in_units(unit).ok()?.real_scalar().ok()
+        let region = self.regions.get(index)?;
+        match self.overrides[index] {
+            Some(value) => value.in_units(region.input_unit?).ok()?.real_scalar().ok(),
+            None => region.original_input,
+        }
     }
 
     #[cfg(feature = "mcp")]
@@ -1109,8 +1183,9 @@ impl Sheet {
             .regions
             .iter()
             .zip(&self.cache)
-            .filter(|(region, result)| {
-                !region.imported && !region.disabled && matches!(result, Some(Err(_)))
+            .zip(&self.queued)
+            .filter(|((region, result), queued)| {
+                !**queued && !region.imported && !region.disabled && matches!(result, Some(Err(_)))
             })
             .count();
         (inputs, formulas, errors)
