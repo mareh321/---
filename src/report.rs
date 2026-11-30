@@ -93,6 +93,55 @@ pub fn compute_pages(sheet: &Sheet, page_height: f32) -> Vec<PageSlice> {
     pages
 }
 
+pub struct PageLabels {
+    pub header: String,
+    pub footer: String,
+    pub number: String,
+}
+
+pub fn page_labels(settings: &PageSettings, title: &str, index: usize, total: usize) -> PageLabels {
+    let number = settings.first_page.saturating_add(index.saturating_sub(1));
+    let header = settings.header.trim();
+    PageLabels {
+        header: if header.is_empty() {
+            title.to_owned()
+        } else {
+            page_fields(header, title, number, total)
+        },
+        footer: page_fields(settings.footer.trim(), title, number, total),
+        number: if !settings.show_page_numbers {
+            String::new()
+        } else if settings.first_page == 1 {
+            format!("Стр. {number} из {total}")
+        } else {
+            format!("Стр. {number}")
+        },
+    }
+}
+
+fn page_fields(template: &str, title: &str, number: usize, total: usize) -> String {
+    let mut rendered = String::new();
+    let mut tail = template;
+    while let Some((before, after)) = tail.split_once('{') {
+        rendered.push_str(before);
+        if let Some(after) = after.strip_prefix("page}") {
+            let _ = write!(rendered, "{number}");
+            tail = after;
+        } else if let Some(after) = after.strip_prefix("pages}") {
+            let _ = write!(rendered, "{total}");
+            tail = after;
+        } else if let Some(after) = after.strip_prefix("title}") {
+            rendered.push_str(title);
+            tail = after;
+        } else {
+            rendered.push('{');
+            tail = after;
+        }
+    }
+    rendered.push_str(tail);
+    rendered
+}
+
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -701,8 +750,25 @@ pub fn render_html_report_full(
     settings: &PageSettings,
     precision: Option<usize>,
 ) -> String {
-    let pages = compute_pages(sheet, settings.page_height);
+    let pages = compute_pages(sheet, settings.pagination_height());
     let total_pages = pages.len();
+    let paper = settings.paper.unwrap_or_default();
+    let size = paper.size.name();
+    let orientation = if paper.landscape {
+        "landscape"
+    } else {
+        "portrait"
+    };
+    let margins = format!(
+        "{}mm {}mm {}mm {}mm",
+        paper.top, paper.right, paper.bottom, paper.left
+    );
+    let (paper_width, paper_height) = paper.dimensions_mm();
+    let print_height = if settings.paper.is_some() {
+        format!("{}mm", paper_height - paper.top - paper.bottom - 0.6)
+    } else {
+        "0".into()
+    };
     let mut anchors = HashMap::new();
     for &idx in pages.iter().flat_map(|page| &page.region_indices) {
         let id = sheet.regions[idx].source_id.as_str();
@@ -720,12 +786,12 @@ pub fn render_html_report_full(
 <meta charset="utf-8">
 <title>{title}</title>
 <style>
-@page {{ size: A4; margin: 14mm; }}
+@page {{ size: {size} {orientation}; margin: {margins}; }}
 :root {{ font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #1a2a36; background: #eaf0f2; }}
 body {{ margin: 0; padding: 18px; }}
-.toolbar {{ max-width: 794px; margin: 0 auto 14px; display: flex; justify-content: space-between; align-items: center; background: #fff; padding: 10px 16px; border: 1px solid #dae4e8; border-radius: 8px; }}
+.toolbar {{ max-width: {paper_width}mm; margin: 0 auto 14px; display: flex; justify-content: space-between; align-items: center; background: #fff; padding: 10px 16px; border: 1px solid #dae4e8; border-radius: 8px; }}
 .toolbar button {{ background: #006861; color: #fff; border: none; border-radius: 5px; padding: 7px 14px; font-size: 13px; cursor: pointer; }}
-.page {{ width: 794px; min-height: 1020px; margin: 0 auto 20px; background: #fff; border: 1px solid #dae4e8; border-radius: 6px; padding: 28px 38px; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; page-break-after: always; break-after: page; }}
+.page {{ width: {paper_width}mm; min-height: {paper_height}mm; margin: 0 auto 20px; background: #fff; border: 1px solid #dae4e8; border-radius: 6px; padding: {margins}; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; page-break-after: always; break-after: page; }}
 .page:last-child {{ page-break-after: auto; break-after: auto; }}
 .hdr, .ftr {{ font-size: 11px; color: #4f6571; display: flex; justify-content: space-between; border-color: #dae4e8; }}
 .hdr {{ border-bottom: 1px solid #dae4e8; padding-bottom: 6px; margin-bottom: 14px; }}
@@ -743,7 +809,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
 @media print {{
   body {{ background: #fff; padding: 0; }}
   .no-print {{ display: none !important; }}
-  .page {{ width: auto; min-height: 0; margin: 0; border: none; border-radius: 0; padding: 0; }}
+  .page {{ width: auto; min-height: {print_height}; margin: 0; border: none; border-radius: 0; padding: 0; }}
 }}
 </style>
 </head>
@@ -756,13 +822,8 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
         title = escape_html(title)
     );
 
-    let header_text = if settings.header.trim().is_empty() {
-        title
-    } else {
-        settings.header.trim()
-    };
-
     for page in &pages {
+        let labels = page_labels(settings, title, page.number, total_pages);
         let _ = write!(
             html,
             "<section class=\"page\" data-page=\"{}\">",
@@ -771,7 +832,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
         let _ = write!(
             html,
             "<header class=\"hdr\"><span>{}</span><span></span></header><div class=\"content\">",
-            escape_html(header_text)
+            escape_html(&labels.header)
         );
         for &idx in &page.region_indices {
             let region = &sheet.regions[idx];
@@ -1006,16 +1067,11 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
             }
             html.push_str(close_region);
         }
-        let page_num = if settings.show_page_numbers {
-            format!("Стр. {} из {total_pages}", page.number)
-        } else {
-            String::new()
-        };
         let _ = write!(
             html,
             "</div><footer class=\"ftr\"><span>{}</span><span>{}</span></footer></section>\n",
-            escape_html(settings.footer.trim()),
-            escape_html(&page_num)
+            escape_html(&labels.footer),
+            escape_html(&labels.number)
         );
     }
 
@@ -1140,6 +1196,49 @@ fn print_pdf(html_content: &str, pdf_path: &Path, dir: &Path) -> Calc<()> {
 mod tests {
     use super::*;
     use crate::editing::{insert_region, ChartSpec, NewRegion, SecondaryAxis, TextStyle};
+
+    #[test]
+    fn configured_paper_sets_page_capacity_and_expands_numbered_headers() {
+        use crate::editing::{read_page_settings, set_page_settings, PaperLayout, PaperSize};
+
+        let (xml, _) =
+            insert_region(crate::BLANK, 25., 35., NewRegion::Text("Первый раздел")).unwrap();
+        let (xml, _) = insert_region(&xml, 25., 610., NewRegion::Formula("2^3 =")).unwrap();
+        let sheet = Sheet::import(&xml).unwrap();
+        let legacy = read_page_settings(&xml).unwrap();
+        assert_eq!(compute_pages(&sheet, legacy.pagination_height()).len(), 1);
+        let settings = PageSettings {
+            paper: Some(PaperLayout {
+                size: PaperSize::Letter,
+                landscape: true,
+                top: 20.,
+                right: 15.,
+                bottom: 25.,
+                left: 22.,
+            }),
+            header: "{title} · {page}/{pages}".into(),
+            footer: "{page} · {unknown}".into(),
+            first_page: 7,
+            ..legacy
+        };
+        let xml = set_page_settings(&xml, &settings).unwrap();
+        let reopened = read_page_settings(&xml).unwrap();
+        assert_eq!(settings, reopened);
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let pages = compute_pages(&sheet, reopened.pagination_height());
+        assert_eq!(pages.len(), 2);
+        let labels = page_labels(&reopened, "Расчёт <А>", pages[1].number, pages.len());
+        assert_eq!(labels.header, "Расчёт <А> · 8/2");
+        assert_eq!(labels.footer, "8 · {unknown}");
+        assert_eq!(labels.number, "Стр. 8");
+        let html = render_html_report("Расчёт <А>", &sheet, &HashMap::new(), &reopened, None);
+        assert!(html.contains("@page { size: Letter landscape; margin: 20mm 15mm 25mm 22mm; }"));
+        assert!(html.contains("Расчёт &lt;А&gt; · 7/2"));
+        assert!(html.contains("Расчёт &lt;А&gt; · 8/2"));
+        assert!(html.contains("Стр. 8"));
+        assert_eq!(html.matches("class=\"page\"").count(), 2);
+    }
 
     #[test]
     fn chart_with_secondary_log_axis_projects_traces_in_separate_scales() {
@@ -1294,6 +1393,7 @@ mod tests {
             footer: "Лист · 2026".into(),
             show_page_numbers: true,
             page_height: 840.0,
+            ..PageSettings::default()
         };
         let pages = compute_pages(&sheet, settings.page_height);
         assert_eq!(pages.len(), 2);

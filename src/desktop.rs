@@ -2662,7 +2662,7 @@ impl Workbench {
                 ui.heading("Перейти на страницу");
                 let pages = report::compute_pages(
                     &self.document.sheet,
-                    self.document.page_settings.page_height,
+                    self.document.page_settings.pagination_height(),
                 );
                 ui.add(egui::DragValue::new(number).range(1..=pages.len()));
                 return ui
@@ -3090,13 +3090,60 @@ impl Workbench {
             });
             ui.checkbox(&mut settings.show_page_numbers, "Показывать номера страниц");
             ui.horizontal(|ui| {
-                ui.label("Высота страницы (px):");
-                ui.add(
-                    egui::DragValue::new(&mut settings.page_height)
-                        .range(360.0..=2000.0)
-                        .speed(10.0),
-                );
+                ui.label("Начать нумерацию с");
+                ui.add(egui::DragValue::new(&mut settings.first_page).range(1..=9999));
             });
+            ui.label("Поля колонтитулов: {title} — лист, {page} — номер, {pages} — всего страниц.");
+            ui.separator();
+            let mut use_paper = settings.paper.is_some();
+            if ui
+                .checkbox(&mut use_paper, "Разбивать лист по размеру бумаги")
+                .changed()
+            {
+                settings.paper = use_paper.then(editing::PaperLayout::default);
+            }
+            if let Some(paper) = &mut settings.paper {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("paper_size")
+                        .selected_text(paper.size.name())
+                        .show_ui(ui, |ui| {
+                            for size in [editing::PaperSize::A4, editing::PaperSize::Letter] {
+                                ui.selectable_value(&mut paper.size, size, size.name());
+                            }
+                        });
+                    ui.selectable_value(&mut paper.landscape, false, "Книжная");
+                    ui.selectable_value(&mut paper.landscape, true, "Альбомная");
+                });
+                egui::Grid::new("paper_margins")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for (label, value) in [
+                            ("Сверху", &mut paper.top),
+                            ("Справа", &mut paper.right),
+                            ("Снизу", &mut paper.bottom),
+                            ("Слева", &mut paper.left),
+                        ] {
+                            ui.label(label);
+                            ui.add(
+                                egui::DragValue::new(value)
+                                    .range(0.0..=45.0)
+                                    .speed(0.5)
+                                    .suffix(" мм"),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label("Высота разбиения");
+                    ui.add(
+                        egui::DragValue::new(&mut settings.page_height)
+                            .range(300.0..=2400.0)
+                            .speed(10.0)
+                            .suffix(" ед."),
+                    );
+                });
+            }
             ui.add_space(8.);
             ui.horizontal(|ui| {
                 apply = ui.button("Применить").clicked();
@@ -6623,6 +6670,11 @@ impl Workbench {
     fn paper_size(&self, ui: &egui::Ui, zoom: f32, viewport: egui::Vec2) -> egui::Vec2 {
         let potential = self.insertion.as_ref().map(|draft| draft.at).or(self.caret);
         let mut page_size = (self.document.extent * zoom).max(viewport);
+        if self.print_preview {
+            if let Some(paper) = self.document.page_settings.paper {
+                page_size.x = page_size.x.max((paper.content_points().0 + 50.) * zoom);
+            }
+        }
         if let Some(point) = potential {
             let offset = (point - self.document.origin + vec2(25., 26.)) * zoom;
             if let Some(size) = self
@@ -8147,54 +8199,59 @@ impl Workbench {
             }
         }
         if self.print_preview {
-            let pages = report::compute_pages(
-                &self.document.sheet,
-                self.document.page_settings.page_height,
-            );
+            let settings = &self.document.page_settings;
+            let pages = report::compute_pages(&self.document.sheet, settings.pagination_height());
             let total = pages.len();
-            let header = if self.document.page_settings.header.trim().is_empty() {
-                self.document.name.as_str()
-            } else {
-                self.document.page_settings.header.trim()
-            };
+            let print_left = page.left() + 14.;
+            let print_right = settings.paper.map_or(page.right() - 14., |paper| {
+                (page.left() + (25. - self.document.origin.x + paper.content_points().0) * zoom)
+                    .min(page.right() - 8.)
+            });
             for slice in &pages {
+                let labels =
+                    report::page_labels(settings, &self.document.name, slice.number, total);
                 let top_px = page.min.y + ((slice.top_y - self.document.origin.y) + 20.) * zoom;
                 let bot_px = page.min.y + ((slice.bottom_y - self.document.origin.y) + 26.) * zoom;
+                if settings.paper.is_some() {
+                    let from = Pos2::new(print_right, top_px.max(page.top()));
+                    let to = Pos2::new(print_right, bot_px.min(page.bottom()));
+                    if from.y < to.y {
+                        ui.painter()
+                            .line_segment([from, to], Stroke::new(1.0_f32, LINE));
+                    }
+                }
                 if slice.number > 1 && top_px >= page.top() && top_px <= page.bottom() {
                     ui.painter().line_segment(
                         [
-                            Pos2::new(page.left() + 8., top_px),
-                            Pos2::new(page.right() - 8., top_px),
+                            Pos2::new(print_left, top_px),
+                            Pos2::new(print_right, top_px),
                         ],
                         Stroke::new(1.5_f32, ACCENT),
                     );
                 }
                 if top_px >= page.top() - 10. && top_px <= page.bottom() {
                     ui.painter().text(
-                        Pos2::new(page.left() + 14., top_px + 3.),
+                        Pos2::new(print_left, top_px + 3.),
                         egui::Align2::LEFT_TOP,
-                        header,
+                        labels.header,
                         FontId::proportional(10. * zoom),
                         MUTED,
                     );
-                    if self.document.page_settings.show_page_numbers {
+                    if !labels.number.is_empty() {
                         ui.painter().text(
-                            Pos2::new(page.right() - 14., top_px + 3.),
+                            Pos2::new(print_right, top_px + 3.),
                             egui::Align2::RIGHT_TOP,
-                            format!("Стр. {} из {total}", slice.number),
+                            labels.number,
                             FontId::proportional(10. * zoom),
                             ACCENT,
                         );
                     }
                 }
-                if !self.document.page_settings.footer.trim().is_empty()
-                    && bot_px >= page.top()
-                    && bot_px <= page.bottom()
-                {
+                if !labels.footer.is_empty() && bot_px >= page.top() && bot_px <= page.bottom() {
                     ui.painter().text(
-                        Pos2::new(page.left() + 14., bot_px - 14. * zoom),
+                        Pos2::new(print_left, bot_px - 14. * zoom),
                         egui::Align2::LEFT_TOP,
-                        self.document.page_settings.footer.trim(),
+                        labels.footer,
                         FontId::proportional(9.5 * zoom),
                         MUTED,
                     );
@@ -10993,10 +11050,16 @@ mod tests {
         doc.insert(Pos2::new(12., 150.), editing::NewRegion::Chart(&spec))
             .unwrap();
         let settings = editing::PageSettings {
-            header: "Кафедра механики".into(),
-            footer: "Лист · отчёт".into(),
+            header: "Кафедра механики · {page}".into(),
+            footer: "Лист · {title}".into(),
             show_page_numbers: true,
             page_height: 800.0,
+            paper: Some(editing::PaperLayout {
+                landscape: true,
+                left: 18.,
+                ..editing::PaperLayout::default()
+            }),
+            first_page: 5,
         };
         doc.set_page_settings(&settings).unwrap();
 
@@ -11005,10 +11068,32 @@ mod tests {
         assert_eq!(reopened.sheet.regions[0].visual.heading, 1);
         let html = reopened.build_html_report();
         assert!(html.contains("Отчёт по механике"));
-        assert!(html.contains("Кафедра механики"));
-        assert!(html.contains("Стр. 1 из 2"));
-        assert!(html.contains("Стр. 2 из 2"));
+        assert!(html.contains("Кафедра механики · 5"));
+        assert!(html.contains("Кафедра механики · 6"));
+        assert!(html.contains("Стр. 5"));
+        assert!(html.contains("Стр. 6"));
         assert!(html.contains("<svg class=\"chart-svg\""));
+
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(reopened);
+        app.print_preview = true;
+        let frame = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1040., 800.))),
+                ..Default::default()
+            },
+            |ctx| app.workspace(ctx),
+        );
+        for expected in ["Кафедра механики · 5", "Кафедра механики · 6", "Стр. 6"]
+        {
+            assert!(
+                frame.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.text() == expected
+                )),
+                "{expected}"
+            );
+        }
     }
 
     #[test]

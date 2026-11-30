@@ -2781,6 +2781,81 @@ pub struct PageSettings {
     pub footer: String,
     pub show_page_numbers: bool,
     pub page_height: f32,
+    pub paper: Option<PaperLayout>,
+    pub first_page: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaperSize {
+    #[default]
+    A4,
+    Letter,
+}
+
+impl PaperSize {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::A4 => "A4",
+            Self::Letter => "Letter",
+        }
+    }
+
+    fn dimensions_mm(self) -> (f32, f32) {
+        match self {
+            Self::A4 => (210., 297.),
+            Self::Letter => (215.9, 279.4),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaperLayout {
+    pub size: PaperSize,
+    pub landscape: bool,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl Default for PaperLayout {
+    fn default() -> Self {
+        Self {
+            size: PaperSize::A4,
+            landscape: false,
+            top: 14.,
+            right: 14.,
+            bottom: 14.,
+            left: 14.,
+        }
+    }
+}
+
+impl PaperLayout {
+    pub fn dimensions_mm(self) -> (f32, f32) {
+        let (width, height) = self.size.dimensions_mm();
+        if self.landscape {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    pub fn content_points(self) -> (f32, f32) {
+        let (width, height) = self.dimensions_mm();
+        let points_per_mm = 72. / 25.4;
+        (
+            (width - self.left - self.right) * points_per_mm,
+            (height - self.top - self.bottom) * points_per_mm,
+        )
+    }
+}
+
+impl PageSettings {
+    pub fn pagination_height(&self) -> f32 {
+        self.paper
+            .map_or(self.page_height, |paper| paper.content_points().1)
+    }
 }
 
 impl Default for PageSettings {
@@ -2790,6 +2865,8 @@ impl Default for PageSettings {
             footer: String::new(),
             show_page_numbers: true,
             page_height: 840.0,
+            paper: None,
+            first_page: 1,
         }
     }
 }
@@ -4331,11 +4408,38 @@ pub fn read_page_settings(xml: &str) -> Calc<PageSettings> {
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(300.0, 2400.0))
         .unwrap_or(840.0);
+    let margin = |key| {
+        node.attribute(key)
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+            .map_or(14., |value| value.clamp(0., 45.))
+    };
+    let paper = match node.attribute("paper") {
+        Some("a4" | "letter") => Some(PaperLayout {
+            size: if node.attribute("paper") == Some("letter") {
+                PaperSize::Letter
+            } else {
+                PaperSize::A4
+            },
+            landscape: node.attribute("orientation") == Some("landscape"),
+            top: margin("margin-top"),
+            right: margin("margin-right"),
+            bottom: margin("margin-bottom"),
+            left: margin("margin-left"),
+        }),
+        _ => None,
+    };
     Ok(PageSettings {
         header: node.attribute("header").unwrap_or_default().into(),
         footer: node.attribute("footer").unwrap_or_default().into(),
         show_page_numbers: node.attribute("page-numbers") != Some("false"),
         page_height,
+        paper,
+        first_page: node
+            .attribute("first-page")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 9999),
     })
 }
 
@@ -4343,11 +4447,19 @@ pub fn set_page_settings(xml: &str, settings: &PageSettings) -> Calc<String> {
     let doc = document(xml)?;
     let root = doc.root_element();
     let page_height = settings.page_height.clamp(300.0, 2400.0);
+    let paper = settings.paper.map_or_else(String::new, |paper| {
+        let margin = |value: f32| if value.is_finite() { value.clamp(0., 45.) } else { 14. };
+        let orientation = if paper.landscape { "landscape" } else { "portrait" };
+        format!(" paper=\"{}\" orientation=\"{orientation}\" margin-top=\"{}\" margin-right=\"{}\" margin-bottom=\"{}\" margin-left=\"{}\"",
+            paper.size.name().to_ascii_lowercase(), margin(paper.top), margin(paper.right),
+            margin(paper.bottom), margin(paper.left))
+    });
     let tag_xml = format!(
-        "<ls:page xmlns:ls=\"{LIST_NS}\" header=\"{}\" footer=\"{}\" page-numbers=\"{}\" page-height=\"{page_height}\"/>",
+        "<ls:page xmlns:ls=\"{LIST_NS}\" header=\"{}\" footer=\"{}\" page-numbers=\"{}\" page-height=\"{page_height}\" first-page=\"{}\"{paper}/>",
         escape(settings.header.trim()),
         escape(settings.footer.trim()),
-        if settings.show_page_numbers { "true" } else { "false" }
+        if settings.show_page_numbers { "true" } else { "false" },
+        settings.first_page.clamp(1, 9999),
     );
     if let Some(point) = elements(root).find(|&n| named(n, WS, "pointReleaseData")) {
         if let Some(existing) = elements(point).find(|&n| named(n, LIST_NS, "page")) {
@@ -4870,6 +4982,7 @@ mod tests {
             footer: "Проект Лист".into(),
             show_page_numbers: true,
             page_height: 780.0,
+            ..PageSettings::default()
         };
         let xml = set_page_settings(&xml, &settings).unwrap();
         assert_eq!(read_page_settings(&xml).unwrap(), settings);
