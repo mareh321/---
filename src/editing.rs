@@ -3146,29 +3146,69 @@ fn require_unprotected(region: Xml<'_, '_>) -> Calc<()> {
 
 pub fn set_formula_calculation_disabled(xml: &str, id: &str, disabled: bool) -> Calc<String> {
     let doc = document(xml)?;
+    let region = calculation_region(&doc, id)?;
+    require_unprotected(region)?;
+    let math = elements(region)
+        .find(|&node| named(node, WS, "math"))
+        .ok_or("выберите формулу на листе")?;
+    let (start, end) = region_open_range(xml, math)?;
+    patch(
+        xml,
+        vec![(
+            start..end,
+            set_xml_attr(
+                &xml[start..end],
+                "disable-calc",
+                if disabled { "true" } else { "false" },
+            ),
+        )],
+    )
+}
+
+pub fn set_plot_calculation_disabled(xml: &str, id: &str, disabled: bool) -> Calc<String> {
+    let doc = document(xml)?;
+    let region = calculation_region(&doc, id)?;
+    require_unprotected(region)?;
+    let plot = elements(region)
+        .find(|&node| named(node, WS, "plot") || named(node, WS, "xyPlot"))
+        .ok_or("выберите график на листе")?;
+    let value = if disabled { "true" } else { "false" };
+    if plot.attribute("item-idref").is_some()
+        && region
+            .attribute((LIST_NS, "plot-calculation-disabled"))
+            .is_none()
+    {
+        let (start, end) = region_open_range(xml, plot)?;
+        return patch(
+            xml,
+            vec![(
+                start..end,
+                set_xml_attr(&xml[start..end], "disable-calc", value),
+            )],
+        );
+    }
+    let (start, end) = region_open_range(xml, region)?;
+    let opening = set_region_extension(
+        xml,
+        region,
+        &xml[start..end],
+        "plot-calculation-disabled",
+        value,
+    );
+    patch(xml, vec![(start..end, opening)])
+}
+
+fn calculation_region<'a, 'input>(doc: &'a Document<'input>, id: &str) -> Calc<Xml<'a, 'input>> {
     let regions = elements(doc.root_element())
         .find(|&node| named(node, WS, "regions"))
         .ok_or("лист без блока regions")?;
     let mut matching = regions
         .descendants()
         .filter(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(id));
-    let region = matching
+    matching
         .next()
         .filter(|_| matching.next().is_none())
-        .ok_or_else(|| format!("Регион #{id} отсутствует или его номер неоднозначен"))?;
-    require_unprotected(region)?;
-    let math = elements(region)
-        .find(|&node| named(node, WS, "math"))
-        .ok_or("выберите формулу на листе")?;
-    let (start, end) = region_open_range(xml, math)?;
-    let value = if disabled { "true" } else { "false" };
-    patch(
-        xml,
-        vec![(
-            start..end,
-            set_xml_attr(&xml[start..end], "disable-calc", value),
-        )],
-    )
+        .ok_or_else(|| format!("Регион #{id} отсутствует или его номер неоднозначен"))
 }
 
 fn set_region_extension(

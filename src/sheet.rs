@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 const WS: &str = "http://schemas.mathsoft.com/worksheet30";
 const DISABLED_CALCULATION: &str = "вычисление отключено";
+#[cfg(feature = "mcp")]
+pub const DISABLED_PLOT: &str = "Вычисление графика отключено";
 
 pub struct Region {
     pub source_id: String,
@@ -116,6 +118,8 @@ pub struct Sheet {
     eval_order: Vec<usize>,
     eval_rank: Vec<usize>,
     exported_names: HashMap<String, usize>,
+    #[cfg(feature = "mcp")]
+    redefinitions: Vec<(usize, usize)>,
 }
 
 fn is_global_define_region(node: Xml<'_, '_>) -> bool {
@@ -501,6 +505,8 @@ impl Sheet {
             eval_order: Vec::with_capacity(size),
             eval_rank: Vec::new(),
             exported_names: HashMap::new(),
+            #[cfg(feature = "mcp")]
+            redefinitions: Vec::new(),
         };
         let mut names = HashMap::new();
         let is_global: Vec<bool> = ordered
@@ -779,7 +785,11 @@ impl Sheet {
                                 result
                             }
                         });
-                        names.insert(name, index);
+                        let _previous = names.insert(name, index);
+                        #[cfg(feature = "mcp")]
+                        if let Some(previous) = _previous {
+                            self.redefinitions.push((index, previous));
+                        }
                     }
                     ("eval", [expr, ..]) => {
                         region.label = identifier(*expr).unwrap_or_else(|_| "Результат".into());
@@ -1206,6 +1216,13 @@ impl Sheet {
         chart: &crate::editing::ChartSpec,
     ) -> Calc<Vec<(String, Vec<Option<[f64; 2]>>)>> {
         use crate::editing::{ChartSpec, FormulaSource};
+        if self
+            .regions
+            .get(before)
+            .is_some_and(|region| region.visual.plot_calculation_disabled)
+        {
+            return Err(DISABLED_PLOT.into());
+        }
         let chart_rank = *self
             .eval_rank
             .get(before)
@@ -1493,6 +1510,13 @@ impl Sheet {
         spec: &crate::editing::Plot3dSpec,
     ) -> Calc<SurfaceGrid> {
         use crate::editing::{FormulaSource, Plot3dSource};
+        if self
+            .regions
+            .get(before)
+            .is_some_and(|region| region.visual.plot_calculation_disabled)
+        {
+            return Err(DISABLED_PLOT.into());
+        }
         let chart_rank = *self
             .eval_rank
             .get(before)
@@ -1631,6 +1655,11 @@ impl Sheet {
             .iter()
             .zip(&other.cache)
             .position(|(left, right)| left != right)
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn redefinitions(&self) -> &[(usize, usize)] {
+        &self.redefinitions
     }
 
     pub fn details(&self, index: usize) -> Calc<String> {

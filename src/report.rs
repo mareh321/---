@@ -807,6 +807,13 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                     escape_html(&properties.link)
                 );
             }
+            if region.visual.plot_calculation_disabled
+                && (charts.contains_key(&idx) || plots3d.contains_key(&idx))
+            {
+                html.push_str("<div class=\"chart-wrap\">Вычисление графика отключено</div>");
+                html.push_str(close_region);
+                continue;
+            }
             if let Some(chart) = charts.get(&idx) {
                 let _ = write!(
                     html,

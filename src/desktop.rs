@@ -660,7 +660,7 @@ impl Worksheet {
                 }
                 let spec = specs.get(&region.source_id)?.clone();
                 let options = opts.get(&region.source_id).cloned().unwrap_or_default();
-                let curves = if automatic_recalculation {
+                let curves = if automatic_recalculation || region.visual.plot_calculation_disabled {
                     sheet.chart_curves(index, &spec)
                 } else {
                     Err(CALCULATION_PENDING.into())
@@ -686,7 +686,7 @@ impl Worksheet {
                     return None;
                 }
                 let spec = specs3d.get(&region.source_id)?.clone();
-                let grid = if automatic_recalculation {
+                let grid = if automatic_recalculation || region.visual.plot_calculation_disabled {
                     sheet.surface_grid(index, &spec)
                 } else {
                     Err(CALCULATION_PENDING.into())
@@ -719,7 +719,11 @@ impl Worksheet {
             })
             .count();
         Ok(Self {
-            plots_pending: !automatic_recalculation && (!plots.is_empty() || !plots3d.is_empty()),
+            plots_pending: !automatic_recalculation
+                && plots
+                    .keys()
+                    .chain(plots3d.keys())
+                    .any(|&index| !sheet.regions[index].visual.plot_calculation_disabled),
             sheet,
             automatic_recalculation,
             xml: xml.into(),
@@ -795,16 +799,19 @@ impl Worksheet {
     }
 
     fn refresh_plots(&mut self, pending: bool) {
-        self.plots_pending = pending && (!self.plots.is_empty() || !self.plots3d.is_empty());
+        self.plots_pending = false;
         for (&index, graph) in &mut self.plots {
-            graph.curves = if pending {
+            graph.curves = if pending && !self.sheet.regions[index].visual.plot_calculation_disabled
+            {
+                self.plots_pending = true;
                 Err(CALCULATION_PENDING.into())
             } else {
                 self.sheet.chart_curves(index, &graph.spec)
             };
         }
         for (&index, graph) in &mut self.plots3d {
-            graph.grid = if pending {
+            graph.grid = if pending && !self.sheet.regions[index].visual.plot_calculation_disabled {
+                self.plots_pending = true;
                 Err(CALCULATION_PENDING.into())
             } else {
                 self.sheet.surface_grid(index, &graph.spec)
@@ -931,7 +938,11 @@ impl Worksheet {
             .get(&index)
             .ok_or("не найден 3D-график")?
             .grid;
-        if candidate.automatic_recalculation {
+        if candidate.automatic_recalculation
+            && !candidate.sheet.regions[index]
+                .visual
+                .plot_calculation_disabled
+        {
             grid.as_ref().map_err(Clone::clone)?;
         }
         *self = candidate;
@@ -976,7 +987,11 @@ impl Worksheet {
             .get(&index)
             .ok_or("не найден график")?
             .curves;
-        if candidate.automatic_recalculation {
+        if candidate.automatic_recalculation
+            && !candidate.sheet.regions[index]
+                .visual
+                .plot_calculation_disabled
+        {
             curves.as_ref().map_err(Clone::clone)?;
         }
         *self = candidate;
@@ -1519,11 +1534,13 @@ enum SheetSearchMode {
     Replace(String),
     Page(usize),
     CalculationErrors,
+    Redefinitions,
 }
 
 enum SheetSearchAction {
     Select(usize),
     ShowCalculationError(usize),
+    ShowDefinition(usize),
     Replace(bool),
     Page(f32),
 }
@@ -2473,6 +2490,48 @@ impl Workbench {
         };
         let response = egui::Modal::new(egui::Id::new("find_region")).show(ctx, |ui| {
             ui.set_width(390.);
+            if matches!(search.mode, SheetSearchMode::Redefinitions) {
+                ui.heading("Переопределения");
+                ui.label("Формулы используют определение, доступное в их порядке вычисления.");
+                let sheet = &self.document.sheet;
+                let warnings = sheet.redefinitions();
+                let mut selected = None;
+                egui::ScrollArea::vertical().max_height(280.).show_rows(
+                    ui,
+                    26.,
+                    warnings.len(),
+                    |ui, rows| {
+                        for row in rows {
+                            let (current, previous) = warnings[row];
+                            let region = &sheet.regions[current];
+                            let prior = &sheet.regions[previous];
+                            let location = if prior.imported {
+                                " в подключённом листе"
+                            } else {
+                                ""
+                            };
+                            let label = format!(
+                                "{} · #{} заменяет #{}{location}",
+                                region.label, region.source_id, prior.source_id,
+                            );
+                            ui.horizontal(|ui| {
+                                if !prior.imported && ui.small_button("Предыдущее").clicked()
+                                {
+                                    selected = Some(previous);
+                                }
+                                if ui
+                                    .add(egui::Button::new(&label).truncate())
+                                    .on_hover_text(&label)
+                                    .clicked()
+                                {
+                                    selected = Some(current);
+                                }
+                            });
+                        }
+                    },
+                );
+                return selected.map(SheetSearchAction::ShowDefinition);
+            }
             if matches!(search.mode, SheetSearchMode::CalculationErrors) {
                 ui.heading("Ошибки формул");
                 let sheet = &self.document.sheet;
@@ -2632,6 +2691,13 @@ impl Workbench {
             }
             Some(SheetSearchAction::ShowCalculationError(index)) => {
                 self.show_calculation_error(index);
+                ctx.request_repaint();
+            }
+            Some(SheetSearchAction::ShowDefinition(index)) => {
+                let id = self.document.sheet.regions[index].source_id.clone();
+                if let Err(error) = self.follow_region_link(&id) {
+                    self.error = Some(error);
+                }
                 ctx.request_repaint();
             }
             Some(SheetSearchAction::Page(top)) => {
@@ -3279,7 +3345,14 @@ impl Workbench {
 
     fn selected_chart(&self) -> Option<usize> {
         self.selected
-            .filter(|index| self.selected_ids.len() == 1 && self.document.plots.contains_key(index))
+            .filter(|index| self.selected_ids.len() == 1 && self.chart_has_curves(*index))
+    }
+
+    fn chart_has_curves(&self, index: usize) -> bool {
+        self.document
+            .plots
+            .get(&index)
+            .is_some_and(|plot| plot.curves.is_ok())
     }
 
     fn open_chart_trace(&mut self, index: usize) {
@@ -4533,8 +4606,11 @@ impl Workbench {
         self.selected.filter(|&index| {
             self.selected_ids.len() == 1
                 && (self.document.sheet.regions[index].has_calculation()
-                    || self.document.plots.contains_key(&index)
-                    || self.document.plots3d.contains_key(&index))
+                    || (!self.document.sheet.regions[index]
+                        .visual
+                        .plot_calculation_disabled
+                        && (self.document.plots.contains_key(&index)
+                            || self.document.plots3d.contains_key(&index))))
         })
     }
 
@@ -4560,21 +4636,24 @@ impl Workbench {
         };
     }
 
-    fn formula_calculation_toggle(
+    fn region_calculation_toggle(
         &mut self,
         ui: &mut egui::Ui,
         index: usize,
         available: bool,
     ) -> bool {
         let region = &self.document.sheet.regions[index];
-        if !region.has_formula() {
+        let plot =
+            self.document.plots.contains_key(&index) || self.document.plots3d.contains_key(&index);
+        if !region.has_formula() && !plot {
             return false;
         }
-        let disabled = !region.calculation_disabled();
-        let label = if disabled {
-            "Отключить вычисление формулы"
-        } else {
-            "Включить вычисление формулы"
+        let disabled = !(region.calculation_disabled() || region.visual.plot_calculation_disabled);
+        let label = match (plot, disabled) {
+            (true, true) => "Отключить вычисление графика",
+            (true, false) => "Включить вычисление графика",
+            (false, true) => "Отключить вычисление формулы",
+            (false, false) => "Включить вычисление формулы",
         };
         if !ui
             .add_enabled(
@@ -4587,18 +4666,28 @@ impl Workbench {
             return false;
         }
         let before = self.document.snapshot();
-        match self
-            .document
-            .set_formula_calculation_disabled(index, disabled)
-        {
+        let result = if plot {
+            editing::set_plot_calculation_disabled(&self.document.xml, &region.source_id, disabled)
+                .and_then(|xml| self.document.rebuild(&xml, None))
+                .map(|candidate| self.document = candidate)
+        } else {
+            self.document
+                .set_formula_calculation_disabled(index, disabled)
+        };
+        match result {
             Ok(()) => {
                 self.record_undo(before);
                 self.sync_selection_from_ids();
                 self.error = None;
-                self.status = if disabled {
-                    "Вычисление формулы отключено".into()
-                } else {
-                    "Вычисление формулы включено".into()
+                self.status = match (plot, disabled) {
+                    (true, true) => {
+                        self.chart_trace = None;
+                        self.chart_zoom = None;
+                        "Вычисление графика отключено".into()
+                    }
+                    (true, false) => "Вычисление графика включено".into(),
+                    (false, true) => "Вычисление формулы отключено".into(),
+                    (false, false) => "Вычисление формулы включено".into(),
                 };
             }
             Err(error) => self.error = Some(error),
@@ -5325,7 +5414,7 @@ impl Workbench {
                         }
                         if let Some(index) = self.selected.filter(|_| self.selected_ids.len() == 1)
                         {
-                            self.formula_calculation_toggle(ui, index, available);
+                            self.region_calculation_toggle(ui, index, available);
                         }
                         if ui
                             .add_enabled(
@@ -5335,6 +5424,16 @@ impl Workbench {
                             .clicked()
                         {
                             self.open_sheet_search(SheetSearchMode::CalculationErrors);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                available && !self.document.sheet.redefinitions().is_empty(),
+                                egui::Button::new("Переопределения…"),
+                            )
+                            .clicked()
+                        {
+                            self.open_sheet_search(SheetSearchMode::Redefinitions);
                             ui.close();
                         }
                         ui.separator();
@@ -6157,7 +6256,8 @@ impl Workbench {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(tool_ribbon::SHELL_BG))
             .show(ctx, |ui| {
-                if self.document.errors > 0 || self.document.skipped_visual > 0 {
+                let redefinitions = self.document.sheet.redefinitions().len();
+                if self.document.errors > 0 || self.document.skipped_visual > 0 || redefinitions > 0 {
                     let (banner_bg, banner_border, banner_ink) = if self.document.errors > 0 {
                         (
                             Color32::from_rgb(76, 28, 36),
@@ -6200,11 +6300,21 @@ impl Workbench {
                                 {
                                     self.open_sheet_search(SheetSearchMode::CalculationErrors);
                                 }
-                                ui.label(
-                                    RichText::new(parts.join(" · "))
-                                        .size(12.)
-                                        .color(banner_ink),
-                                );
+                                if redefinitions > 0
+                                    && ui.add_enabled(
+                                        self.sheet_commands_available(ctx),
+                                        egui::Button::new(format!("Переопределения ({redefinitions})…")),
+                                    ).clicked()
+                                {
+                                    self.open_sheet_search(SheetSearchMode::Redefinitions);
+                                }
+                                if !parts.is_empty() {
+                                    ui.label(
+                                        RichText::new(parts.join(" · "))
+                                            .size(12.)
+                                            .color(banner_ink),
+                                    );
+                                }
                             });
                         });
                 }
@@ -6499,7 +6609,7 @@ impl Workbench {
         };
         let group = self.is_selected_index(index) && self.selected_ids.len() > 1;
         if !group
-            && self.formula_calculation_toggle(ui, index, self.sheet_commands_available(ui.ctx()))
+            && self.region_calculation_toggle(ui, index, self.sheet_commands_available(ui.ctx()))
         {
             return;
         }
@@ -6579,11 +6689,20 @@ impl Workbench {
                 ui.close();
                 self.edit_chart(index);
             }
-            if ui.button("Трассировка…").clicked() {
+            if ui
+                .add_enabled(
+                    self.chart_has_curves(index),
+                    egui::Button::new("Трассировка…"),
+                )
+                .clicked()
+            {
                 ui.close();
                 self.open_chart_trace(index);
             }
-            if ui.button("Масштаб…").clicked() {
+            if ui
+                .add_enabled(self.chart_has_curves(index), egui::Button::new("Масштаб…"))
+                .clicked()
+            {
                 ui.close();
                 self.open_chart_zoom(index);
             }
@@ -11453,6 +11572,192 @@ mod tests {
         let _ = tick(&mut app, vec![f2(false)]);
         let _ = tick(&mut app, vec![f2(true)]);
         assert!(app.insertion.is_none());
+    }
+
+    #[test]
+    fn definition_warnings_link_regions_without_changing_binding_order() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (row, formula) in ["x := 2", "x =", "x := 5", "x ="].into_iter().enumerate() {
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 55. * row as f32),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+        }
+        assert_eq!(app.document.sheet.redefinitions(), &[(2, 0)]);
+        assert_eq!(app.document.sheet.display(1).unwrap(), "2");
+        assert_eq!(app.document.sheet.display(3).unwrap(), "5");
+        let revision = app.document.recovery_revision;
+        app.select(3);
+        app.open_sheet_search(SheetSearchMode::Redefinitions);
+        let tick = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.region_search_dialog(ctx),
+            )
+        };
+        let _ = tick(&mut app, vec![]);
+        let frame = tick(&mut app, vec![]);
+        let prior = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Предыдущее" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("previous definition button");
+        for pressed in [true, false] {
+            let _ = tick(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(prior),
+                    egui::Event::PointerButton {
+                        pos: prior,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.selected, Some(0));
+        assert_eq!(app.jump, Some(0));
+        assert!(app.region_search.is_none());
+        assert_eq!(app.document.recovery_revision, revision);
+        assert!(app.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn disabled_plots_survive_recalculation_report_and_xmcd_reopening() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let chart = editing::ChartSpec::Function {
+            expression: "x^2".into(),
+            from: -2.,
+            to: 2.,
+        };
+        let plot = editing::Plot3dSpec::default_surface();
+        let first = app
+            .document
+            .insert(Pos2::new(25., 25.), editing::NewRegion::Chart(&chart))
+            .unwrap();
+        let second = app
+            .document
+            .insert(Pos2::new(25., 355.), editing::NewRegion::Plot3d(&plot))
+            .unwrap();
+        assert!(app.document.plots[&first].curves.is_ok());
+        assert!(app.document.plots3d[&second].grid.is_ok());
+        for index in [first, second] {
+            app.select(index);
+            let menu = SheetMenu {
+                anchor: Pos2::ZERO,
+                at: Pos2::ZERO,
+                region_id: Some(app.document.sheet.regions[index].source_id.clone()),
+            };
+            let tick = |app: &mut Workbench, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .show(ctx, |ui| app.sheet_menu_items(ui, &menu));
+                    },
+                )
+            };
+            let frame = tick(&mut app, vec![]);
+            let toggle = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == "Отключить вычисление графика" =>
+                    {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("plot toggle in context menu");
+            for pressed in [true, false] {
+                let _ = tick(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(toggle),
+                        egui::Event::PointerButton {
+                            pos: toggle,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            assert!(
+                app.document.sheet.regions[index]
+                    .visual
+                    .plot_calculation_disabled
+            );
+            assert_eq!(app.selected_calculation(), None);
+        }
+        app.recalculate(None);
+        assert_eq!(
+            app.document.plots[&first].curves.as_ref().unwrap_err(),
+            list_rs::sheet::DISABLED_PLOT
+        );
+        assert_eq!(
+            app.document.plots3d[&second].grid.as_ref().unwrap_err(),
+            list_rs::sheet::DISABLED_PLOT
+        );
+        assert_eq!(
+            app.document
+                .build_html_report()
+                .matches(list_rs::sheet::DISABLED_PLOT)
+                .count(),
+            2
+        );
+
+        app.undo();
+        assert!(app.document.plots3d[&second].grid.is_ok());
+        app.redo();
+        let xml = app.document.export().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "list-disabled-plots-{}-{}.xmcd",
+            std::process::id(),
+            app.generation
+        ));
+        editing::write_copy(&path, &xml).unwrap();
+        let reopened = Worksheet::from_path(path.clone()).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            reopened.sheet.regions[first]
+                .visual
+                .plot_calculation_disabled
+        );
+        assert!(
+            reopened.sheet.regions[second]
+                .visual
+                .plot_calculation_disabled
+        );
+        assert!(!reopened.calculation_pending());
+        let enabled = editing::set_plot_calculation_disabled(
+            &reopened.xml,
+            &reopened.sheet.regions[first].source_id,
+            false,
+        )
+        .unwrap();
+        let enabled = reopened.rebuild(&enabled, None).unwrap();
+        assert!(enabled.plots[&first].curves.is_ok());
+        assert!(enabled.plots3d[&second].grid.is_err());
     }
 
     #[test]

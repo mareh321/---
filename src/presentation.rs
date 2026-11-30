@@ -13,6 +13,7 @@ pub struct RegionVisual {
     pub formula: String,
     pub input_unit: Option<String>,
     pub graphical: bool,
+    pub plot_calculation_disabled: bool,
     pub function: bool,
     pub editor: Option<FormulaSource>,
     pub properties: RegionProperties,
@@ -98,6 +99,18 @@ impl RegionVisual {
             width: number("width", 220.).max(minimum),
             height: number("height", 26.).max(minimum),
             properties: RegionProperties::read(region),
+            plot_calculation_disabled: region
+                .attribute((LIST_NS, "plot-calculation-disabled"))
+                .map_or_else(
+                    || {
+                        elements(region).any(|node| {
+                            matches!(kind(node), "plot" | "xyPlot")
+                                && node.attribute("item-idref").is_some()
+                                && node.attribute("disable-calc") == Some("true")
+                        })
+                    },
+                    |value| value == "true",
+                ),
             ..Self::default()
         }
     }
