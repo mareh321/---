@@ -2410,14 +2410,51 @@ pub fn toggle_area(xml: &str, area_id: &str) -> Calc<String> {
     let node = elements(point)
         .find(|&n| named(n, LIST_NS, "area") && n.attribute("id") == Some(area_id))
         .ok_or("область не найдена")?;
-    let spec = AreaSpec {
-        id: area_id.into(),
-        title: node.attribute("title").unwrap_or("Область").into(),
-        top: parse_coord(node, "top").unwrap_or(0.),
-        bottom: parse_coord(node, "bottom").unwrap_or(120.),
-        collapsed: node.attribute("collapsed") != Some("true"),
+    let (start, end) = region_open_range(xml, node)?;
+    let value = if node.attribute("collapsed") == Some("true") {
+        "false"
+    } else {
+        "true"
     };
-    patch(xml, vec![(node.range(), spec.xml())])
+    patch(
+        xml,
+        vec![(
+            start..end,
+            set_xml_attr(&xml[start..end], "collapsed", value),
+        )],
+    )
+}
+
+pub fn update_area(xml: &str, id: &str, title: &str, top: f32, bottom: f32) -> Calc<String> {
+    let title = title.trim();
+    if title.is_empty()
+        || title.chars().count() > 200
+        || title.contains(char::is_control)
+        || title.contains(['\u{fffe}', '\u{ffff}'])
+    {
+        return Err("Укажите название области до 200 символов".into());
+    }
+    if !top.is_finite()
+        || !bottom.is_finite()
+        || top < 0.
+        || bottom - top < 20.
+        || bottom > 2_000_000.
+    {
+        return Err("Границы области должны находиться на листе, высота — от 20".into());
+    }
+    let doc = document(xml)?;
+    let node = elements(doc.root_element())
+        .find(|&node| named(node, WS, "pointReleaseData"))
+        .and_then(|point| {
+            elements(point)
+                .find(|&node| named(node, LIST_NS, "area") && node.attribute("id") == Some(id))
+        })
+        .ok_or("область не найдена")?;
+    let (start, end) = region_open_range(xml, node)?;
+    let mut tag = set_xml_attr(&xml[start..end], "title", title);
+    tag = set_xml_attr(&tag, "top", &top.to_string());
+    tag = set_xml_attr(&tag, "bottom", &bottom.to_string());
+    patch(xml, vec![(start..end, tag)])
 }
 
 pub fn delete_area(xml: &str, area_id: &str) -> Calc<String> {
@@ -3047,28 +3084,104 @@ pub fn set_region_properties(
     id: &str,
     properties: &crate::presentation::RegionProperties,
 ) -> Calc<String> {
-    use crate::presentation::{region_color_hex, RegionProperties};
+    set_region_properties_many(xml, [(id, properties)])
+}
+
+pub fn set_region_properties_many<'a>(
+    xml: &str,
+    updates: impl IntoIterator<Item = (&'a str, &'a crate::presentation::RegionProperties)>,
+) -> Calc<String> {
     let doc = document(xml)?;
-    let mut matches = elements(doc.root_element())
+    let container = elements(doc.root_element())
         .find(|&node| named(node, WS, "regions"))
-        .into_iter()
-        .flat_map(elements)
-        .filter(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(id));
-    let region = matches.next().ok_or("не найден регион на листе")?;
-    if matches.next().is_some() {
-        return Err(format!("Номер региона {id} встречается несколько раз"));
+        .ok_or("лист без блока regions")?;
+    let mut ids = std::collections::HashMap::new();
+    for node in elements(container).filter(|&node| named(node, WS, "region")) {
+        if let Some(id) = node.attribute("region-id") {
+            ids.entry(id)
+                .and_modify(|node| *node = None)
+                .or_insert(Some(node));
+        }
     }
-    let previous = RegionProperties::read(region);
-    if previous == *properties {
-        return Ok(xml.to_owned());
+    let mut edits = Vec::new();
+    for (id, properties) in updates {
+        let region = ids
+            .get(id)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("Регион #{id} отсутствует или его номер неоднозначен"))?;
+        let previous = crate::presentation::RegionProperties::read(region);
+        if *properties == previous {
+            continue;
+        }
+        if properties.link != previous.link
+            && !properties.link.is_empty()
+            && (properties.link == id
+                || !ids
+                    .get(properties.link.as_str())
+                    .is_some_and(Option::is_some))
+        {
+            return Err("Для ссылки укажите номер другого региона на этом листе".into());
+        }
+        edits.push(region_property_edit(xml, region, &previous, properties)?);
     }
+    patch(xml, edits)
+}
+
+fn region_open_range(xml: &str, region: Xml<'_, '_>) -> Calc<(usize, usize)> {
+    let range = region.range();
+    let end = range.start + find_open_tag_end(&xml[range.clone()]).ok_or("неверный тег региона")?;
+    Ok((range.start, end))
+}
+
+fn require_unprotected(region: Xml<'_, '_>) -> Calc<()> {
+    if crate::presentation::region_is_protected(region) {
+        return Err(format!(
+            "Регион #{} защищён. Снимите защиту в свойствах региона.",
+            region.attribute("region-id").unwrap_or("?")
+        ));
+    }
+    Ok(())
+}
+
+fn set_region_extension(
+    xml: &str,
+    region: Xml<'_, '_>,
+    opening: &str,
+    name: &str,
+    value: &str,
+) -> String {
+    if let Some(attribute) = region.attribute_node((LIST_NS, name)) {
+        return set_xml_attr(opening, &xml[attribute.range_qname()], value);
+    }
+    let prefix = region
+        .namespaces()
+        .find_map(|ns| ns.name().filter(|_| ns.uri() == LIST_NS));
+    if let Some(prefix) = prefix {
+        return set_xml_attr(opening, &format!("{prefix}:{name}"), value);
+    }
+    // A previous property in this patch may already have declared this prefix.
+    let prefix = (1..)
+        .map(|n| format!("list{n}"))
+        .find(|prefix| region.lookup_namespace_uri(Some(prefix)).is_none())
+        .unwrap();
+    let opening = set_xml_attr(opening, &format!("xmlns:{prefix}"), LIST_NS);
+    set_xml_attr(&opening, &format!("{prefix}:{name}"), value)
+}
+
+fn region_property_edit(
+    xml: &str,
+    region: Xml<'_, '_>,
+    previous: &crate::presentation::RegionProperties,
+    properties: &crate::presentation::RegionProperties,
+) -> Calc<(Range<usize>, String)> {
+    use crate::presentation::region_color_hex;
     let valid_xml = |text: &str| {
         !text.chars().any(|c| {
             (c < ' ' && !matches!(c, '\t' | '\r' | '\n')) || matches!(c, '\u{fffe}' | '\u{ffff}')
         })
     };
-    let start = region.range().start;
-    let end = start + find_open_tag_end(&xml[region.range()]).ok_or("неверный тег региона")?;
+    let (start, end) = region_open_range(xml, region)?;
     let mut opening = xml[start..end].to_owned();
     if properties.tag != previous.tag {
         if properties.tag.chars().count() > 120
@@ -3085,38 +3198,48 @@ pub fn set_region_properties(
             .map_or_else(|| "inherit".into(), region_color_hex);
         opening = set_xml_attr(&opening, "background-color", &color);
     }
-    if properties.border != previous.border {
-        opening = set_xml_attr(
-            &opening,
-            "show-border",
-            if properties.border { "true" } else { "false" },
-        );
-    }
-    if properties.note != previous.note {
-        if properties.note.chars().count() > 2_000 || !valid_xml(&properties.note) {
-            return Err("Примечание должно содержать до 2000 символов допустимого текста".into());
+    for (name, value, old) in [
+        ("show-border", properties.border, previous.border),
+        ("show-highlight", properties.highlight, previous.highlight),
+        ("is-protected", properties.protected, previous.protected),
+    ] {
+        if old != value {
+            opening = set_xml_attr(&opening, name, if value { "true" } else { "false" });
         }
-        let attribute = if let Some(note) = region.attribute_node((LIST_NS, "region-note")) {
-            xml[note.range_qname()].to_owned()
-        } else {
-            let prefix = region
-                .namespaces()
-                .find(|ns| ns.uri() == LIST_NS && ns.name().is_some())
-                .and_then(|ns| ns.name())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    let prefix = (1..)
-                        .map(|n| format!("list{n}"))
-                        .find(|prefix| region.lookup_namespace_uri(Some(prefix)).is_none())
-                        .unwrap();
-                    opening = set_xml_attr(&opening, &format!("xmlns:{prefix}"), LIST_NS);
-                    prefix
-                });
-            format!("{prefix}:region-note")
-        };
-        opening = set_xml_attr(&opening, &attribute, &properties.note);
     }
-    patch(xml, vec![(start..end, opening)])
+
+    if properties.metadata != previous.metadata {
+        let mut keys = std::collections::HashSet::new();
+        if properties.metadata.chars().count() > 2_000
+            || properties
+                .metadata
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .any(|line| {
+                    line.split_once('=').is_none_or(|(key, _)| {
+                        let key = key.trim();
+                        key.is_empty() || key.contains(char::is_control) || !keys.insert(key)
+                    })
+                })
+        {
+            return Err(
+                "Укажите до 2000 символов в строках «ключ=значение» с уникальными ключами".into(),
+            );
+        }
+    }
+    for (name, value, old) in [
+        ("region-note", &properties.note, &previous.note),
+        ("region-link", &properties.link, &previous.link),
+        ("region-metadata", &properties.metadata, &previous.metadata),
+    ] {
+        if value != old {
+            if value.chars().count() > 2_000 || !valid_xml(value) {
+                return Err("Свойство должно содержать до 2000 символов допустимого текста".into());
+            }
+            opening = set_region_extension(xml, region, &opening, name, value);
+        }
+    }
+    Ok((start..end, opening))
 }
 
 fn rewrite_region_open_tag(
@@ -3179,6 +3302,7 @@ pub fn move_regions(xml: &str, moves: &[(String, f32, f32)]) -> Calc<String> {
         let Some(&(new_left, new_top)) = targets.get(id) else {
             continue;
         };
+        require_unprotected(node)?;
         let range = node.range();
         let region_xml = &xml[range.clone()];
         let open_end = find_open_tag_end(region_xml).ok_or("некорректный тег region")?;
@@ -3235,6 +3359,7 @@ pub fn shift_sheet_rows(xml: &str, top: f32, height: f32, insert: bool) -> Calc<
         if old_top < limit {
             continue;
         }
+        require_unprotected(node)?;
         let new_top = old_top + delta;
         if !new_top.is_finite() || new_top > 2_000_000. {
             return Err("регион выйдет за границу листа".into());
@@ -3310,6 +3435,7 @@ fn set_region_size(xml: &str, id: &str, width: f32, height: f32, grow: bool) -> 
                 .find(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(id))
         })
         .ok_or("не найден регион на листе")?;
+    require_unprotected(region)?;
     let dimension = |name, size: f32| {
         if grow {
             size.ceil().max(parse_coord(region, name).unwrap_or(0.))
@@ -3342,7 +3468,14 @@ pub fn delete_regions(xml: &str, ids: &[String]) -> Calc<String> {
             .attribute("region-id")
             .is_some_and(|id| target_ids.contains(id))
         {
+            require_unprotected(node)?;
             edits.push((node.range(), String::new()));
+        } else if let Some(link) = node.attribute_node((LIST_NS, "region-link")) {
+            if target_ids.contains(link.value()) {
+                let (start, end) = region_open_range(xml, node)?;
+                let opening = set_xml_attr(&xml[start..end], &xml[link.range_qname()], "");
+                edits.push((start..end, opening));
+            }
         }
     }
     if let Some(point) = elements(root).find(|&n| named(n, WS, "pointReleaseData")) {
@@ -3363,6 +3496,8 @@ pub fn delete_regions(xml: &str, ids: &[String]) -> Calc<String> {
 #[derive(Clone, Debug)]
 pub struct ClipboardRegion {
     pub xml: String,
+    source_id: String,
+    link: Option<(String, String)>,
     pub rel_left: f32,
     pub rel_top: f32,
     pub old_left: f32,
@@ -3480,6 +3615,10 @@ pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
         }
         raw.push(ClipboardRegion {
             xml: clipboard_fragment(&portable_matrix_xml(xml, node)?, node)?,
+            source_id: id.to_owned(),
+            link: node
+                .attribute_node((LIST_NS, "region-link"))
+                .map(|attr| (xml[attr.range_qname()].to_owned(), attr.value().to_owned())),
             rel_left: left,
             rel_top: top,
             old_left: left,
@@ -3566,19 +3705,29 @@ pub fn paste_regions(
         .filter_map(|id| id.parse::<u32>().ok())
         .max()
         .unwrap_or(0);
-    let mut new_ids = Vec::with_capacity(items.len());
+    let new_ids: Vec<_> = (0..items.len())
+        .map(|_| {
+            next_id = next_id
+                .checked_add(1)
+                .ok_or("нет свободного номера региона")?;
+            Ok::<_, String>(next_id.to_string())
+        })
+        .collect::<Calc<_>>()?;
+    let mut remap = std::collections::HashMap::new();
+    for (item, id) in items.iter().zip(&new_ids) {
+        remap
+            .entry(item.source_id.as_str())
+            .and_modify(|id| *id = None)
+            .or_insert(Some(id.as_str()));
+    }
     let mut region_chunks = Vec::with_capacity(items.len());
     let mut chart_chunks = Vec::new();
-    for item in items {
-        next_id = next_id
-            .checked_add(1)
-            .ok_or("нет свободного номера региона")?;
-        let id = next_id.to_string();
+    for (item, id) in items.iter().zip(&new_ids) {
         let new_left = (base_left + item.rel_left).clamp(0., 1_000_000.);
         let new_top = (base_top + item.rel_top).clamp(0., 1_000_000.);
-        let rewritten = rewrite_region_open_tag(
+        let mut rewritten = rewrite_region_open_tag(
             &item.xml,
-            Some(&id),
+            Some(id),
             item.old_left,
             item.old_top,
             item.old_align_x,
@@ -3586,17 +3735,22 @@ pub fn paste_regions(
             new_left,
             new_top,
         )?;
+        if let Some((attribute, link)) = &item.link {
+            let end = find_open_tag_end(&rewritten).ok_or("некорректный тег региона из буфера")?;
+            let replacement = remap.get(link.as_str()).copied().flatten().unwrap_or("");
+            let opening = set_xml_attr(&rewritten[..end], attribute, replacement);
+            rewritten.replace_range(..end, &opening);
+        }
         region_chunks.push(rewritten);
         if let Some((spec, options)) = &item.chart {
-            chart_chunks.push(spec.xml_with_options(&id, options));
+            chart_chunks.push(spec.xml_with_options(id, options));
         }
         if let Some(spec3d) = &item.plot3d {
-            chart_chunks.push(spec3d.xml(&id));
+            chart_chunks.push(spec3d.xml(id));
         }
         if let Some(img) = &item.image {
-            chart_chunks.push(img.xml(&id));
+            chart_chunks.push(img.xml(id));
         }
-        new_ids.push(id);
     }
     let mut edits = Vec::new();
     if items.iter().any(|item| !item.text_styles.is_empty()) {
@@ -3765,6 +3919,7 @@ pub fn replace_text_region(
     let region = elements(container)
         .find(|&n| named(n, WS, "region") && n.attribute("region-id") == Some(region_id))
         .ok_or("не найден текстовый регион на листе")?;
+    require_unprotected(region)?;
     let text_node = elements(region)
         .find(|&n| named(n, WS, "text"))
         .ok_or("выбранный регион не является текстовым")?;
@@ -3851,6 +4006,7 @@ pub fn format_text_region(xml: &str, region_id: &str, format: TextFormat) -> Cal
     let region = elements(container)
         .find(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(region_id))
         .ok_or("не найден текстовый регион")?;
+    require_unprotected(region)?;
     let text = elements(region)
         .find(|&node| named(node, WS, "text"))
         .ok_or("выбранный регион не является текстовым")?;

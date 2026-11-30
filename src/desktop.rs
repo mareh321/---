@@ -566,6 +566,7 @@ impl Worksheet {
 
     fn load(xml: &str, name: String, path: Option<PathBuf>) -> Calc<Self> {
         let mut sheet = Sheet::import_with_base(xml, path.as_deref().and_then(Path::parent))?;
+        let img_specs = editing::images(xml)?;
         sheet.full();
         let (_, formulas, errors) = sheet.counts();
         let mut input_indices = Vec::new();
@@ -596,10 +597,12 @@ impl Worksheet {
             let visual = &region.visual;
             let position = Pos2::new(visual.left - left + 25., visual.top - top + 26.);
             let min_width = if region.text.is_some() { 80. } else { 240. };
-            let rect = Rect::from_min_size(
-                position,
-                vec2(visual.width.max(min_width), visual.height.max(23.)),
-            );
+            let size = if img_specs.contains_key(&region.source_id) {
+                vec2(visual.width, visual.height)
+            } else {
+                vec2(visual.width.max(min_width), visual.height.max(23.))
+            };
+            let rect = Rect::from_min_size(position, size);
             extent = extent.max(rect.max.to_vec2() + vec2(25., 32.));
             rects.push(rect);
             if sheet.editable(index) {
@@ -659,7 +662,6 @@ impl Worksheet {
                 Some((index, Plot3dRegion { spec, grid }))
             })
             .collect();
-        let img_specs = editing::images(xml)?;
         let images: HashMap<usize, editing::ImageSpec> = sheet
             .regions
             .iter()
@@ -709,7 +711,19 @@ impl Worksheet {
         })
     }
 
+    fn require_region_edit(&self, index: usize) -> Calc<()> {
+        let region = self.sheet.regions.get(index).ok_or("Регион не найден")?;
+        if region.visual.properties.protected {
+            return Err(format!(
+                "Регион #{} защищён. Снимите защиту в свойствах региона.",
+                region.source_id
+            ));
+        }
+        Ok(())
+    }
+
     fn update_input(&mut self, index: usize, number: Option<f64>) -> Calc<usize> {
+        self.require_region_edit(index)?;
         let was_edited = self.sheet.edited(index);
         self.sheet.set(index, number, None)?;
         match (was_edited, self.sheet.edited(index)) {
@@ -807,6 +821,7 @@ impl Worksheet {
     }
 
     fn change_plot3d(&mut self, index: usize, spec: &editing::Plot3dSpec) -> Calc<()> {
+        self.require_region_edit(index)?;
         let id = &self.sheet.regions[index].source_id;
         let xml = editing::replace_plot3d(&self.xml, id, spec)?;
         let candidate = self.rebuild(&xml, None)?;
@@ -822,6 +837,7 @@ impl Worksheet {
     }
 
     fn save_plot3d_angle(&mut self, index: usize, yaw_deg: f32, pitch_deg: f32) -> Calc<()> {
+        self.require_region_edit(index)?;
         let Some(mut spec) = self.plots3d.get(&index).map(|p| p.spec.clone()) else {
             return Ok(());
         };
@@ -843,6 +859,7 @@ impl Worksheet {
         options: &editing::ChartOptions,
         save_defaults: bool,
     ) -> Calc<()> {
+        self.require_region_edit(index)?;
         let id = &self.sheet.regions[index].source_id;
         let xml = editing::replace_chart_with_options(&self.xml, id, chart, options)?;
         let xml = if save_defaults {
@@ -872,6 +889,7 @@ impl Worksheet {
         source: &str,
         size: Option<egui::Vec2>,
     ) -> Calc<()> {
+        self.require_region_edit(index)?;
         let edit = self
             .sheet
             .regions
@@ -1010,6 +1028,7 @@ impl Worksheet {
     }
 
     fn set_display_unit(&mut self, index: usize, unit: Option<&str>) -> Calc<()> {
+        self.require_region_edit(index)?;
         let id = self
             .sheet
             .regions
@@ -1375,6 +1394,7 @@ struct MarqueeState {
 }
 
 struct AreaDialog {
+    id: Option<String>,
     title: String,
     top: f32,
     height: f32,
@@ -1394,9 +1414,35 @@ struct AnimationState {
 }
 
 struct RegionPropertiesDialog {
-    id: String,
+    ids: Vec<String>,
     draft: RegionProperties,
+    common: CommonRegionProperties,
     error: Option<String>,
+}
+
+#[derive(Default)]
+struct CommonRegionProperties {
+    background: bool,
+    border: bool,
+    highlight: bool,
+    protected: bool,
+}
+
+impl CommonRegionProperties {
+    fn apply(&self, current: &mut RegionProperties, draft: &RegionProperties) {
+        if self.background {
+            current.background = draft.background;
+        }
+        if self.border {
+            current.border = draft.border;
+        }
+        if self.highlight {
+            current.highlight = draft.highlight;
+        }
+        if self.protected {
+            current.protected = draft.protected;
+        }
+    }
 }
 
 struct Workbench {
@@ -2192,6 +2238,9 @@ impl Workbench {
         let mut count = 0;
         for index in self.region_search_results("") {
             let region = &self.document.sheet.regions[index];
+            if region.visual.properties.protected {
+                continue;
+            }
             let Some(text) = region.text.as_deref().filter(|text| text.contains(query)) else {
                 continue;
             };
@@ -2498,7 +2547,18 @@ impl Workbench {
         }
     }
 
+    fn can_edit_region(&mut self, index: usize) -> bool {
+        if let Err(error) = self.document.require_region_edit(index) {
+            self.error = Some(error);
+            return false;
+        }
+        true
+    }
+
     fn edit_text(&mut self, index: usize) {
+        if !self.can_edit_region(index) {
+            return;
+        }
         let Some(region) = self.document.sheet.regions.get(index) else {
             return;
         };
@@ -2684,6 +2744,9 @@ impl Workbench {
     }
 
     fn edit_plot3d(&mut self, index: usize) {
+        if !self.can_edit_region(index) {
+            return;
+        }
         if let Some(graph) = self.document.plots3d.get(&index) {
             self.insertion = Some(Insertion {
                 at: self.position_for_insert(),
@@ -2744,7 +2807,11 @@ impl Workbench {
         let mut cancel = false;
         let response = egui::Modal::new(egui::Id::new("area_dialog")).show(ctx, |ui| {
             ui.set_width(380.);
-            ui.heading("Сворачиваемая область");
+            ui.heading(if dlg.id.is_some() {
+                "Свойства области"
+            } else {
+                "Сворачиваемая область"
+            });
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 ui.label("Название:");
@@ -2765,20 +2832,33 @@ impl Workbench {
             }
             ui.add_space(6.);
             ui.horizontal(|ui| {
-                apply = ui.button("Создать").clicked();
+                apply = ui
+                    .button(if dlg.id.is_some() {
+                        "Применить"
+                    } else {
+                        "Создать"
+                    })
+                    .clicked();
                 cancel = ui.button("Отмена").clicked();
             });
         });
         if apply {
             let before = self.document.snapshot();
-            match self
-                .document
-                .insert_area(&dlg.title, dlg.top, dlg.top + dlg.height)
-            {
-                Ok(_) => {
+            let bottom = dlg.top + dlg.height;
+            let changed = if let Some(id) = &dlg.id {
+                editing::update_area(&self.document.xml, id, &dlg.title, dlg.top, bottom)
+                    .and_then(|xml| self.document.rebuild(&xml, None))
+                    .map(|candidate| self.document = candidate)
+            } else {
+                self.document
+                    .insert_area(&dlg.title, dlg.top, bottom)
+                    .map(|_| ())
+            };
+            match changed {
+                Ok(()) => {
                     self.record_undo(before);
                     self.error = None;
-                    self.status = format!("Добавлена область «{}»", dlg.title.trim());
+                    self.status = format!("Область «{}» сохранена", dlg.title.trim());
                     ctx.request_repaint();
                     return;
                 }
@@ -3177,6 +3257,9 @@ impl Workbench {
     }
 
     fn edit_chart(&mut self, index: usize) {
+        if !self.can_edit_region(index) {
+            return;
+        }
         if let Some(graph) = self.document.plots.get(&index) {
             self.chart_zoom = None;
             self.insertion = Some(Insertion {
@@ -3601,6 +3684,9 @@ impl Workbench {
     }
 
     fn start_formula_inline(&mut self, index: usize) {
+        if !self.can_edit_region(index) {
+            return;
+        }
         let Some(region) = self.document.sheet.regions.get(index) else {
             return;
         };
@@ -3646,6 +3732,9 @@ impl Workbench {
     }
 
     fn start_formula(&mut self, index: usize) {
+        if !self.can_edit_region(index) {
+            return;
+        }
         let Some(edit) = self.document.sheet.regions[index].visual.editor.as_ref() else {
             return;
         };
@@ -3731,6 +3820,9 @@ impl Workbench {
     }
 
     fn open_table_for_region(&mut self, index: usize) {
+        if !self.can_edit_region(index) {
+            return;
+        }
         let Some((rows, cols, values)) = self.document.sheet.region_real_matrix(index) else {
             return;
         };
@@ -4392,6 +4484,7 @@ impl Workbench {
                 InsertCommand::PageBreak => self.insert_page_break(),
                 InsertCommand::Area => {
                     self.area_dialog = Some(AreaDialog {
+                        id: None,
                         title: "Область расчёта".into(),
                         top: self.position_for_insert().y,
                         height: 180.0,
@@ -4879,6 +4972,7 @@ impl Workbench {
     }
 
     fn apply_text_format(&mut self, index: usize, format: TextFormat) -> Calc<()> {
+        self.document.require_region_edit(index)?;
         let region = &self.document.sheet.regions[index];
         if region.visual.text_format == Some(format) {
             return Ok(());
@@ -5696,7 +5790,9 @@ impl Workbench {
             && !region.visual.graphical
             && !region.is_page_break()
             && region.label != "Ссылка";
-        if !plot && !text && !self.document.images.contains_key(&index) {
+        if region.visual.properties.protected
+            || (!plot && !text && !self.document.images.contains_key(&index))
+        {
             self.resize_drag = None;
             return false;
         }
@@ -5896,15 +5992,54 @@ impl Workbench {
             return;
         };
         let group = self.is_selected_index(index) && self.selected_ids.len() > 1;
-        if !group && ui.button("Свойства региона…").clicked() {
+        let label = if group {
+            "Свойства регионов…"
+        } else {
+            "Свойства региона…"
+        };
+        if ui.button(label).clicked() {
             let region = &self.document.sheet.regions[index];
             self.region_properties = Some(RegionPropertiesDialog {
-                id: region.source_id.clone(),
+                ids: if group {
+                    self.selected_ids.clone()
+                } else {
+                    vec![region.source_id.clone()]
+                },
                 draft: region.visual.properties.clone(),
+                common: CommonRegionProperties::default(),
                 error: None,
             });
             ui.close();
             return;
+        }
+        if !group {
+            let region = &self.document.sheet.regions[index];
+            let target = &region.visual.properties.link;
+            if !target.is_empty() && ui.button(format!("Перейти к региону #{target}")).clicked()
+            {
+                let target = target.clone();
+                ui.close();
+                if let Err(error) = self.follow_region_link(&target) {
+                    self.error = Some(error);
+                }
+                return;
+            }
+            if let Some(image) = self.document.images.get(&index) {
+                if ui
+                    .add_enabled(
+                        !region.visual.properties.protected,
+                        egui::Button::new(format!(
+                            "Исходный размер · {} × {}",
+                            image.width, image.height
+                        )),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.restore_image_size(index);
+                    return;
+                }
+            }
         }
         if group {
             ui.menu_button("Выровнять", |ui| {
@@ -5922,6 +6057,12 @@ impl Workbench {
                 self.separate_selected_overlaps();
                 return;
             }
+        } else if self.document.sheet.regions[index]
+            .visual
+            .properties
+            .protected
+        {
+            ui.label("Регион защищён от правки");
         } else if self.document.plots.contains_key(&index) {
             if ui.button("Формат…").clicked() {
                 ui.close();
@@ -5989,14 +6130,61 @@ impl Workbench {
         }
     }
 
-    fn apply_region_properties(&mut self, id: &str, properties: &RegionProperties) -> Calc<()> {
-        let xml = editing::set_region_properties(&self.document.xml, id, properties)?;
+    fn restore_image_size(&mut self, index: usize) {
+        let Some(image) = self.document.images.get(&index) else {
+            return;
+        };
+        let size = vec2(image.width as f32, image.height as f32);
+        let id = self.document.sheet.regions[index].source_id.clone();
+        self.resize_selected_region(&id, size);
+    }
+
+    fn follow_region_link(&mut self, target: &str) -> Calc<()> {
+        let index = self.document.by_id(target)?;
+        let top = self.document.sheet.regions[index].visual.top;
+        let mut xml = self.document.xml.clone();
+        for area in &self.document.areas {
+            if area.collapsed && top >= area.top && top <= area.bottom {
+                xml = editing::toggle_area(&xml, &area.id)?;
+            }
+        }
+        if xml != self.document.xml {
+            let before = self.document.snapshot();
+            self.document = self.document.rebuild(&xml, None)?;
+            self.record_undo(before);
+        }
+        let index = self.document.by_id(target)?;
+        self.select(index);
+        self.jump = Some(index);
+        self.error = None;
+        Ok(())
+    }
+
+    fn apply_region_properties(&mut self, dialog: &RegionPropertiesDialog) -> Calc<()> {
+        let xml = if dialog.ids.len() == 1 {
+            let mut draft = dialog.draft.clone();
+            let link = draft.link.trim();
+            draft.link = link.strip_prefix('#').unwrap_or(link).trim().to_owned();
+            editing::set_region_properties(&self.document.xml, &dialog.ids[0], &draft)?
+        } else {
+            let mut updates = Vec::with_capacity(dialog.ids.len());
+            for id in &dialog.ids {
+                let index = self.document.by_id(id)?;
+                let mut properties = self.document.sheet.regions[index].visual.properties.clone();
+                dialog.common.apply(&mut properties, &dialog.draft);
+                updates.push((id.as_str(), properties));
+            }
+            editing::set_region_properties_many(
+                &self.document.xml,
+                updates.iter().map(|(id, props)| (*id, props)),
+            )?
+        };
         if xml != self.document.xml {
             let before = self.document.snapshot();
             self.document = self.document.rebuild(&xml, None)?;
             self.record_undo(before);
             self.sync_selection_from_ids();
-            self.status = "Свойства региона обновлены".into();
+            self.status = format!("Обновлены свойства регионов: {}", dialog.ids.len());
             self.error = None;
         }
         Ok(())
@@ -6008,25 +6196,69 @@ impl Workbench {
         };
         let response = egui::Modal::new(egui::Id::new("region_properties")).show(ctx, |ui| {
             ui.set_width(340.);
-            ui.heading(format!("Свойства региона #{}", dialog.id));
-            ui.label("Тег");
-            ui.add(TextEdit::singleline(&mut dialog.draft.tag).desired_width(f32::INFINITY));
-            ui.label("Примечание");
-            ui.add(
-                TextEdit::multiline(&mut dialog.draft.note)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                let mut custom = dialog.draft.background.is_some();
-                if ui.checkbox(&mut custom, "Цвет фона").changed() {
-                    dialog.draft.background = custom.then_some([255, 248, 214]);
-                }
-                if let Some(color) = &mut dialog.draft.background {
-                    ui.color_edit_button_srgb(color);
-                }
+            let group = dialog.ids.len() > 1;
+            if group {
+                ui.heading(format!("Свойства регионов · {}", dialog.ids.len()));
+                ui.label("Отметьте свойства, которые нужно изменить.");
+            } else {
+                ui.heading(format!("Свойства региона #{}", dialog.ids[0]));
+                ui.label("Тег");
+                ui.add(TextEdit::singleline(&mut dialog.draft.tag).desired_width(f32::INFINITY));
+                ui.label("Ссылка на регион (#ID)");
+                ui.add(TextEdit::singleline(&mut dialog.draft.link).desired_width(f32::INFINITY));
+                ui.label("Примечание");
+                ui.add(
+                    TextEdit::multiline(&mut dialog.draft.note)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.collapsing("Метаданные", |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut dialog.draft.metadata)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Ключ=значение"),
+                    );
+                });
+            }
+            if group {
+                ui.checkbox(&mut dialog.common.background, "Изменить фон");
+            }
+            ui.add_enabled_ui(!group || dialog.common.background, |ui| {
+                ui.horizontal(|ui| {
+                    let mut custom = dialog.draft.background.is_some();
+                    if ui.checkbox(&mut custom, "Цвет фона").changed() {
+                        dialog.draft.background = custom.then_some([255, 248, 214]);
+                    }
+                    if let Some(color) = &mut dialog.draft.background {
+                        ui.color_edit_button_srgb(color);
+                    }
+                });
             });
-            ui.checkbox(&mut dialog.draft.border, "Показывать границу");
+            for (enabled, value, label) in [
+                (
+                    &mut dialog.common.border,
+                    &mut dialog.draft.border,
+                    "Показывать границу",
+                ),
+                (
+                    &mut dialog.common.highlight,
+                    &mut dialog.draft.highlight,
+                    "Выделять цветом",
+                ),
+                (
+                    &mut dialog.common.protected,
+                    &mut dialog.draft.protected,
+                    "Защитить от правки",
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    if group {
+                        ui.checkbox(enabled, "Изменить");
+                    }
+                    ui.add_enabled(!group || *enabled, egui::Checkbox::new(value, label));
+                });
+            }
             if let Some(error) = &dialog.error {
                 ui.label(RichText::new(error).color(ERROR_DARK));
             }
@@ -6042,7 +6274,7 @@ impl Workbench {
             return;
         }
         if response.inner.0 {
-            match self.apply_region_properties(&dialog.id, &dialog.draft) {
+            match self.apply_region_properties(&dialog) {
                 Ok(()) => return,
                 Err(error) => dialog.error = Some(error),
             }
@@ -6177,8 +6409,9 @@ impl Workbench {
                 Pos2::new(bar.right() - 22. * zoom, bar.top() + 2.),
                 Pos2::new(bar.right() - 4., bar.bottom() - 2.),
             );
+            let props_rect = del_rect.translate(vec2(-21. * zoom, 0.));
             let toggle_rect =
-                Rect::from_min_max(bar.min, Pos2::new(del_rect.left() - 2., bar.bottom()));
+                Rect::from_min_max(bar.min, Pos2::new(props_rect.left() - 2., bar.bottom()));
             let t_resp = ui.interact(
                 toggle_rect,
                 egui::Id::new(("area_toggle", self.generation, &area.id)),
@@ -6186,6 +6419,19 @@ impl Workbench {
             );
             if t_resp.clicked() {
                 toggle_area_id = Some(area.id.clone());
+            }
+            if ui
+                .put(props_rect, egui::Button::new("⋯").small())
+                .on_hover_text("Свойства области…")
+                .clicked()
+            {
+                self.area_dialog = Some(AreaDialog {
+                    id: Some(area.id.clone()),
+                    title: area.title.clone(),
+                    top: area.top,
+                    height: area.bottom - area.top,
+                    error: None,
+                });
             }
             if ui
                 .put(del_rect, egui::Button::new("×").small())
@@ -6239,6 +6485,14 @@ impl Workbench {
             let background = properties
                 .background
                 .map(|[r, g, b]| Color32::from_rgb(r, g, b));
+            if properties.highlight {
+                ui.painter().rect_stroke(
+                    rect.expand(4.),
+                    4.,
+                    Stroke::new(2_f32, Color32::from_rgb(206, 155, 33)),
+                    StrokeKind::Outside,
+                );
+            }
             if let Some(color) = background {
                 ui.painter().rect_filled(rect, 2., color);
             }
@@ -6319,7 +6573,7 @@ impl Workbench {
                     egui::Id::new((self.generation, index)),
                     Sense::click_and_drag(),
                 );
-                if response.dragged_by(egui::PointerButton::Secondary) {
+                if !properties.protected && response.dragged_by(egui::PointerButton::Secondary) {
                     let delta = response.drag_delta();
                     if let Some(plot3d) = self.document.plots3d.get_mut(&index) {
                         if plot3d.spec.mode == editing::Plot3dMode::Surface {
@@ -6330,7 +6584,8 @@ impl Workbench {
                         }
                     }
                 }
-                if response.drag_stopped_by(egui::PointerButton::Secondary) {
+                if !properties.protected && response.drag_stopped_by(egui::PointerButton::Secondary)
+                {
                     if let Some(plot3d) = self.document.plots3d.get(&index) {
                         let (yaw, pitch) = (plot3d.spec.yaw_deg, plot3d.spec.pitch_deg);
                         let _ = self.document.save_plot3d_angle(index, yaw, pitch);
@@ -6379,12 +6634,23 @@ impl Workbench {
                 );
                 let rid = self.document.sheet.regions[index].source_id.clone();
                 if let Some(tex_id) = self.ensure_image_texture(ui.ctx(), &rid, &img_spec) {
+                    let original_size =
+                        original.size() == vec2(img_spec.width as f32, img_spec.height as f32);
+                    let margin = if original_size {
+                        0.
+                    } else {
+                        3_f32.min(rect.width().min(rect.height()) / 4.)
+                    };
                     ui.painter().image(
                         tex_id,
-                        rect.shrink(3.),
+                        rect.shrink(margin),
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                         Color32::WHITE,
                     );
+                    if original_size && selected {
+                        ui.painter()
+                            .rect_stroke(rect.expand(1.), 2., border, StrokeKind::Outside);
+                    }
                 } else {
                     ui.painter().text(
                         rect.center(),
@@ -6453,7 +6719,7 @@ impl Workbench {
                 }
                 let label_min = prefix.rect.width() + 17.;
                 chip.max.x = chip.max.x.max(chip.min.x + label_min + 22.);
-                if !selected || self.selected_ids.len() > 1 {
+                if !selected || self.selected_ids.len() > 1 || properties.protected {
                     let value = self
                         .document
                         .sheet
@@ -8813,6 +9079,7 @@ mod tests {
             note: "Расчёт & чертёж\nСтрока 2".into(),
             background: Some([242, 218, 111]),
             border: true,
+            ..RegionProperties::default()
         };
         app.region_properties.as_mut().unwrap().draft = properties.clone();
         let sheet = click(
@@ -8858,6 +9125,177 @@ mod tests {
             app.document.sheet.regions[index].visual.properties,
             properties
         );
+    }
+
+    #[test]
+    fn linked_mixed_regions_keep_individual_properties_and_enforce_group_protection() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let formula = app
+            .document
+            .insert(Pos2::new(25., 30.), editing::NewRegion::Formula("x := 10"))
+            .unwrap();
+        let id = app.document.sheet.regions[formula].source_id.clone();
+        let text = app
+            .document
+            .insert(Pos2::new(25., 150.), editing::NewRegion::Text("Опора"))
+            .unwrap();
+        let target = app.document.sheet.regions[text].source_id.clone();
+        let area = app.document.insert_area("Данные", 120., 220.).unwrap();
+        app.document.toggle_area(&area).unwrap();
+        let edit = RegionPropertiesDialog {
+            ids: vec![id.clone()],
+            draft: RegionProperties {
+                link: format!("#{target}"),
+                tag: "Расчёт".into(),
+                metadata: "узел=A\nлист=1 & 2".into(),
+                ..RegionProperties::default()
+            },
+            common: CommonRegionProperties::default(),
+            error: None,
+        };
+        app.apply_region_properties(&edit).unwrap();
+        app.follow_region_link(&target).unwrap();
+        assert_eq!(app.selected, Some(app.document.by_id(&target).unwrap()));
+        assert!(!app.document.areas[0].collapsed);
+        app.undo();
+        assert!(app.document.areas[0].collapsed);
+        let group = RegionPropertiesDialog {
+            ids: vec![id.clone(), target.clone()],
+            draft: RegionProperties {
+                highlight: true,
+                protected: true,
+                ..RegionProperties::default()
+            },
+            common: CommonRegionProperties {
+                highlight: true,
+                protected: true,
+                ..CommonRegionProperties::default()
+            },
+            error: None,
+        };
+        app.apply_region_properties(&group).unwrap();
+        let source = app.document.by_id(&id).unwrap();
+        let dest = app.document.by_id(&target).unwrap();
+        let props = &app.document.sheet.regions[source].visual.properties;
+        assert_eq!(props.link, target);
+        assert_eq!(props.tag, "Расчёт");
+        assert_eq!(props.metadata, "узел=A\nлист=1 & 2");
+        for index in [source, dest] {
+            let props = &app.document.sheet.regions[index].visual.properties;
+            assert!(props.protected && props.highlight);
+        }
+        let protected_xml = app.document.xml.clone();
+        assert!(app.document.apply_formula(source, "x := 20").is_err());
+        assert!(app.document.update_input(source, Some(20.)).is_err());
+        assert!(app
+            .document
+            .move_regions(&[(id.clone(), 50., 70.)])
+            .is_err());
+        assert!(app
+            .document
+            .delete_regions(std::slice::from_ref(&target))
+            .is_err());
+        assert!(editing::resize_region(&protected_xml, &id, 200., 40.).is_err());
+        assert_eq!(
+            app.replace_visible_text("Опора", "Другое", true).unwrap(),
+            0
+        );
+        assert_eq!(app.document.xml, protected_xml);
+
+        let html = app.document.build_html_report();
+        assert!(html.contains(&format!("href=\"#region-{dest}\"")));
+        assert!(html.contains(&format!("id=\"region-{dest}\"")));
+        let copy = app.document.export().unwrap();
+        let clipboard = editing::copy_regions(&copy, &group.ids).unwrap();
+        let payload = editing::encode_region_clipboard(&clipboard).unwrap();
+        let clipboard = editing::decode_region_clipboard(&payload).unwrap();
+        let (pasted, ids) = editing::paste_regions(&copy, &clipboard, 300., 40.).unwrap();
+        let pasted = Worksheet::load(&pasted, "Буфер".into(), None).unwrap();
+        assert_eq!(
+            pasted.sheet.regions[pasted.by_id(&ids[0]).unwrap()]
+                .visual
+                .properties
+                .link,
+            ids[1]
+        );
+        let item = editing::copy_regions(&copy, std::slice::from_ref(&id)).unwrap();
+        let (one, ids) = editing::paste_regions(&copy, &item, 300., 40.).unwrap();
+        let one = Worksheet::load(&one, "Один регион".into(), None).unwrap();
+        assert!(one.sheet.regions[one.by_id(&ids[0]).unwrap()]
+            .visual
+            .properties
+            .link
+            .is_empty());
+
+        app.undo();
+        assert!(
+            !app.document.sheet.regions[source]
+                .visual
+                .properties
+                .protected
+        );
+        assert_eq!(
+            app.document.sheet.regions[source].visual.properties.link,
+            target
+        );
+        app.document
+            .delete_regions(std::slice::from_ref(&target))
+            .unwrap();
+        assert!(app.document.sheet.regions[app.document.by_id(&id).unwrap()]
+            .visual
+            .properties
+            .link
+            .is_empty());
+        let area_xml =
+            editing::update_area(&app.document.xml, &area, "Опоры & нагрузки", 125., 260.).unwrap();
+        let saved = Worksheet::load(&area_xml, "Область".into(), None).unwrap();
+        assert_eq!(
+            (
+                saved.areas[0].title.as_str(),
+                saved.areas[0].top,
+                saved.areas[0].bottom,
+                saved.areas[0].collapsed
+            ),
+            ("Опоры & нагрузки", 125., 260., true)
+        );
+    }
+
+    #[test]
+    fn restores_embedded_image_dimensions_and_undoes_the_resize() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let image = clipboard_image_spec(arboard::ImageData {
+            width: 3,
+            height: 2,
+            bytes: std::borrow::Cow::Owned(vec![255; 3 * 2 * 4]),
+        })
+        .unwrap();
+        let index = app
+            .document
+            .insert(Pos2::new(20., 40.), editing::NewRegion::Image(&image))
+            .unwrap();
+        let id = app.document.sheet.regions[index].source_id.clone();
+        app.resize_selected_region(&id, vec2(200., 140.));
+        app.restore_image_size(index);
+        assert_eq!(app.document.rects[index].size(), vec2(3., 2.));
+        let copy = app.document.export().unwrap();
+        let src = document_dimensions(&copy);
+        assert_eq!(src, (3., 2.));
+        app.undo();
+        assert_eq!(document_dimensions(&app.document.xml), (200., 140.));
+
+        fn document_dimensions(xml: &str) -> (f32, f32) {
+            let doc = roxmltree::Document::parse(xml).unwrap();
+            let node = doc
+                .descendants()
+                .find(|node| node.has_tag_name("region"))
+                .unwrap();
+            (
+                node.attribute("width").unwrap().parse().unwrap(),
+                node.attribute("height").unwrap().parse().unwrap(),
+            )
+        }
     }
 
     #[test]

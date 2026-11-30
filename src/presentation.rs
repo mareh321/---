@@ -24,6 +24,10 @@ pub struct RegionProperties {
     pub note: String,
     pub background: Option<[u8; 3]>,
     pub border: bool,
+    pub highlight: bool,
+    pub protected: bool,
+    pub link: String,
+    pub metadata: String,
 }
 
 impl RegionProperties {
@@ -36,8 +40,22 @@ impl RegionProperties {
                 .into(),
             background: region.attribute("background-color").and_then(parse_color),
             border: matches!(region.attribute("show-border"), Some("true" | "1")),
+            highlight: matches!(region.attribute("show-highlight"), Some("true" | "1")),
+            protected: region_is_protected(region),
+            link: region
+                .attribute((LIST_NS, "region-link"))
+                .unwrap_or_default()
+                .into(),
+            metadata: region
+                .attribute((LIST_NS, "region-metadata"))
+                .unwrap_or_default()
+                .into(),
         }
     }
+}
+
+pub(crate) fn region_is_protected(region: Xml<'_, '_>) -> bool {
+    matches!(region.attribute("is-protected"), Some("true" | "1"))
 }
 
 fn parse_color(value: &str) -> Option<[u8; 3]> {
@@ -62,6 +80,11 @@ pub(crate) fn region_color_hex([red, green, blue]: [u8; 3]) -> String {
 
 impl RegionVisual {
     pub fn new(region: Xml<'_, '_>) -> Self {
+        let minimum = if elements(region).any(|node| kind(node) == "image") {
+            1.
+        } else {
+            8.
+        };
         let number = |name, fallback: f32| {
             region
                 .attribute(name)
@@ -72,8 +95,8 @@ impl RegionVisual {
         Self {
             left: number("left", 0.),
             top: number("top", 0.),
-            width: number("width", 220.).max(8.),
-            height: number("height", 26.).max(8.),
+            width: number("width", 220.).max(minimum),
+            height: number("height", 26.).max(minimum),
             properties: RegionProperties::read(region),
             ..Self::default()
         }

@@ -703,6 +703,14 @@ pub fn render_html_report_full(
 ) -> String {
     let pages = compute_pages(sheet, settings.page_height);
     let total_pages = pages.len();
+    let mut anchors = HashMap::new();
+    for &idx in pages.iter().flat_map(|page| &page.region_indices) {
+        let id = sheet.regions[idx].source_id.as_str();
+        anchors
+            .entry(id)
+            .and_modify(|index| *index = None)
+            .or_insert(Some(idx));
+    }
     let mut html = String::with_capacity(8192);
     let _ = write!(
         html,
@@ -768,25 +776,37 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
         for &idx in &page.region_indices {
             let region = &sheet.regions[idx];
             let properties = &region.visual.properties;
-            let close_region = if properties.background.is_some() || properties.border {
-                html.push_str(
-                    r#"<div style="display:flow-root;padding:3px;print-color-adjust:exact;"#,
-                );
-                if let Some(color) = properties.background {
-                    let _ = write!(
-                        html,
-                        "background-color:{};",
-                        crate::presentation::region_color_hex(color)
+            let _ = write!(html, "<span id=\"region-{idx}\"></span>");
+            let close_region =
+                if properties.background.is_some() || properties.border || properties.highlight {
+                    html.push_str(
+                        r#"<div style="display:flow-root;padding:3px;print-color-adjust:exact;"#,
                     );
-                }
-                if properties.border {
-                    html.push_str("border:1px solid #162234;");
-                }
-                html.push_str("\">");
-                "</div>"
-            } else {
-                ""
-            };
+                    if let Some(color) = properties.background {
+                        let _ = write!(
+                            html,
+                            "background-color:{};",
+                            crate::presentation::region_color_hex(color)
+                        );
+                    }
+                    if properties.border {
+                        html.push_str("border:1px solid #162234;");
+                    }
+                    if properties.highlight {
+                        html.push_str("outline:2px solid #ce9b21;");
+                    }
+                    html.push_str("\">");
+                    "</div>"
+                } else {
+                    ""
+                };
+            if let Some(target) = anchors.get(properties.link.as_str()).copied().flatten() {
+                let _ = write!(
+                    html,
+                    "<a href=\"#region-{target}\">Перейти к региону #{}</a>",
+                    escape_html(&properties.link)
+                );
+            }
             if let Some(chart) = charts.get(&idx) {
                 let _ = write!(
                     html,
