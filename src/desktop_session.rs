@@ -933,7 +933,7 @@ mod tests {
             .input_overrides()
             .iter()
             .any(|(_, value)| *value == 7.));
-        recovered.recalculate(None);
+        recovered.recalculate(crate::Recalculation::Full);
         assert!(recovered
             .document
             .sheet

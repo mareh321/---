@@ -120,6 +120,15 @@ pub struct Sheet {
     exported_names: HashMap<String, usize>,
     #[cfg(feature = "mcp")]
     redefinitions: Vec<(usize, usize)>,
+    #[cfg(feature = "desktop")]
+    calculation_trace: Option<Vec<CalculationStep>>,
+}
+
+#[cfg(feature = "desktop")]
+pub struct CalculationStep {
+    pub index: usize,
+    pub duration: std::time::Duration,
+    pub failed: bool,
 }
 
 fn is_global_define_region(node: Xml<'_, '_>) -> bool {
@@ -507,6 +516,8 @@ impl Sheet {
             exported_names: HashMap::new(),
             #[cfg(feature = "mcp")]
             redefinitions: Vec::new(),
+            #[cfg(feature = "desktop")]
+            calculation_trace: None,
         };
         let mut names = HashMap::new();
         let is_global: Vec<bool> = ordered
@@ -917,6 +928,27 @@ impl Sheet {
     }
 
     fn evaluate(&mut self, index: usize) -> bool {
+        #[cfg(feature = "desktop")]
+        let started = (self.calculation_trace.is_some() && self.regions[index].has_calculation())
+            .then(std::time::Instant::now);
+        let formula = self.evaluate_region(index);
+        #[cfg(feature = "desktop")]
+        if let (Some(started), Some(trace)) = (started, &mut self.calculation_trace) {
+            let failed = matches!(self.cache[index], Some(Err(_)))
+                || self.regions[index]
+                    .inline_math
+                    .iter()
+                    .any(|entry| matches!(entry.result, Some(Err(_))));
+            trace.push(CalculationStep {
+                index,
+                duration: started.elapsed(),
+                failed,
+            });
+        }
+        formula
+    }
+
+    fn evaluate_region(&mut self, index: usize) -> bool {
         #[cfg(feature = "mcp")]
         for calculation in &mut self.regions[index].inline_math {
             let result = calculation
@@ -937,6 +969,16 @@ impl Sheet {
             return !self.regions[index].disabled;
         }
         false
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn trace_calculation<T>(
+        &mut self,
+        calculate: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Vec<CalculationStep>) {
+        self.calculation_trace = Some(Vec::new());
+        let result = calculate(self);
+        (result, self.calculation_trace.take().unwrap_or_default())
     }
 
     #[cfg(feature = "mcp")]

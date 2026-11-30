@@ -1535,6 +1535,7 @@ enum SheetSearchMode {
     Page(usize),
     CalculationErrors,
     Redefinitions,
+    CalculationTrace,
 }
 
 enum SheetSearchAction {
@@ -1543,6 +1544,19 @@ enum SheetSearchAction {
     ShowDefinition(usize),
     Replace(bool),
     Page(f32),
+}
+
+#[derive(Clone, Copy)]
+enum Recalculation {
+    Region(usize),
+    Pending,
+    Full,
+}
+
+struct CalculationTrace {
+    revision: u64,
+    duration: Duration,
+    steps: Vec<list_rs::sheet::CalculationStep>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1643,6 +1657,9 @@ struct Workbench {
     drag: Option<DragState>,
     resize_drag: Option<ResizeDrag>,
     region_search: Option<RegionSearch>,
+    trace_calculations: bool,
+    calculation_trace: Option<CalculationTrace>,
+    warn_redefinitions: bool,
     jump_page: Option<f32>,
     marquee: Option<MarqueeState>,
     show_palette: bool,
@@ -1718,6 +1735,9 @@ impl Workbench {
             drag: None,
             resize_drag: None,
             region_search: None,
+            trace_calculations: false,
+            calculation_trace: None,
+            warn_redefinitions: true,
             jump_page: None,
             marquee: None,
             show_palette: true,
@@ -2490,6 +2510,58 @@ impl Workbench {
         };
         let response = egui::Modal::new(egui::Id::new("find_region")).show(ctx, |ui| {
             ui.set_width(390.);
+            if matches!(search.mode, SheetSearchMode::CalculationTrace) {
+                ui.heading("Журнал пересчёта");
+                let Some(trace) = self.current_calculation_trace() else {
+                    ui.label("Запустите пересчёт с включённой записью журнала.");
+                    return None;
+                };
+                let total = self
+                    .document
+                    .sheet
+                    .regions
+                    .iter()
+                    .filter(|region| region.has_calculation())
+                    .count();
+                ui.label(format!(
+                    "Обработано {} из {total} регионов · {:.2} мс вместе с графиками",
+                    trace.steps.len(),
+                    trace.duration.as_secs_f64() * 1e3
+                ));
+                let mut selected = None;
+                egui::ScrollArea::vertical().max_height(280.).show_rows(
+                    ui,
+                    24.,
+                    trace.steps.len(),
+                    |ui, rows| {
+                        for row in rows {
+                            let step = &trace.steps[row];
+                            let region = &self.document.sheet.regions[step.index];
+                            let status = if step.failed {
+                                "ошибка"
+                            } else {
+                                "готово"
+                            };
+                            let label = format!(
+                                "#{} · {} · {status} · {:.3} мс",
+                                region.source_id,
+                                region.label,
+                                step.duration.as_secs_f64() * 1e3
+                            );
+                            if region.imported {
+                                ui.label(format!("{label} · подключённый лист"));
+                            } else if ui
+                                .add(egui::Button::new(&label).truncate())
+                                .on_hover_text(&label)
+                                .clicked()
+                            {
+                                selected = Some(step.index);
+                            }
+                        }
+                    },
+                );
+                return selected.map(SheetSearchAction::ShowDefinition);
+            }
             if matches!(search.mode, SheetSearchMode::Redefinitions) {
                 ui.heading("Переопределения");
                 ui.label("Формулы используют определение, доступное в их порядке вычисления.");
@@ -4696,32 +4768,54 @@ impl Workbench {
         true
     }
 
-    fn recalculate(&mut self, region: Option<usize>) {
-        let count = if let Some(index) = region {
-            if self.document.sheet.regions[index].has_calculation() {
-                self.document.sheet.recalculate_from(index)
-            } else {
-                self.document.sheet.incremental();
-                0
+    fn current_calculation_trace(&self) -> Option<&CalculationTrace> {
+        self.calculation_trace
+            .as_ref()
+            .filter(|trace| trace.revision == self.document.recovery_revision)
+    }
+
+    fn recalculate(&mut self, mode: Recalculation) {
+        let started = Instant::now();
+        let calculate = |sheet: &mut Sheet| match mode {
+            Recalculation::Region(index) if sheet.regions[index].has_calculation() => {
+                sheet.recalculate_from(index)
             }
+            Recalculation::Region(_) | Recalculation::Pending => sheet.incremental(),
+            Recalculation::Full => sheet.full(),
+        };
+        let (count, trace) = if self.trace_calculations {
+            let (count, steps) = self.document.sheet.trace_calculation(calculate);
+            (count, Some(steps))
         } else {
-            self.document.sheet.full()
+            (calculate(&mut self.document.sheet), None)
         };
         self.document.refresh_calculation_results();
+        if let Some(steps) = trace {
+            self.calculation_trace = Some(CalculationTrace {
+                revision: self.document.recovery_revision,
+                duration: started.elapsed(),
+                steps,
+            });
+        }
         if let Some(index) = self.selected {
             self.refresh_details(index);
         }
         self.error = None;
-        self.status = match region {
-            Some(index) if count == 0 => format!(
-                "График #{} обновлён",
-                self.document.sheet.regions[index].source_id
-            ),
-            Some(index) => format!(
+        self.status = match mode {
+            Recalculation::Region(index)
+                if !self.document.sheet.regions[index].has_calculation() =>
+            {
+                format!(
+                    "График #{} обновлён",
+                    self.document.sheet.regions[index].source_id
+                )
+            }
+            Recalculation::Region(index) => format!(
                 "Регион #{} пересчитан · вычислений {count}",
                 self.document.sheet.regions[index].source_id
             ),
-            None => format!("Лист пересчитан · формул {count}"),
+            Recalculation::Pending => format!("Очередь пересчитана · регионов {count}"),
+            Recalculation::Full => format!("Лист пересчитан · формул {count}"),
         };
     }
 
@@ -5402,14 +5496,36 @@ impl Workbench {
                             egui::Button::new("Пересчитать регион (F9)"),
                         );
                         if let Some(index) = selected.filter(|_| region.clicked()) {
-                            self.recalculate(Some(index));
+                            self.recalculate(Recalculation::Region(index));
                             ui.close();
                         }
                         if ui
                             .add_enabled(available, egui::Button::new("Пересчитать лист (Ctrl+F9)"))
                             .clicked()
                         {
-                            self.recalculate(None);
+                            self.recalculate(Recalculation::Full);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                available && self.document.calculation_pending(),
+                                egui::Button::new("Пересчитать ожидающие регионы"),
+                            )
+                            .on_hover_text("Обновить очередь вычислений и графики")
+                            .clicked()
+                        {
+                            self.recalculate(Recalculation::Pending);
+                            ui.close();
+                        }
+                        ui.checkbox(&mut self.trace_calculations, "Записывать ход пересчёта");
+                        if ui
+                            .add_enabled(
+                                available && self.current_calculation_trace().is_some(),
+                                egui::Button::new("Журнал пересчёта…"),
+                            )
+                            .clicked()
+                        {
+                            self.open_sheet_search(SheetSearchMode::CalculationTrace);
                             ui.close();
                         }
                         if let Some(index) = self.selected.filter(|_| self.selected_ids.len() == 1)
@@ -5436,6 +5552,7 @@ impl Workbench {
                             self.open_sheet_search(SheetSearchMode::Redefinitions);
                             ui.close();
                         }
+                        ui.checkbox(&mut self.warn_redefinitions, "Предупреждать о переопределениях (Ctrl+Shift+R)");
                         ui.separator();
                         if ui.button("Поиск инструментов (Ctrl+K)").clicked() {
                             self.show_palette = true;
@@ -5477,6 +5594,7 @@ impl Workbench {
         ui.label(format!("Лист {}", env!("CARGO_PKG_VERSION")));
         ui.separator();
         ui.label("Ctrl+K — поиск инструмента");
+        ui.label("Ctrl+R — перечитать лист с диска, F5 — перечитать подключения");
         ui.label("F2 — правка выбранной формулы");
         ui.label("F9 — пересчёт региона, Ctrl+F9 — пересчёт листа");
         ui.label("Tab и Shift+Tab — переход между полями формулы");
@@ -5669,7 +5787,7 @@ impl Workbench {
                     }
                     if button(ui, Icon::Calculate, "Пересчитать лист (Ctrl+F9)", sheet)
                     {
-                        self.recalculate(None);
+                        self.recalculate(Recalculation::Full);
                     }
                     if button(ui, Icon::Reference, "Подключить лист XMCD", sheet) {
                         self.insert_reference_from_picker();
@@ -6256,7 +6374,7 @@ impl Workbench {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(tool_ribbon::SHELL_BG))
             .show(ctx, |ui| {
-                let redefinitions = self.document.sheet.redefinitions().len();
+                let redefinitions = if self.warn_redefinitions { self.document.sheet.redefinitions().len() } else { 0 };
                 if self.document.errors > 0 || self.document.skipped_visual > 0 || redefinitions > 0 {
                     let (banner_bg, banner_border, banner_ink) = if self.document.errors > 0 {
                         (
@@ -8540,8 +8658,12 @@ impl Workbench {
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::N)) {
                 self.request_open(Open::Blank);
             }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::R)) {
-                self.reload_from_disk(ctx);
+            if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(Key::R)) {
+                if ctx.input(|i| i.modifiers.shift) {
+                    self.warn_redefinitions = !self.warn_redefinitions;
+                } else {
+                    self.reload_from_disk(ctx);
+                }
             }
         }
         self.check_external_file_change(ctx);
@@ -8592,10 +8714,10 @@ impl Workbench {
                 && !egui::Popup::is_id_open(ctx, self.sheet_menu_id())
             {
                 if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::F9)) {
-                    self.recalculate(None);
+                    self.recalculate(Recalculation::Full);
                 } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::F9)) {
                     if let Some(index) = self.selected_calculation() {
-                        self.recalculate(Some(index));
+                        self.recalculate(Recalculation::Region(index));
                     }
                 }
             }
@@ -11575,6 +11697,126 @@ mod tests {
     }
 
     #[test]
+    fn calculation_journal_tracks_pending_and_full_runs_in_evaluation_order() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (row, formula) in ["z := 2", "a := 1/z", "a =", "other := 9"]
+            .into_iter()
+            .enumerate()
+        {
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 55. * row as f32),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+        }
+        app.set_automatic_recalculation(false);
+        app.document.update_input(0, Some(0.)).unwrap();
+        let revision = app.document.recovery_revision;
+        app.trace_calculations = true;
+        app.recalculate(Recalculation::Pending);
+        let steps = |app: &Workbench| {
+            app.current_calculation_trace()
+                .unwrap()
+                .steps
+                .iter()
+                .map(|step| (step.index, step.failed))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steps(&app), vec![(0, false), (1, true), (2, true)]);
+        assert_eq!(app.document.sheet.display(3).unwrap(), "9");
+        assert!(!app.document.calculation_pending());
+        app.recalculate(Recalculation::Full);
+        assert_eq!(
+            steps(&app),
+            vec![(0, false), (1, true), (2, true), (3, false)]
+        );
+        assert_eq!(app.document.recovery_revision, revision);
+        app.document.update_input(0, Some(2.)).unwrap();
+        assert!(app.current_calculation_trace().is_none());
+    }
+
+    #[test]
+    fn search_reload_reference_refresh_and_warning_shortcuts_are_distinct() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "list-shortcuts-{}-{}",
+            std::process::id(),
+            app.generation
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let leaf = dir.join("leaf.xmcd");
+        let main = dir.join("main.xmcd");
+        let input_xml = |formula| {
+            editing::insert_region(
+                list_rs::BLANK,
+                25.,
+                35.,
+                editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0
+        };
+        editing::write_copy(&leaf, &input_xml("x := 2")).unwrap();
+        let (xml, _) = editing::insert_region(
+            list_rs::BLANK,
+            25.,
+            35.,
+            editing::NewRegion::Reference("leaf.xmcd"),
+        )
+        .unwrap();
+        let (xml, result_id) =
+            editing::insert_region(&xml, 25., 95., editing::NewRegion::Formula("x =")).unwrap();
+        editing::write_copy(&main, &xml).unwrap();
+        app.replace(Worksheet::from_path(main.clone()).unwrap());
+        let result = app.document.by_id(&result_id).unwrap();
+        assert_eq!(app.document.sheet.display(result).unwrap(), "2");
+        let key = |app: &mut Workbench, key, modifiers| {
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                        modifiers,
+                        events: vec![egui::Event::Key {
+                            key,
+                            physical_key: Some(key),
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        }],
+                        ..Default::default()
+                    },
+                    |ctx| app.update(ctx, &[], false, |_| {}),
+                );
+            }
+        };
+        key(&mut app, Key::K, egui::Modifiers::CTRL);
+        assert!(app.tool_search.is_blocking_sheet(&ctx));
+        key(&mut app, Key::Escape, egui::Modifiers::NONE);
+        key(
+            &mut app,
+            Key::R,
+            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        );
+        assert!(!app.warn_redefinitions);
+        assert!(app.load.is_none());
+        assert!(!app.reload_pending);
+        std::fs::write(&leaf, input_xml("x := 4")).unwrap();
+        key(&mut app, Key::F5, egui::Modifiers::NONE);
+        assert_eq!(app.document.sheet.display(result).unwrap(), "4");
+        assert!(app.status.starts_with("Подключения обновлены"));
+        app.document.unsaved = true;
+        key(&mut app, Key::R, egui::Modifiers::CTRL);
+        assert!(app.reload_pending);
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), xml);
+        std::fs::remove_file(main).unwrap();
+        std::fs::remove_file(leaf).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn definition_warnings_link_regions_without_changing_binding_order() {
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
@@ -11709,7 +11951,7 @@ mod tests {
             );
             assert_eq!(app.selected_calculation(), None);
         }
-        app.recalculate(None);
+        app.recalculate(Recalculation::Full);
         assert_eq!(
             app.document.plots[&first].curves.as_ref().unwrap_err(),
             list_rs::sheet::DISABLED_PLOT
