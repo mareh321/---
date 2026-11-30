@@ -199,13 +199,20 @@ pub fn draw(
     grid: &Calc<SurfaceGrid>,
     spec: &Plot3dSpec,
     selected: bool,
+    background: Option<Color32>,
 ) {
     let border = if selected {
         Stroke::new(1.5_f32, Color32::from_rgb(0, 104, 97))
     } else {
         Stroke::new(1.0_f32, Color32::from_rgb(218, 228, 232))
     };
-    painter.rect(rect, 7., Color32::WHITE, border, StrokeKind::Inside);
+    painter.rect(
+        rect,
+        7.,
+        background.unwrap_or(Color32::WHITE),
+        border,
+        StrokeKind::Inside,
+    );
 
     let clip = painter.with_clip_rect(rect.shrink(2.));
     let ink = Color32::from_rgb(26, 42, 54);

@@ -1,4 +1,4 @@
-use crate::editing::{region_text_format, text_heading, FormulaSource, TextFormat};
+use crate::editing::{region_text_format, text_heading, FormulaSource, TextFormat, LIST_NS};
 use crate::parse::{elements, eval_operand, kind, named, Xml, ML};
 
 #[derive(Default)]
@@ -15,6 +15,49 @@ pub struct RegionVisual {
     pub graphical: bool,
     pub function: bool,
     pub editor: Option<FormulaSource>,
+    pub properties: RegionProperties,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegionProperties {
+    pub tag: String,
+    pub note: String,
+    pub background: Option<[u8; 3]>,
+    pub border: bool,
+}
+
+impl RegionProperties {
+    pub(crate) fn read(region: Xml<'_, '_>) -> Self {
+        Self {
+            tag: region.attribute("tag").unwrap_or_default().into(),
+            note: region
+                .attribute((LIST_NS, "region-note"))
+                .unwrap_or_default()
+                .into(),
+            background: region.attribute("background-color").and_then(parse_color),
+            border: matches!(region.attribute("show-border"), Some("true" | "1")),
+        }
+    }
+}
+
+fn parse_color(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => Some(std::array::from_fn(|i| {
+            u8::from_str_radix(&hex[i..i + 1], 16).unwrap() * 17
+        })),
+        6 => Some(std::array::from_fn(|i| {
+            u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()
+        })),
+        _ => None,
+    }
+}
+
+pub(crate) fn region_color_hex([red, green, blue]: [u8; 3]) -> String {
+    format!("#{red:02x}{green:02x}{blue:02x}")
 }
 
 impl RegionVisual {
@@ -31,6 +74,7 @@ impl RegionVisual {
             top: number("top", 0.),
             width: number("width", 220.).max(8.),
             height: number("height", 26.).max(8.),
+            properties: RegionProperties::read(region),
             ..Self::default()
         }
     }

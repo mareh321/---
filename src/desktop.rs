@@ -17,7 +17,7 @@ use list_rs::{
     math_editor::{parse_source_to_slot, Cursor, MathEditor},
     number, read_xml, report,
     rich_text::{ParagraphFormat, ParagraphList, RichText as StyledText, TextRun, WebLink},
-    sheet::Sheet,
+    sheet::{RegionProperties, Sheet},
     Calc,
 };
 use std::collections::HashMap;
@@ -1393,6 +1393,12 @@ struct AnimationState {
     error: Option<String>,
 }
 
+struct RegionPropertiesDialog {
+    id: String,
+    draft: RegionProperties,
+    error: Option<String>,
+}
+
 struct Workbench {
     document: Worksheet,
     load: Option<mpsc::Receiver<Calc<Worksheet>>>,
@@ -1439,6 +1445,7 @@ struct Workbench {
     chart_trace: Option<ChartTrace>,
     chart_zoom: Option<ChartZoom>,
     area_dialog: Option<AreaDialog>,
+    region_properties: Option<RegionPropertiesDialog>,
     textures: HashMap<String, Option<egui::TextureHandle>>,
     auto_reload: bool,
     file_stamp: Option<(SystemTime, u64)>,
@@ -1509,6 +1516,7 @@ impl Workbench {
             chart_trace: None,
             chart_zoom: None,
             area_dialog: None,
+            region_properties: None,
             textures: HashMap::new(),
             auto_reload: true,
             file_stamp,
@@ -1582,6 +1590,7 @@ impl Workbench {
         self.chart_trace = None;
         self.chart_zoom = None;
         self.area_dialog = None;
+        self.region_properties = None;
         self.textures.clear();
         self.caret = None;
         self.insertion = None;
@@ -2163,6 +2172,7 @@ impl Workbench {
                 } else {
                     query.is_empty()
                         || region.label.to_lowercase().contains(&query)
+                        || region.visual.properties.tag.to_lowercase().contains(&query)
                         || region.visual.formula.to_lowercase().contains(&query)
                         || region
                             .text
@@ -2265,7 +2275,7 @@ impl Workbench {
                     .hint_text(if replacing {
                         "Текст с учётом регистра"
                     } else {
-                        "Формула, текст или #ID региона"
+                        "Формула, текст, тег или #ID"
                     })
                     .desired_width(f32::INFINITY),
             );
@@ -5886,6 +5896,16 @@ impl Workbench {
             return;
         };
         let group = self.is_selected_index(index) && self.selected_ids.len() > 1;
+        if !group && ui.button("Свойства региона…").clicked() {
+            let region = &self.document.sheet.regions[index];
+            self.region_properties = Some(RegionPropertiesDialog {
+                id: region.source_id.clone(),
+                draft: region.visual.properties.clone(),
+                error: None,
+            });
+            ui.close();
+            return;
+        }
         if group {
             ui.menu_button("Выровнять", |ui| {
                 if ui.button("По верхнему краю").clicked() {
@@ -5967,6 +5987,67 @@ impl Workbench {
         if !self.is_selected_index(index) {
             self.select(index);
         }
+    }
+
+    fn apply_region_properties(&mut self, id: &str, properties: &RegionProperties) -> Calc<()> {
+        let xml = editing::set_region_properties(&self.document.xml, id, properties)?;
+        if xml != self.document.xml {
+            let before = self.document.snapshot();
+            self.document = self.document.rebuild(&xml, None)?;
+            self.record_undo(before);
+            self.sync_selection_from_ids();
+            self.status = "Свойства региона обновлены".into();
+            self.error = None;
+        }
+        Ok(())
+    }
+
+    fn region_properties_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.region_properties.take() else {
+            return;
+        };
+        let response = egui::Modal::new(egui::Id::new("region_properties")).show(ctx, |ui| {
+            ui.set_width(340.);
+            ui.heading(format!("Свойства региона #{}", dialog.id));
+            ui.label("Тег");
+            ui.add(TextEdit::singleline(&mut dialog.draft.tag).desired_width(f32::INFINITY));
+            ui.label("Примечание");
+            ui.add(
+                TextEdit::multiline(&mut dialog.draft.note)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                let mut custom = dialog.draft.background.is_some();
+                if ui.checkbox(&mut custom, "Цвет фона").changed() {
+                    dialog.draft.background = custom.then_some([255, 248, 214]);
+                }
+                if let Some(color) = &mut dialog.draft.background {
+                    ui.color_edit_button_srgb(color);
+                }
+            });
+            ui.checkbox(&mut dialog.draft.border, "Показывать границу");
+            if let Some(error) = &dialog.error {
+                ui.label(RichText::new(error).color(ERROR_DARK));
+            }
+            ui.horizontal(|ui| {
+                (
+                    ui.button("Применить").clicked(),
+                    ui.button("Отмена").clicked(),
+                )
+            })
+            .inner
+        });
+        if response.inner.1 || response.should_close() {
+            return;
+        }
+        if response.inner.0 {
+            match self.apply_region_properties(&dialog.id, &dialog.draft) {
+                Ok(()) => return,
+                Err(error) => dialog.error = Some(error),
+            }
+        }
+        self.region_properties = Some(dialog);
     }
 
     fn paper(&mut self, ui: &mut egui::Ui, zoom: f32, viewport: egui::Vec2) {
@@ -6154,11 +6235,22 @@ impl Workbench {
             }
             let region = &self.document.sheet.regions[index];
             let selected = self.is_selected_index(index);
-            if self.show_regions {
+            let properties = &region.visual.properties;
+            let background = properties
+                .background
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b));
+            if let Some(color) = background {
+                ui.painter().rect_filled(rect, 2., color);
+            }
+            if self.show_regions || properties.border {
                 ui.painter().rect_stroke(
-                    rect.expand(1.),
+                    rect.expand(if properties.border { 2. } else { 1. }),
                     2.,
-                    Stroke::new(0.8_f32, Color32::from_rgb(196, 210, 218)),
+                    if properties.border {
+                        Stroke::new(1.0_f32, INK)
+                    } else {
+                        Stroke::new(0.8_f32, Color32::from_rgb(196, 210, 218))
+                    },
                     StrokeKind::Inside,
                 );
             }
@@ -6193,6 +6285,7 @@ impl Workbench {
                     response.hover_pos(),
                     selected,
                     mode,
+                    background,
                 );
                 if let (Some(trace), Some(sample)) = (trace, rendered.sample) {
                     trace.sample = Some(sample);
@@ -6244,7 +6337,14 @@ impl Workbench {
                     }
                 }
                 if let Some(plot3d) = self.document.plots3d.get(&index) {
-                    plot3d_view::draw(ui.painter(), rect, &plot3d.grid, &plot3d.spec, selected);
+                    plot3d_view::draw(
+                        ui.painter(),
+                        rect,
+                        &plot3d.grid,
+                        &plot3d.spec,
+                        selected,
+                        background,
+                    );
                 }
                 if response.double_clicked() {
                     edit_region = Some((index, 3));
@@ -6270,8 +6370,13 @@ impl Workbench {
                 } else {
                     Stroke::new(1.0_f32, LINE)
                 };
-                ui.painter()
-                    .rect(rect, 5., PAPER, border, StrokeKind::Inside);
+                ui.painter().rect(
+                    rect,
+                    5.,
+                    background.unwrap_or(PAPER),
+                    border,
+                    StrokeKind::Inside,
+                );
                 let rid = self.document.sheet.regions[index].source_id.clone();
                 if let Some(tex_id) = self.ensure_image_texture(ui.ctx(), &rid, &img_spec) {
                     ui.painter().image(
@@ -6357,7 +6462,15 @@ impl Workbench {
                         .unwrap_or_else(|| "—".into());
                     let unit = region.visual.input_unit.as_deref().unwrap_or_default();
                     let caption = format!("{} := {value} {unit}", region.label);
-                    ui.painter().rect_filled(chip, 5., PALE);
+                    ui.painter().rect_filled(
+                        chip,
+                        5.,
+                        if selected {
+                            PALE
+                        } else {
+                            background.unwrap_or(PALE)
+                        },
+                    );
                     if selected {
                         ui.painter().rect_stroke(
                             chip,
@@ -7506,6 +7619,7 @@ impl eframe::App for Workbench {
             && self.region_search.is_none()
             && self.page_dialog.is_none()
             && self.area_dialog.is_none()
+            && self.region_properties.is_none()
             && self.load.is_none();
         if no_modal {
             if let Some(mode) = ctx.input(|i| {
@@ -7618,6 +7732,7 @@ impl eframe::App for Workbench {
             self.page_setup_dialog(ctx);
             self.insert_dialog(ctx);
             self.area_setup_dialog(ctx);
+            self.region_properties_dialog(ctx);
             self.animation_window(ctx);
         }
     }
@@ -8631,6 +8746,118 @@ mod tests {
         app.redo();
         let idx_b = app.document.by_id(&id_b).unwrap();
         assert!(app.document.sheet.display(idx_b).is_err());
+    }
+
+    #[test]
+    fn single_region_properties_survive_xmcd_clipboard_and_undo() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let index = app
+            .document
+            .insert(Pos2::new(45., 60.), editing::NewRegion::Formula("x := 10"))
+            .unwrap();
+        let id = app.document.sheet.regions[index].source_id.clone();
+        app.select(index);
+        let mut time = 0.;
+        let mut tick = |app: &mut Workbench, events| {
+            time += 0.35;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(880., 600.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.workspace(ctx);
+                    app.region_properties_dialog(ctx);
+                },
+            )
+        };
+        let mut click = |app: &mut Workbench, pos, button| {
+            tick(app, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                tick(
+                    app,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            tick(app, vec![])
+        };
+        let find = |frame: &egui::FullOutput, label: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {label}"))
+        };
+        let pos = app.document.rects[index].left_top() * NORMAL_ZOOM + vec2(3., 3.);
+        let menu = click(&mut app, pos, egui::PointerButton::Secondary);
+        let modal = click(
+            &mut app,
+            find(&menu, "Свойства региона…"),
+            egui::PointerButton::Primary,
+        );
+        let properties = RegionProperties {
+            tag: "Опора <A> \"β\"".into(),
+            note: "Расчёт & чертёж\nСтрока 2".into(),
+            background: Some([242, 218, 111]),
+            border: true,
+        };
+        app.region_properties.as_mut().unwrap().draft = properties.clone();
+        let sheet = click(
+            &mut app,
+            find(&modal, "Применить"),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.region_properties.is_none());
+        assert!(sheet.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(242, 218, 111))));
+        assert_eq!(app.region_search_results("ОПОРА"), vec![index]);
+        let xml = app.document.export().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "list-region-properties-{}.xmcd",
+            std::process::id()
+        ));
+        editing::write_copy(&path, &xml).unwrap();
+        let reopened = Worksheet::from_path(path.clone());
+        std::fs::remove_file(path).unwrap();
+        let reopened = reopened.unwrap();
+        assert_eq!(reopened.sheet.regions[index].visual.properties, properties);
+        let html = reopened.build_html_report();
+        assert!(html.contains("background-color:#f2da6f;border:1px solid"));
+        assert!(!html.contains("Расчёт &amp; чертёж"));
+        let items = editing::copy_regions(&xml, &[id]).unwrap();
+        let (pasted, _) = editing::paste_regions(list_rs::BLANK, &items, 20., 30.).unwrap();
+        assert_eq!(
+            Worksheet::load(&pasted, "Буфер".into(), None)
+                .unwrap()
+                .sheet
+                .regions[0]
+                .visual
+                .properties,
+            properties
+        );
+        app.undo();
+        assert_eq!(
+            app.document.sheet.regions[index].visual.properties,
+            RegionProperties::default()
+        );
+        app.redo();
+        assert_eq!(
+            app.document.sheet.regions[index].visual.properties,
+            properties
+        );
     }
 
     #[test]

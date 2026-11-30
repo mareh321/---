@@ -767,12 +767,33 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
         );
         for &idx in &page.region_indices {
             let region = &sheet.regions[idx];
+            let properties = &region.visual.properties;
+            let close_region = if properties.background.is_some() || properties.border {
+                html.push_str(
+                    r#"<div style="display:flow-root;padding:3px;print-color-adjust:exact;"#,
+                );
+                if let Some(color) = properties.background {
+                    let _ = write!(
+                        html,
+                        "background-color:{};",
+                        crate::presentation::region_color_hex(color)
+                    );
+                }
+                if properties.border {
+                    html.push_str("border:1px solid #162234;");
+                }
+                html.push_str("\">");
+                "</div>"
+            } else {
+                ""
+            };
             if let Some(chart) = charts.get(&idx) {
                 let _ = write!(
                     html,
                     "<div class=\"chart-wrap\">{}</div>",
                     render_chart_svg(chart)
                 );
+                html.push_str(close_region);
                 continue;
             }
             if let Some(plot3d) = plots3d.get(&idx) {
@@ -781,6 +802,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                     "<div class=\"chart-wrap\">{}</div>",
                     render_plot3d_svg(plot3d)
                 );
+                html.push_str(close_region);
                 continue;
             }
             if let Some(img) = images.get(&idx) {
@@ -791,6 +813,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                     img.data_base64,
                     escape_html(&img.name)
                 );
+                html.push_str(close_region);
                 continue;
             }
             if let Some(text) = &region.text {
@@ -918,6 +941,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                         }
                     }
                 }
+                html.push_str(close_region);
                 continue;
             }
             let formula = escape_html(&region.visual.formula);
@@ -947,6 +971,7 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                     );
                 }
             }
+            html.push_str(close_region);
         }
         let page_num = if settings.show_page_numbers {
             format!("Стр. {} из {total_pages}", page.number)

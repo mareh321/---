@@ -924,6 +924,7 @@ pub fn draw(
     hover: Option<Pos2>,
     selected: bool,
     trace_mode: TraceMode,
+    background: Option<Color32>,
 ) -> ChartRender {
     let line = Color32::from_rgb(218, 228, 232);
     let ink = Color32::from_rgb(47, 70, 81);
@@ -931,7 +932,7 @@ pub fn draw(
     painter.rect(
         rect,
         7.,
-        Color32::WHITE,
+        background.unwrap_or(Color32::WHITE),
         Stroke::new(1_f32, if selected { COLORS[0] } else { line }),
         StrokeKind::Inside,
     );
@@ -1483,6 +1484,7 @@ mod tests {
                 None,
                 false,
                 TraceMode::Hover,
+                None,
             );
         });
         let grid = Rect::from_min_max(egui::pos2(56., 32.), egui::pos2(385., 267.));
@@ -1550,6 +1552,7 @@ mod tests {
                 Some(center),
                 false,
                 TraceMode::Data,
+                None,
             )
             .sample
             .unwrap();
@@ -1565,6 +1568,7 @@ mod tests {
                 Some(Pos2::new(56. + (385. - 56.) / 4., center.y)),
                 false,
                 TraceMode::Cursor,
+                None,
             )
             .sample
             .unwrap();
@@ -1580,7 +1584,8 @@ mod tests {
                 viewport,
                 Some(Pos2::new(20., center.y)),
                 false,
-                TraceMode::Data
+                TraceMode::Data,
+                None,
             )
             .sample
             .is_none());
@@ -1616,6 +1621,7 @@ mod tests {
                     None,
                     false,
                     TraceMode::Hover,
+                    None,
                 )
                 .transform
                 .unwrap()
@@ -1676,6 +1682,7 @@ mod tests {
                     hover,
                     false,
                     TraceMode::Cursor,
+                    None,
                 )
             };
             let base = render(Viewport::default(), None).transform.unwrap();
@@ -1717,6 +1724,7 @@ mod tests {
                         None,
                         false,
                         TraceMode::Hover,
+                        None,
                     )
                     .transform
                     .unwrap()
@@ -1832,7 +1840,7 @@ mod tests {
             let painter = ctx.layer_painter(egui::LayerId::background());
             let render = |options, viewport, hover, mode, polar| {
                 draw(
-                    &painter, rect, &curves, options, polar, viewport, hover, false, mode,
+                    &painter, rect, &curves, options, polar, viewport, hover, false, mode, None,
                 )
             };
             let base = render(&options, Viewport::default(), None, TraceMode::Data, false)

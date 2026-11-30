@@ -1,7 +1,7 @@
 use crate::eval::{ConstraintKind, Datum, Expr, SolveBlockExpr, SolveMode};
 use crate::parse::{self, elements, identifier, kind, named, Compiler, Xml, ML};
 #[cfg(feature = "mcp")]
-pub use crate::presentation::RegionVisual;
+pub use crate::presentation::{RegionProperties, RegionVisual};
 use crate::value::{Calc, Value};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;

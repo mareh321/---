@@ -2961,6 +2961,10 @@ fn find_open_tag_end(xml_fragment: &str) -> Option<usize> {
 }
 
 fn set_xml_attr(open_tag: &str, attr: &str, value: &str) -> String {
+    let value = escape(value)
+        .replace('\t', "&#9;")
+        .replace('\r', "&#13;")
+        .replace('\n', "&#10;");
     let bytes = open_tag.as_bytes();
     let mut i = 0;
     // Skip "<tagName"
@@ -3011,7 +3015,11 @@ fn set_xml_attr(open_tag: &str, attr: &str, value: &str) -> String {
         if name == attr {
             let mut out = String::with_capacity(open_tag.len() + value.len());
             out.push_str(&open_tag[..val_start]);
-            out.push_str(&escape(value));
+            if q == b'\'' {
+                out.push_str(&value.replace('\'', "&apos;"));
+            } else {
+                out.push_str(&value);
+            }
             out.push_str(&open_tag[val_end..]);
             return out;
         }
@@ -3028,10 +3036,87 @@ fn set_xml_attr(open_tag: &str, attr: &str, value: &str) -> String {
     out.push(' ');
     out.push_str(attr);
     out.push_str("=\"");
-    out.push_str(&escape(value));
+    out.push_str(&value);
     out.push('"');
     out.push_str(&open_tag[insert_at..]);
     out
+}
+
+pub fn set_region_properties(
+    xml: &str,
+    id: &str,
+    properties: &crate::presentation::RegionProperties,
+) -> Calc<String> {
+    use crate::presentation::{region_color_hex, RegionProperties};
+    let doc = document(xml)?;
+    let mut matches = elements(doc.root_element())
+        .find(|&node| named(node, WS, "regions"))
+        .into_iter()
+        .flat_map(elements)
+        .filter(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(id));
+    let region = matches.next().ok_or("не найден регион на листе")?;
+    if matches.next().is_some() {
+        return Err(format!("Номер региона {id} встречается несколько раз"));
+    }
+    let previous = RegionProperties::read(region);
+    if previous == *properties {
+        return Ok(xml.to_owned());
+    }
+    let valid_xml = |text: &str| {
+        !text.chars().any(|c| {
+            (c < ' ' && !matches!(c, '\t' | '\r' | '\n')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+        })
+    };
+    let start = region.range().start;
+    let end = start + find_open_tag_end(&xml[region.range()]).ok_or("неверный тег региона")?;
+    let mut opening = xml[start..end].to_owned();
+    if properties.tag != previous.tag {
+        if properties.tag.chars().count() > 120
+            || properties.tag.contains(char::is_control)
+            || !valid_xml(&properties.tag)
+        {
+            return Err("Тег должен содержать до 120 символов без управляющих знаков".into());
+        }
+        opening = set_xml_attr(&opening, "tag", &properties.tag);
+    }
+    if properties.background != previous.background {
+        let color = properties
+            .background
+            .map_or_else(|| "inherit".into(), region_color_hex);
+        opening = set_xml_attr(&opening, "background-color", &color);
+    }
+    if properties.border != previous.border {
+        opening = set_xml_attr(
+            &opening,
+            "show-border",
+            if properties.border { "true" } else { "false" },
+        );
+    }
+    if properties.note != previous.note {
+        if properties.note.chars().count() > 2_000 || !valid_xml(&properties.note) {
+            return Err("Примечание должно содержать до 2000 символов допустимого текста".into());
+        }
+        let attribute = if let Some(note) = region.attribute_node((LIST_NS, "region-note")) {
+            xml[note.range_qname()].to_owned()
+        } else {
+            let prefix = region
+                .namespaces()
+                .find(|ns| ns.uri() == LIST_NS && ns.name().is_some())
+                .and_then(|ns| ns.name())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    let prefix = (1..)
+                        .map(|n| format!("list{n}"))
+                        .find(|prefix| region.lookup_namespace_uri(Some(prefix)).is_none())
+                        .unwrap();
+                    opening = set_xml_attr(&opening, &format!("xmlns:{prefix}"), LIST_NS);
+                    prefix
+                });
+            format!("{prefix}:region-note")
+        };
+        opening = set_xml_attr(&opening, &attribute, &properties.note);
+    }
+    patch(xml, vec![(start..end, opening)])
 }
 
 fn rewrite_region_open_tag(
@@ -4464,6 +4549,42 @@ mod tests {
             ..TextFormat::for_heading(0)
         };
         assert!(format_text_region(&xml, &id, format).is_err());
+    }
+
+    #[test]
+    fn updates_native_region_attributes_and_preserves_the_existing_note_namespace() {
+        use crate::presentation::RegionProperties;
+
+        let (xml, id) = insert_region(crate::BLANK, 12., 25., NewRegion::Text("Данные")).unwrap();
+        let xml = xml.replacen(
+            &format!(r#"region-id="{id}""#),
+            &format!(
+                r#"region-id="{id}" tag='До' background-color='#abc' show-border='1' xmlns:other="{LIST_NS}" other:region-note='до' custom='сохранить'"#
+            ),
+            1,
+        );
+        let get_properties = |xml: &str| {
+            let doc = document(xml).unwrap();
+            let region = doc
+                .descendants()
+                .find(|node| node.attribute("region-id") == Some(id.as_str()))
+                .unwrap();
+            RegionProperties::read(region)
+        };
+        let before = get_properties(&xml);
+        assert_eq!(before.background, Some([0xaa, 0xbb, 0xcc]));
+        assert!(before.border);
+        assert_eq!(set_region_properties(&xml, &id, &before).unwrap(), xml);
+        let after = RegionProperties {
+            tag: "L' & R".into(),
+            note: "первый\nвторой".into(),
+            ..before
+        };
+        let updated = set_region_properties(&xml, &id, &after).unwrap();
+        assert_eq!(get_properties(&updated), after);
+        assert!(updated.contains("other:region-note='первый&#10;второй'"));
+        assert!(updated.contains("custom='сохранить'"));
+        assert!(updated.contains("background-color='#abc' show-border='1'"));
     }
 
     #[test]
