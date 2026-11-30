@@ -918,8 +918,36 @@ impl Worksheet {
             None => xml,
         };
         let candidate = self.rebuild(&xml, Some(index))?;
-        candidate.sheet.display(index)?;
+        if !candidate.sheet.regions[index].calculation_disabled() {
+            candidate.sheet.display(index)?;
+        }
         *self = candidate;
+        Ok(())
+    }
+
+    fn set_formula_calculation_disabled(&mut self, index: usize, disabled: bool) -> Calc<()> {
+        self.require_region_edit(index)?;
+        let region = &self.sheet.regions[index];
+        if region.calculation_disabled() == disabled {
+            return Ok(());
+        }
+        let xml = if self.sheet.edited(index) {
+            let range = region
+                .visual
+                .editor
+                .as_ref()
+                .and_then(|edit| edit.input_number.clone())
+                .ok_or("в исходной формуле не найдено число для записи")?;
+            let value = self
+                .sheet
+                .input_value(index)
+                .ok_or("не удалось прочитать изменённый вход")?;
+            editing::patch(&self.xml, vec![(range, editing::literal(value))])?
+        } else {
+            self.xml.clone()
+        };
+        let xml = editing::set_formula_calculation_disabled(&xml, &region.source_id, disabled)?;
+        *self = self.rebuild(&xml, Some(index))?;
         Ok(())
     }
 
@@ -2358,7 +2386,9 @@ impl Workbench {
                     .iter()
                     .enumerate()
                     .filter(|(index, region)| {
-                        !region.imported && sheet.calculation_error(*index).is_some()
+                        !region.imported
+                            && !region.calculation_disabled()
+                            && sheet.calculation_error(*index).is_some()
                     })
                     .map(|(index, _)| index)
                     .collect();
@@ -2575,6 +2605,8 @@ impl Workbench {
                 .unwrap_or_else(|error| error.clone())
         } else if let Some(text) = &region.text {
             text.clone()
+        } else if region.calculation_disabled() {
+            "Вычисление отключено".into()
         } else if region.visual.function {
             String::new()
         } else {
@@ -4398,6 +4430,53 @@ impl Workbench {
         })
     }
 
+    fn formula_calculation_toggle(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        available: bool,
+    ) -> bool {
+        let region = &self.document.sheet.regions[index];
+        if !region.has_formula() {
+            return false;
+        }
+        let disabled = !region.calculation_disabled();
+        let label = if disabled {
+            "Отключить вычисление формулы"
+        } else {
+            "Включить вычисление формулы"
+        };
+        if !ui
+            .add_enabled(
+                available && !region.visual.properties.protected,
+                egui::Button::new(label),
+            )
+            .on_disabled_hover_text("Завершите текущую правку и проверьте защиту региона")
+            .clicked()
+        {
+            return false;
+        }
+        let before = self.document.snapshot();
+        match self
+            .document
+            .set_formula_calculation_disabled(index, disabled)
+        {
+            Ok(()) => {
+                self.record_undo(before);
+                self.sync_selection_from_ids();
+                self.error = None;
+                self.status = if disabled {
+                    "Вычисление формулы отключено".into()
+                } else {
+                    "Вычисление формулы включено".into()
+                };
+            }
+            Err(error) => self.error = Some(error),
+        }
+        ui.close();
+        true
+    }
+
     fn recalculate(&mut self, region: Option<usize>) {
         let count = if let Some(index) = region {
             self.document.sheet.recalculate_from(index)
@@ -5100,6 +5179,10 @@ impl Workbench {
                         {
                             self.recalculate(None);
                             ui.close();
+                        }
+                        if let Some(index) = self.selected.filter(|_| self.selected_ids.len() == 1)
+                        {
+                            self.formula_calculation_toggle(ui, index, available);
                         }
                         if ui
                             .add_enabled(
@@ -6265,6 +6348,11 @@ impl Workbench {
             return;
         };
         let group = self.is_selected_index(index) && self.selected_ids.len() > 1;
+        if !group
+            && self.formula_calculation_toggle(ui, index, self.sheet_commands_available(ui.ctx()))
+        {
+            return;
+        }
         let label = if group {
             "Свойства регионов…"
         } else {
@@ -7319,6 +7407,7 @@ impl Workbench {
                 .sheet
                 .display_with_precision(index, self.document.precision);
             let (suffix, color) = match &result {
+                Err(_) if region.calculation_disabled() => ("  · отключено".into(), MUTED),
                 Ok(_) if region.visual.function => (String::new(), ACCENT),
                 Ok(v) if formula.ends_with('→') => (format!("  {v}"), ACCENT),
                 Ok(v) => (format!("  =  {v}"), ACCENT),
@@ -11209,6 +11298,106 @@ mod tests {
         let _ = tick(&mut app, vec![f2(false)]);
         let _ = tick(&mut app, vec![f2(true)]);
         assert!(app.insertion.is_none());
+    }
+
+    #[test]
+    fn disabling_a_formula_preserves_input_overrides_and_round_trips() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let input = app
+            .document
+            .insert(Pos2::new(45., 60.), editing::NewRegion::Formula("x := 2"))
+            .unwrap();
+        let output = app
+            .document
+            .insert(Pos2::new(45., 120.), editing::NewRegion::Formula("x^2 ="))
+            .unwrap();
+        app.document.update_input(input, Some(3.)).unwrap();
+        app.select(input);
+        assert_eq!(app.document.sheet.display(output).unwrap(), "9");
+        let region_id = app.document.sheet.regions[input].source_id.clone();
+        let menu = SheetMenu {
+            anchor: Pos2::ZERO,
+            at: Pos2::ZERO,
+            region_id: Some(region_id.clone()),
+        };
+        let tick = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.sheet_menu_items(ui, &menu));
+                },
+            )
+        };
+        for label in [
+            "Отключить вычисление формулы",
+            "Включить вычисление формулы",
+        ] {
+            let frame = tick(&mut app, Vec::new());
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.rect.center() + text.pos.to_vec2())
+                    }
+                    _ => None,
+                })
+                .expect("calculation toggle must be visible");
+            for pressed in [true, false] {
+                let _ = tick(
+                    &mut app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            if app.document.sheet.regions[input].calculation_disabled() {
+                assert_eq!(app.document.errors, 1);
+                assert_eq!(app.selected_calculation(), None);
+                assert_eq!(
+                    app.document.sheet.calculation_error_origin(output),
+                    Some((input, "вычисление отключено"))
+                );
+                let dir = std::env::temp_dir();
+                let path = dir.join(format!(
+                    "list-disabled-{}-{}.xmcd",
+                    std::process::id(),
+                    app.generation
+                ));
+                editing::write_copy(&path, &app.document.export().unwrap()).unwrap();
+                let mut reopened = Worksheet::from_path(path.clone()).unwrap();
+                std::fs::remove_file(path).unwrap();
+                let input = reopened.by_id(&region_id).unwrap();
+                assert!(reopened.sheet.regions[input].calculation_disabled());
+                reopened
+                    .set_formula_calculation_disabled(input, false)
+                    .unwrap();
+                assert_eq!(reopened.sheet.input_value(input), Some(3.));
+                assert_eq!(reopened.sheet.display(output).unwrap(), "9");
+            }
+        }
+        assert!(!app.document.sheet.regions[input].calculation_disabled());
+        assert_eq!(app.document.sheet.display(output).unwrap(), "9");
+        app.undo();
+        assert!(app.document.sheet.regions[input].calculation_disabled());
+        app.undo();
+        assert!(app.document.sheet.edited(input));
+        assert_eq!(app.document.sheet.display(output).unwrap(), "9");
+        app.redo();
+        assert!(app.document.sheet.regions[input].calculation_disabled());
+        app.redo();
+        assert_eq!(app.document.sheet.display(output).unwrap(), "9");
     }
 
     #[test]

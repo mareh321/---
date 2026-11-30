@@ -966,6 +966,12 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
             }
             let formula = escape_html(&region.visual.formula);
             match sheet.display_with_precision(idx, precision) {
+                Err(_) if region.calculation_disabled() => {
+                    let _ = write!(
+                        html,
+                        "<div class=\"formula\">{formula} · вычисление отключено</div>"
+                    );
+                }
                 Ok(_) if region.visual.function => {
                     let _ = write!(html, "<div class=\"formula\">{formula}</div>");
                 }

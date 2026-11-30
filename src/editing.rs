@@ -3144,6 +3144,33 @@ fn require_unprotected(region: Xml<'_, '_>) -> Calc<()> {
     Ok(())
 }
 
+pub fn set_formula_calculation_disabled(xml: &str, id: &str, disabled: bool) -> Calc<String> {
+    let doc = document(xml)?;
+    let regions = elements(doc.root_element())
+        .find(|&node| named(node, WS, "regions"))
+        .ok_or("лист без блока regions")?;
+    let mut matching = regions
+        .descendants()
+        .filter(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(id));
+    let region = matching
+        .next()
+        .filter(|_| matching.next().is_none())
+        .ok_or_else(|| format!("Регион #{id} отсутствует или его номер неоднозначен"))?;
+    require_unprotected(region)?;
+    let math = elements(region)
+        .find(|&node| named(node, WS, "math"))
+        .ok_or("выберите формулу на листе")?;
+    let (start, end) = region_open_range(xml, math)?;
+    let value = if disabled { "true" } else { "false" };
+    patch(
+        xml,
+        vec![(
+            start..end,
+            set_xml_attr(&xml[start..end], "disable-calc", value),
+        )],
+    )
+}
+
 fn set_region_extension(
     xml: &str,
     region: Xml<'_, '_>,

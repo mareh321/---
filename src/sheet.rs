@@ -8,12 +8,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const WS: &str = "http://schemas.mathsoft.com/worksheet30";
+const DISABLED_CALCULATION: &str = "вычисление отключено";
 
 pub struct Region {
     pub source_id: String,
     pub label: String,
     pub text: Option<String>,
     pub imported: bool,
+    disabled: bool,
     #[cfg(feature = "mcp")]
     pub visual: RegionVisual,
     #[cfg(feature = "mcp")]
@@ -65,7 +67,12 @@ impl Region {
 
     #[cfg(feature = "mcp")]
     pub fn has_calculation(&self) -> bool {
-        self.has_formula() || !self.inline_math.is_empty()
+        !self.disabled && (self.has_formula() || !self.inline_math.is_empty())
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn calculation_disabled(&self) -> bool {
+        self.disabled
     }
 
     pub fn is_page_break(&self) -> bool {
@@ -467,6 +474,7 @@ impl Sheet {
                     label: String::new(),
                     text: None,
                     imported: false,
+                    disabled: false,
                     #[cfg(feature = "mcp")]
                     visual: RegionVisual::default(),
                     #[cfg(feature = "mcp")]
@@ -547,6 +555,7 @@ impl Sheet {
             label: String::new(),
             text: None,
             imported: false,
+            disabled: false,
             #[cfg(feature = "mcp")]
             visual: RegionVisual::new(node),
             #[cfg(feature = "mcp")]
@@ -661,10 +670,15 @@ impl Sheet {
                 }
                 let children: Vec<_> = elements(statement).collect();
                 let disabled = math.attribute("disable-calc") == Some("true");
-                if !disabled && is_given_statement(statement) {
-                    *pending_solve = Some(Vec::new());
+                region.disabled = disabled;
+                if is_given_statement(statement) {
+                    *pending_solve = (!disabled).then(Vec::new);
                     region.label = "Given".into();
-                    region.formula = Some(Ok(Expr::Literal(Value::scalar(1.)?)));
+                    region.formula = Some(if disabled {
+                        Err(DISABLED_CALCULATION.into())
+                    } else {
+                        Ok(Expr::Literal(Value::scalar(1.)?))
+                    });
                     #[cfg(feature = "mcp")]
                     {
                         region.visual.set_formula(statement, false);
@@ -673,13 +687,17 @@ impl Sheet {
                     self.regions[index] = region;
                     return Ok(());
                 }
-                if !disabled && pending_solve.is_some() {
+                if let Some(list) = pending_solve {
                     if let Some(constraint) = extract_constraint(statement) {
-                        if let Some(list) = pending_solve.as_mut() {
+                        if !disabled {
                             list.push(constraint);
                         }
                         region.label = "Ограничение".into();
-                        region.formula = Some(Ok(Expr::Literal(Value::scalar(1.)?)));
+                        region.formula = Some(if disabled {
+                            Err(DISABLED_CALCULATION.into())
+                        } else {
+                            Ok(Expr::Literal(Value::scalar(1.)?))
+                        });
                         #[cfg(feature = "mcp")]
                         {
                             region.visual.set_formula(statement, false);
@@ -700,7 +718,7 @@ impl Sheet {
                         region.label = name.clone();
                         region.snapshot = parse::snapshot(*expr);
                         region.formula = Some(if disabled {
-                            Err("вычисление отключено в исходном листе".into())
+                            Err(DISABLED_CALCULATION.into())
                         } else {
                             if matches!(target, parse::Target::Variable(_)) {
                                 region.input_unit = input_unit(
@@ -755,7 +773,7 @@ impl Sheet {
                         region.label = identifier(*expr).unwrap_or_else(|_| "Результат".into());
                         region.snapshot = parse::snapshot(statement);
                         region.formula = Some(if disabled {
-                            Err("вычисление отключено в исходном листе".into())
+                            Err(DISABLED_CALCULATION.into())
                         } else {
                             if pending_solve.is_some() {
                                 if let Some((mode, args)) = extract_solve_call(*expr) {
@@ -805,7 +823,7 @@ impl Sheet {
                     ("symEval", _) => {
                         region.label = "Символьное вычисление".into();
                         region.formula = Some(if disabled {
-                            Err("вычисление отключено в исходном листе".into())
+                            Err(DISABLED_CALCULATION.into())
                         } else {
                             crate::symbolic::SymbolicProgram::from_xml(statement).map(|sym| {
                                 let mut used = std::collections::HashSet::new();
@@ -828,7 +846,7 @@ impl Sheet {
                     ) => {
                         region.label = "Выражение".into();
                         region.formula = Some(if disabled {
-                            Err("вычисление отключено в исходном листе".into())
+                            Err(DISABLED_CALCULATION.into())
                         } else {
                             Compiler {
                                 names,
@@ -894,7 +912,7 @@ impl Sheet {
                 (None, Err(reason)) => Err(reason.clone()),
             };
             self.cache[index] = Some(result);
-            return true;
+            return !self.regions[index].disabled;
         }
         false
     }
@@ -1085,13 +1103,15 @@ impl Sheet {
         let formulas = self
             .regions
             .iter()
-            .filter(|region| !region.imported && region.formula.is_some())
+            .filter(|region| !region.imported && !region.disabled && region.formula.is_some())
             .count();
         let errors = self
             .regions
             .iter()
             .zip(&self.cache)
-            .filter(|(region, result)| !region.imported && matches!(result, Some(Err(_))))
+            .filter(|(region, result)| {
+                !region.imported && !region.disabled && matches!(result, Some(Err(_)))
+            })
             .count();
         (inputs, formulas, errors)
     }
