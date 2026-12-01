@@ -1563,6 +1563,7 @@ enum SheetSearchAction {
 enum ReportFormat {
     Html,
     Pdf,
+    Rtf,
     Print,
 }
 
@@ -3130,6 +3131,7 @@ impl Workbench {
             ui.heading(match dialog.format {
                 ReportFormat::Html => "Страницы для HTML и печати",
                 ReportFormat::Pdf => "Страницы для PDF",
+                ReportFormat::Rtf => "Страницы для RTF",
                 ReportFormat::Print => "Печать отчёта",
             });
             if matches!(dialog.format, ReportFormat::Print) {
@@ -3204,6 +3206,7 @@ impl Workbench {
                 format!("{file_stem}_отчёт.html"),
             ),
             ReportFormat::Pdf => ("Документ PDF", "pdf", format!("{file_stem}.pdf")),
+            ReportFormat::Rtf => ("Документ RTF", "rtf", format!("{file_stem}.rtf")),
             ReportFormat::Print => unreachable!(),
         };
         let Some(mut path) = rfd::FileDialog::new()
@@ -3216,9 +3219,20 @@ impl Workbench {
         if path.extension().is_none() {
             path.set_extension(extension);
         }
-        let html = self.document.build_html_report_range(range);
-        if matches!(format, ReportFormat::Html) {
-            match report::write_html_report(&path, &html) {
+        if matches!(format, ReportFormat::Html | ReportFormat::Rtf) {
+            let contents = if matches!(format, ReportFormat::Rtf) {
+                report::render_rtf_report(
+                    &self.document.name,
+                    &self.document.sheet,
+                    &self.document.images,
+                    &self.document.page_settings,
+                    self.document.precision,
+                    range,
+                )
+            } else {
+                self.document.build_html_report_range(range)
+            };
+            match report::write_report(&path, &contents) {
                 Ok(()) => {
                     self.error = None;
                     self.status = format!("Отчёт сохранён · {}", file_name(&path));
@@ -3227,6 +3241,7 @@ impl Workbench {
             }
             return;
         }
+        let html = self.document.build_html_report_range(range);
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -5506,6 +5521,10 @@ impl Workbench {
                         if ui.button("Экспорт отчёта (HTML / Печать)…").clicked()
                         {
                             self.open_report_export(ReportFormat::Html, ctx);
+                            ui.close();
+                        }
+                        if ui.button("Экспорт в RTF…").clicked() {
+                            self.open_report_export(ReportFormat::Rtf, ctx);
                             ui.close();
                         }
                         if ui

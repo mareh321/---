@@ -10,6 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod rtf;
+pub use rtf::render_rtf_report;
+
 pub type CurveData = Vec<(String, Vec<Option<[f64; 2]>>)>;
 
 pub struct ChartReport<'a> {
@@ -1161,7 +1164,12 @@ window.addEventListener('beforeprint', fitPrintedPages);
 }
 
 pub fn write_html_report(path: &Path, html: &str) -> Calc<()> {
-    std::fs::write(path, html.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+    write_report(path, html)
+}
+
+pub fn write_report(path: &Path, contents: &str) -> Calc<()> {
+    std::fs::write(path, contents.as_bytes())
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 const BROWSERS: &[&str] = &[
@@ -1560,6 +1568,14 @@ mod tests {
             to: 3.14,
         };
         let (xml, _) = insert_region(&xml, 12., 160., NewRegion::Chart(&spec)).unwrap();
+        let image = crate::editing::ImageSpec {
+            name: "Схема".into(),
+            mime: "image/png".into(),
+            width: 1,
+            height: 1,
+            data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9uoAAAAASUVORK5CYII=".into(),
+        };
+        let (xml, _) = insert_region(&xml, 12., 500., NewRegion::Image(&image)).unwrap();
 
         let mut sheet = Sheet::import(&xml).unwrap();
         sheet.full();
@@ -1573,7 +1589,8 @@ mod tests {
         let pages = compute_pages(&sheet, settings.page_height);
         assert_eq!(pages.len(), 2);
         assert_eq!(pages[0].region_indices.len(), 2);
-        assert_eq!(pages[1].region_indices.len(), 1);
+        assert_eq!(pages[1].region_indices.len(), 2);
+        let images = HashMap::from([(pages[1].region_indices[1], image)]);
 
         let plot_idx = pages[1].region_indices[0];
         let curves = sheet.chart_curves(plot_idx, &spec);
@@ -1593,7 +1610,8 @@ mod tests {
                 title: "sin(x)",
             },
         );
-        let html = render_html_report("Балка", &sheet, &charts, &settings, Some(4));
+        let html =
+            render_html_report_with_images("Балка", &sheet, &charts, &images, &settings, Some(4));
         assert!(html.contains("Расчёт балки на изгиб"));
         assert!(html.contains("Отчёт по прочности"));
         assert!(html.contains("Стр. 1 из 2"));
@@ -1602,6 +1620,19 @@ mod tests {
         assert!(html.contains("<polyline"));
         assert!(html.contains(">-1e3</text>"));
         assert!(html.contains(">1e3</text>"));
+        assert!(html.contains("alt=\"Схема\""));
+        let rtf = render_rtf_report("Балка", &sheet, &images, &settings, Some(4), None);
+        assert!(rtf.is_ascii());
+        assert!(rtf.contains(r"\rtf1"));
+        assert!(rtf.contains(r"\b "));
+        assert!(rtf.contains(r"\u1056?"));
+        assert!(rtf.contains(r"\pngblip"));
+        assert!(rtf.contains(" kN"));
+        assert_eq!(rtf.matches("\\page\n").count(), 1);
+        let partial = render_rtf_report("Балка", &sheet, &images, &settings, None, Some(2..=2));
+        assert!(partial.contains(r"\pngblip"));
+        assert!(!partial.contains(" kN"));
+        assert!(!partial.contains("\\page\n"));
     }
 
     #[test]

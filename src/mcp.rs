@@ -1048,16 +1048,10 @@ impl McpServer {
         let format = args
             .get("format")
             .and_then(Json::as_str)
-            .unwrap_or_else(|| {
-                if path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-                {
-                    "pdf"
-                } else {
-                    "html"
-                }
+            .unwrap_or_else(|| match path.extension().and_then(|e| e.to_str()) {
+                Some(ext) if ext.eq_ignore_ascii_case("pdf") => "pdf",
+                Some(ext) if ext.eq_ignore_ascii_case("rtf") => "rtf",
+                _ => "html",
             });
         let range = match (args.get("first_page"), args.get("last_page")) {
             (None, None) => None,
@@ -1080,13 +1074,35 @@ impl McpServer {
             }
             _ => return Err("Для диапазона задайте first_page и last_page".into()),
         };
-        let html = self.doc.build_html_report(range)?;
         match format {
-            "html" => report::write_html_report(path, &html)?,
-            "pdf" => report::export_pdf_via_browser(&html, path)?,
+            "html" => report::write_html_report(path, &self.doc.build_html_report(range)?)?,
+            "pdf" => report::export_pdf_via_browser(&self.doc.build_html_report(range)?, path)?,
+            "rtf" => {
+                let specs = editing::images(&self.doc.xml)?;
+                let images = self
+                    .doc
+                    .sheet
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, region)| !region.imported)
+                    .filter_map(|(index, region)| {
+                        Some((index, specs.get(&region.source_id)?.clone()))
+                    })
+                    .collect();
+                let rtf = report::render_rtf_report(
+                    &self.doc.name,
+                    &self.doc.sheet,
+                    &images,
+                    &self.doc.page_settings,
+                    self.doc.precision,
+                    range,
+                );
+                report::write_report(path, &rtf)?;
+            }
             other => {
                 return Err(format!(
-                    "неподдерживаемый формат отчёта {other}; используйте html или pdf"
+                    "неподдерживаемый формат отчёта {other}; используйте html, pdf или rtf"
                 ))
             }
         }
@@ -1473,10 +1489,10 @@ fn tools_schema() -> Json {
         ),
         tool_def(
             "export_report",
-            "Сформировать многостраничный отчёт с формулами и SVG-графиками (2D/3D) в HTML или PDF.",
+            "Сформировать многостраничный отчёт в HTML, PDF или RTF.",
             vec![
-                ("path", prop("string", "Путь к выходному файлу .html или .pdf")),
-                ("format", prop("string", "Формат: html или pdf (по умолчанию определяется по расширению)")),
+                ("path", prop("string", "Путь к выходному файлу .html, .pdf или .rtf")),
+                ("format", prop("string", "Формат: html, pdf или rtf (по умолчанию определяется по расширению)")),
                 ("first_page", prop("integer", "Первый печатный номер диапазона, включительно")),
                 ("last_page", prop("integer", "Последний печатный номер диапазона, включительно")),
             ],
