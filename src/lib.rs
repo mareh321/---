@@ -24,7 +24,7 @@ mod value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-pub use value::{display_number, Calc};
+pub use value::{display_number, Calc, ResultFormat};
 pub const DEMO: &str = include_str!("../examples/pressure.xmcd");
 pub const BLANK: &str = include_str!("../examples/blank.xmcd");
 const LIMIT: u64 = 32 * 1024 * 1024;

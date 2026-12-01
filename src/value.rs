@@ -33,6 +33,116 @@ pub fn display_number_precision(number: f64, digits: usize) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResultFormat {
+    #[default]
+    General,
+    Fixed,
+    Scientific,
+    Engineering,
+    Fraction,
+}
+
+impl ResultFormat {
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Fixed,
+        Self::Scientific,
+        Self::Engineering,
+        Self::Fraction,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Fixed => "fixed",
+            Self::Scientific => "scientific",
+            Self::Engineering => "engineering",
+            Self::Fraction => "fraction",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+
+    pub(crate) fn number(self, number: f64, digits: usize) -> String {
+        if !number.is_finite() {
+            return number.to_string();
+        }
+        let digits = digits.clamp(1, 15);
+        let number = if number == 0. { 0. } else { number };
+        match self {
+            Self::General => display_number_precision(number, digits),
+            Self::Fixed => {
+                let result = format!("{number:.digits$}");
+                match result.strip_prefix('-') {
+                    Some(unsigned) if unsigned.bytes().all(|c| matches!(c, b'0' | b'.')) => {
+                        unsigned.to_owned()
+                    }
+                    _ => result,
+                }
+            }
+            Self::Scientific => format!("{number:.digits$e}"),
+            Self::Engineering => {
+                // Redistribute the leading digits before rounding, without powers
+                // of ten that could underflow for subnormal numbers.
+                let scientific = format!("{number:.16e}");
+                let (mantissa, exponent) = scientific.split_once('e').unwrap();
+                let exponent: i32 = exponent.parse().unwrap();
+                let mut engineering = exponent.div_euclid(3) * 3;
+                let scaled = mantissa.parse::<f64>().unwrap() * 10_f64.powi(exponent - engineering);
+                let mut rounded = format!("{scaled:.digits$}");
+                if rounded.trim_start_matches('-').starts_with("1000.") {
+                    engineering += 3;
+                    rounded = format!("{:.digits$}", scaled.signum());
+                }
+                format!("{rounded}e{engineering}")
+            }
+            Self::Fraction => {
+                fraction(number, digits).unwrap_or_else(|| display_number_precision(number, digits))
+            }
+        }
+    }
+}
+
+fn fraction(number: f64, digits: usize) -> Option<String> {
+    let magnitude = number.abs();
+    if magnitude == 0. || magnitude >= 1e9 {
+        return None;
+    }
+    let tolerance = 0.5 * 10_f64.powi(-(digits as i32));
+    let mut remainder = magnitude;
+    let (mut h0, mut h1, mut k0, mut k1) = (0_i64, 1_i64, 1_i64, 0_i64);
+    for _ in 0..24 {
+        let part = remainder.floor();
+        if part > 1e9 {
+            break;
+        }
+        let part = part as i64;
+        let k = part * k1 + k0;
+        if k > 10_000 {
+            break;
+        }
+        let h = part * h1 + h0;
+        if h != 0 && (magnitude - h as f64 / k as f64).abs() <= tolerance {
+            let h = if number.is_sign_negative() { -h } else { h };
+            return Some(if k == 1 {
+                h.to_string()
+            } else {
+                format!("{h}/{k}")
+            });
+        }
+        (h0, h1, k0, k1) = (h1, h, k1, k);
+        let rest = remainder.fract();
+        if rest == 0. {
+            break;
+        }
+        remainder = rest.recip();
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Value {
     pub number: f64,
@@ -388,10 +498,15 @@ impl Value {
 
 impl Value {
     pub fn format_precision(&self, digits: usize) -> String {
+        self.format_result(ResultFormat::General, digits)
+    }
+
+    pub(crate) fn format_result(&self, mode: ResultFormat, digits: usize) -> String {
+        let number = |value| mode.number(value, digits);
         let mut out = if self.imaginary == 0. {
-            display_number_precision(self.number, digits)
+            number(self.number)
         } else if self.number == 0. {
-            format!("{}i", display_number_precision(self.imaginary, digits))
+            format!("{}i", number(self.imaginary))
         } else {
             let sign = if self.imaginary.is_sign_negative() {
                 '-'
@@ -400,8 +515,8 @@ impl Value {
             };
             format!(
                 "{} {sign} {}i",
-                display_number_precision(self.number, digits),
-                display_number_precision(self.imaginary.abs(), digits)
+                number(self.number),
+                number(self.imaginary.abs())
             )
         };
         for (unit, exponent) in BASE.into_iter().zip(self.dimensions) {
@@ -426,5 +541,24 @@ impl Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.format_precision(12))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_modes_handle_rounding_and_small_exponents() {
+        assert_eq!(ResultFormat::Engineering.number(999_999.5, 2), "1.00e6");
+        assert_eq!(ResultFormat::Engineering.number(0.000012, 2), "12.00e-6");
+        assert_eq!(
+            ResultFormat::Engineering.number(f64::from_bits(1), 2),
+            "4.94e-324"
+        );
+        assert_eq!(ResultFormat::Fixed.number(-0.0001, 2), "0.00");
+        assert_eq!(ResultFormat::Scientific.number(12., 3), "1.200e1");
+        assert_eq!(ResultFormat::Fraction.number(-0.125, 3), "-1/8");
+        assert_eq!(ResultFormat::Fraction.number(1e-10, 3), "1e-10");
     }
 }

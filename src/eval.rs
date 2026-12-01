@@ -1,4 +1,4 @@
-use crate::value::{display_number, display_number_precision, Calc, Value};
+use crate::value::{display_number, Calc, ResultFormat, Value};
 use num_complex::Complex64;
 use std::{cell::Cell, fmt, sync::Arc};
 
@@ -46,16 +46,16 @@ impl Datum {
         }
     }
 
-    pub fn format_precision(&self, digits: usize) -> String {
+    pub(crate) fn format_result(&self, mode: ResultFormat, digits: usize) -> String {
         match self {
-            Self::Scalar(value) => value.format_precision(digits),
+            Self::Scalar(value) => value.format_result(mode, digits),
             Self::Function(function) => format!("функция ({})", function.params.join(", ")),
             Self::Symbolic(sym) => sym.to_string(),
             Self::Range(span) => format!(
                 "{} … {} (шаг {}, {} знач.)",
-                display_number_precision(span.start, digits),
-                display_number_precision(span.start + span.step * (span.count - 1) as f64, digits),
-                display_number_precision(span.step, digits),
+                mode.number(span.start, digits),
+                mode.number(span.start + span.step * (span.count - 1) as f64, digits),
+                mode.number(span.step, digits),
                 span.count
             ),
             Self::Matrix(matrix) => {
@@ -64,7 +64,7 @@ impl Datum {
                     if i > 0 {
                         out.push_str(if i % matrix.cols == 0 { "; " } else { ", " });
                     }
-                    out.push_str(&value.format_precision(digits));
+                    out.push_str(&value.format_result(mode, digits));
                 }
                 if matrix.values.len() > 12 {
                     out.push_str(", …");
@@ -75,15 +75,15 @@ impl Datum {
         }
     }
 
-    pub fn details_precision(&self, digits: usize) -> String {
+    pub(crate) fn details_result(&self, mode: ResultFormat, digits: usize) -> String {
         let Self::Matrix(matrix) = self else {
-            return self.format_precision(digits);
+            return self.format_result(mode, digits);
         };
         let mut lines = Vec::with_capacity(matrix.rows);
         for row in matrix.values.chunks_exact(matrix.cols) {
             lines.push(
                 row.iter()
-                    .map(|v| v.format_precision(digits))
+                    .map(|v| v.format_result(mode, digits))
                     .collect::<Vec<_>>()
                     .join("\t"),
             );

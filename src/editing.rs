@@ -519,6 +519,18 @@ pub struct FormulaSource {
 }
 
 impl FormulaSource {
+    pub fn shift_after_opening_tag(&mut self, old_end: usize, delta: isize) {
+        for range in std::iter::once(&mut self.statement)
+            .chain(&mut self.input_number)
+            .chain(&mut self.unit_override)
+        {
+            if range.start >= old_end {
+                range.start = range.start.checked_add_signed(delta).unwrap();
+                range.end = range.end.checked_add_signed(delta).unwrap();
+            }
+        }
+    }
+
     pub fn from_statement(statement: Xml<'_, '_>, editable: bool) -> Option<Self> {
         if !matches!(
             kind(statement),
@@ -1974,7 +1986,7 @@ impl ImageSpec {
     }
 }
 
-pub(crate) const LIST_NS: &str = "urn:list-rs:worksheet";
+pub(crate) use crate::sheet::WORKSHEET_EXTENSION_NS as LIST_NS;
 
 fn document(xml: &str) -> Calc<Document<'_>> {
     Document::parse_with_options(
@@ -3999,6 +4011,30 @@ pub fn read_sheet_precision(xml: &str) -> Calc<Option<usize>> {
         .and_then(|s| s.parse::<usize>().ok())
         .map(|p| p.clamp(1, 15));
     Ok(precision)
+}
+
+pub fn result_format_edit(
+    xml: &str,
+    region_id: Option<&str>,
+    format: Option<crate::ResultFormat>,
+) -> Calc<(Range<usize>, String)> {
+    let doc = document(xml)?;
+    let node = if let Some(id) = region_id {
+        let region = unique_region(&doc, id)?;
+        require_unprotected(region)?;
+        region
+    } else {
+        doc.root_element()
+    };
+    let (start, end) = region_open_range(xml, node)?;
+    let opening = set_region_extension(
+        xml,
+        node,
+        &xml[start..end],
+        crate::sheet::RESULT_FORMAT_ATTRIBUTE,
+        format.map_or("inherit", crate::ResultFormat::key),
+    );
+    Ok((start..end, opening))
 }
 
 pub fn set_sheet_precision(xml: &str, precision: Option<usize>) -> Calc<String> {

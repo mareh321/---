@@ -5149,12 +5149,50 @@ impl Workbench {
                 }
                 self.error = None;
                 self.status = match precision {
-                    Some(p) => format!("Точность вывода: {p} знач. цифр"),
+                    Some(p) => format!("Разрядность вывода: {p}"),
                     None => "Точность вывода: авто (12 цифр)".into(),
                 };
             }
             Err(error) => self.error = Some(error),
         }
+    }
+
+    fn apply_result_format(&mut self, index: Option<usize>, format: Option<list_rs::ResultFormat>) {
+        let id = index.map(|index| self.document.sheet.regions[index].source_id.as_str());
+        let change = editing::result_format_edit(&self.document.xml, id, format).and_then(|edit| {
+            let old_end = edit.0.end;
+            let delta = edit.1.len() as isize - edit.0.len() as isize;
+            editing::patch(&self.document.xml, vec![edit]).map(|xml| (xml, old_end, delta))
+        });
+        let (xml, old_end, delta) = match change {
+            Ok(change) => change,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        let before = self.document.snapshot();
+        self.document.xml = xml;
+        self.document.unsaved = true;
+        self.document.recovery_revision = desktop_session::next_id();
+        for region in &mut self.document.sheet.regions {
+            if !region.imported {
+                if let Some(editor) = &mut region.visual.editor {
+                    editor.shift_after_opening_tag(old_end, delta);
+                }
+            }
+        }
+        if let Some(index) = index {
+            self.document.sheet.regions[index].result_format = format;
+        } else {
+            self.document.sheet.result_format = format.unwrap_or_default();
+        }
+        self.record_undo(before);
+        if let Some(index) = self.selected {
+            self.refresh_details(index);
+        }
+        self.error = None;
+        self.status = "Формат вывода обновлён".into();
     }
 
     fn apply_palette_action(&mut self, action: math_view::PaletteAction) {
@@ -5875,6 +5913,22 @@ impl Workbench {
                         ui.menu_button("Точность результата", |ui| {
                             self.precision_options(ui)
                         });
+                        let available = self.sheet_commands_available(ctx);
+                        ui.add_enabled_ui(available, |ui| {
+                            ui.menu_button("Вывод результатов листа", |ui| self.result_format_options(ui, None));
+                        });
+                        let formula = self.selected.filter(|&index| {
+                            self.selected_ids.len() == 1
+                                && self.document.sheet.regions[index].has_formula()
+                                && !self.document.sheet.regions[index].visual.properties.protected
+                        });
+                        ui.add_enabled_ui(available && formula.is_some(), |ui| {
+                            ui.menu_button("Вывод выбранного региона", |ui| {
+                                if let Some(index) = formula {
+                                    self.result_format_options(ui, Some(index));
+                                }
+                            });
+                        });
                     });
                     ui.menu_button("Инструменты", |ui| {
                         let available = self.sheet_commands_available(ctx);
@@ -6048,16 +6102,51 @@ impl Workbench {
 
     fn precision_options(&mut self, ui: &mut egui::Ui) {
         for value in RESULT_PRECISIONS {
-            let label = value.map_or_else(
-                || "Авто (12 цифр)".to_owned(),
-                |digits| format!("{digits} значащих цифр"),
-            );
+            let label =
+                value.map_or_else(|| "Авто (12 цифр)".to_owned(), |digits| digits.to_string());
             if ui
                 .selectable_label(self.document.precision == value, label)
                 .clicked()
             {
                 self.apply_precision(value);
                 ui.close();
+            }
+        }
+        ui.label("Общий формат — значащие цифры. Десятичный, научный и инженерный — знаки после запятой.");
+    }
+
+    fn result_format_options(&mut self, ui: &mut egui::Ui, index: Option<usize>) {
+        use list_rs::ResultFormat;
+        let current = if let Some(index) = index {
+            self.document.sheet.regions[index].result_format
+        } else {
+            Some(self.document.sheet.result_format)
+        };
+        if index.is_some()
+            && ui
+                .selectable_label(current.is_none(), "Как на листе")
+                .clicked()
+        {
+            if current.is_some() {
+                self.apply_result_format(index, None);
+            }
+            ui.close();
+            return;
+        }
+        for mode in ResultFormat::ALL {
+            let label = match mode {
+                ResultFormat::General => "Общий",
+                ResultFormat::Fixed => "Десятичный",
+                ResultFormat::Scientific => "Научный",
+                ResultFormat::Engineering => "Инженерный",
+                ResultFormat::Fraction => "Дробный",
+            };
+            if ui.selectable_label(current == Some(mode), label).clicked() {
+                if current != Some(mode) {
+                    self.apply_result_format(index, Some(mode));
+                }
+                ui.close();
+                break;
             }
         }
     }
@@ -6421,7 +6510,7 @@ impl Workbench {
                         )
                         .show_ui(ui, |ui| self.precision_options(ui))
                         .response
-                        .on_hover_text("Число значащих цифр в результатах");
+                        .on_hover_text("Разрядность вывода чисел");
                     if show_view_toggles {
                         ui.separator();
                         ui.toggle_value(&mut self.show_grid, "Сетка")
@@ -11064,6 +11153,99 @@ mod tests {
         assert!(p0[1].abs() < 1e-9);
         let reopened = Worksheet::load(&doc.export().unwrap(), "Копия".into(), None).unwrap();
         assert!(reopened.plots[&plot_idx].spec.is_polar());
+    }
+
+    #[test]
+    fn result_formats_inherit_round_trip_and_leave_calculations_unchanged() {
+        use list_rs::ResultFormat;
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let pressure = app
+            .document
+            .insert(
+                Pos2::new(25., 35.),
+                editing::NewRegion::Formula("p := 12500 * Pa"),
+            )
+            .unwrap();
+        let fraction = app
+            .document
+            .insert(Pos2::new(25., 85.), editing::NewRegion::Formula("1/3 ="))
+            .unwrap();
+        let matrix = app
+            .document
+            .insert(
+                Pos2::new(25., 130.),
+                editing::NewRegion::Formula("[1, 0.25; 12, 1000] ="),
+            )
+            .unwrap();
+        let before = app.document.export().unwrap();
+        let original = Worksheet::load(&before, "Report".into(), None).unwrap();
+        app.apply_precision(Some(3));
+        app.apply_result_format(None, Some(ResultFormat::Engineering));
+        app.select(fraction);
+        app.apply_result_format(Some(fraction), Some(ResultFormat::Fraction));
+        app.apply_result_format(Some(matrix), Some(ResultFormat::Fixed));
+
+        assert_eq!(
+            app.document
+                .sheet
+                .display_with_precision(pressure, Some(3))
+                .unwrap(),
+            "12.500e3 m^-1 kg s^-2"
+        );
+        assert_eq!(
+            app.document
+                .sheet
+                .display_with_precision(fraction, Some(3))
+                .unwrap(),
+            "1/3"
+        );
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(matrix, Some(3))
+                .unwrap(),
+            "1.000\t0.250\n12.000\t1000.000"
+        );
+        assert_eq!(app.document.sheet.first_difference(&original.sheet), None);
+        assert_eq!(
+            app.document.sheet.export_csv(matrix, ',', Some(3)).unwrap(),
+            original.sheet.export_csv(matrix, ',', Some(3)).unwrap()
+        );
+        let reopened =
+            Worksheet::load(&app.document.export().unwrap(), "Report".into(), None).unwrap();
+        assert_eq!(reopened.sheet.result_format, ResultFormat::Engineering);
+        assert_eq!(
+            reopened.sheet.regions[fraction].result_format,
+            Some(ResultFormat::Fraction)
+        );
+        assert_eq!(reopened.precision, Some(3));
+        let html = reopened.build_html_report();
+        assert!(html.contains("12.500e3") && html.contains("1/3") && html.contains("0.250"));
+        app.undo();
+        assert_eq!(app.document.sheet.regions[matrix].result_format, None);
+        app.apply_result_format(Some(fraction), None);
+        assert_eq!(app.document.sheet.regions[fraction].result_format, None);
+        assert_eq!(
+            app.document
+                .sheet
+                .display_with_precision(fraction, Some(3))
+                .unwrap(),
+            "333.333e-3"
+        );
+        app.document.set_automatic_recalculation(false);
+        app.apply_result_format(None, Some(ResultFormat::Scientific));
+        assert_eq!(
+            app.document
+                .sheet
+                .display_with_precision(fraction, Some(3))
+                .unwrap(),
+            "3.333e-1",
+        );
+        app.document.update_input(pressure, Some(25000.)).unwrap();
+        let reopened =
+            Worksheet::load(&app.document.export().unwrap(), "Report".into(), None).unwrap();
+        assert_eq!(reopened.sheet.input_value(pressure), Some(25000.));
     }
 
     #[test]
