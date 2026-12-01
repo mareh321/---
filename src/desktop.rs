@@ -5196,6 +5196,10 @@ impl Workbench {
                     region.result_exponent_threshold = threshold
                 }
                 ResultDisplayEdit::ImaginaryUnit(unit) => region.result_imaginary_unit = unit,
+                ResultDisplayEdit::ZeroThreshold(value) => region.result_zero_threshold = value,
+                ResultDisplayEdit::ComplexThreshold(value) => {
+                    region.result_complex_threshold = value
+                }
             }
         } else {
             match change {
@@ -5210,6 +5214,12 @@ impl Workbench {
                 }
                 ResultDisplayEdit::ImaginaryUnit(unit) => {
                     self.document.sheet.result_imaginary_unit = unit
+                }
+                ResultDisplayEdit::ZeroThreshold(value) => {
+                    self.document.sheet.result_zero_threshold = value
+                }
+                ResultDisplayEdit::ComplexThreshold(value) => {
+                    self.document.sheet.result_complex_threshold = value
                 }
                 ResultDisplayEdit::RegionPrecision(_) => {
                     unreachable!("region precision requires a region")
@@ -6270,6 +6280,64 @@ impl Workbench {
                 }
             }
         });
+        let sheet = &self.document.sheet;
+        let region = index.map(|index| &sheet.regions[index]);
+        let zero = region.map_or(sheet.result_zero_threshold, |region| {
+            region.result_zero_threshold
+        });
+        let complex = region.map_or(sheet.result_complex_threshold, |region| {
+            region.result_complex_threshold
+        });
+        if let Some(value) = Self::result_threshold_option(ui, "Порог нуля", index.is_some(), zero)
+        {
+            self.apply_result_display(index, ResultDisplayEdit::ZeroThreshold(value));
+        }
+        if let Some(value) = Self::result_threshold_option(
+            ui,
+            "Порог для комплексных чисел",
+            index.is_some(),
+            complex,
+        ) {
+            self.apply_result_display(index, ResultDisplayEdit::ComplexThreshold(value));
+        }
+    }
+
+    fn result_threshold_option(
+        ui: &mut egui::Ui,
+        label: &str,
+        has_parent: bool,
+        current: Option<list_rs::ResultThreshold>,
+    ) -> Option<Option<list_rs::ResultThreshold>> {
+        use list_rs::ResultThreshold;
+        let current = if has_parent {
+            current
+        } else {
+            current.or(Some(ResultThreshold::Off))
+        };
+        ui.menu_button(label, |ui| {
+            let options = has_parent
+                .then_some(None)
+                .into_iter()
+                .chain([Some(ResultThreshold::Off)])
+                .chain(
+                    (0..=ResultThreshold::MAX_EXPONENT)
+                        .map(|value| Some(ResultThreshold::Exponent(value))),
+                );
+            for value in options {
+                let label = match value {
+                    None => "Как на листе".into(),
+                    Some(ResultThreshold::Off) => "Отключён".into(),
+                    Some(ResultThreshold::Exponent(value)) => format!("10^−{value}"),
+                };
+                if ui.selectable_label(value == current, label).clicked() {
+                    ui.close();
+                    return (value != current).then_some(value);
+                }
+            }
+            None
+        })
+        .inner
+        .flatten()
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
@@ -11427,6 +11495,71 @@ mod tests {
                 .unwrap(),
             "1\t12.5\n30\t2"
         );
+    }
+
+    #[test]
+    fn result_small_values_round_trip_without_changing_dependents_or_csv() {
+        use editing::ResultDisplayEdit::{ComplexThreshold, ZeroThreshold};
+        use list_rs::ResultThreshold::{Exponent, Off};
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let [_, scalar, dependent, matrix] = std::array::from_fn(|i| {
+            let formulas = [
+                "x := 0.0009",
+                "x =",
+                "10000*x =",
+                "[1 + 0.009*i, x; 0.009 - i, -0.5] =",
+            ];
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 55. * i as f32),
+                    editing::NewRegion::Formula(formulas[i]),
+                )
+                .unwrap()
+        });
+        let csv = app.document.sheet.export_csv(matrix, ',', None).unwrap();
+        app.document.set_automatic_recalculation(false);
+        app.apply_result_display(None, ZeroThreshold(Some(Exponent(3))));
+        app.apply_result_display(None, ComplexThreshold(Some(Exponent(2))));
+        assert_eq!(app.document.sheet.display(scalar).unwrap(), "0");
+        assert_eq!(app.document.sheet.display(dependent).unwrap(), "9");
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(matrix, None)
+                .unwrap(),
+            "1\t0\n-1i\t-0.5"
+        );
+
+        app.apply_result_display(Some(matrix), ZeroThreshold(Some(Off)));
+        let mut reopened =
+            Worksheet::load(&app.document.export().unwrap(), "Report".into(), None).unwrap();
+        reopened.sheet.full();
+        assert_eq!(reopened.sheet.display(scalar).unwrap(), "0");
+        assert_eq!(reopened.sheet.display(dependent).unwrap(), "9");
+        assert_eq!(
+            reopened.sheet.details_with_precision(matrix, None).unwrap(),
+            "1\t0.0009\n-1i\t-0.5"
+        );
+        assert_eq!(reopened.sheet.export_csv(matrix, ',', None).unwrap(), csv);
+        let html = reopened.build_html_report();
+        assert!(html.contains("= 0<") && html.contains("0.0009") && html.contains("-1i"));
+
+        app.apply_result_display(Some(matrix), ZeroThreshold(None));
+        app.apply_result_display(Some(matrix), ComplexThreshold(Some(Off)));
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(matrix, None)
+                .unwrap(),
+            "1 + 0.009i\t0\n0.009 - 1i\t-0.5"
+        );
+        assert!(editing::result_display_edit(
+            &app.document.xml,
+            None,
+            &ZeroThreshold(Some(Exponent(16)))
+        )
+        .is_err());
     }
 
     #[test]

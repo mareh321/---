@@ -4019,6 +4019,8 @@ pub enum ResultDisplayEdit {
     TrailingZeros(Option<bool>),
     ExponentThreshold(Option<u8>),
     ImaginaryUnit(Option<char>),
+    ZeroThreshold(Option<crate::ResultThreshold>),
+    ComplexThreshold(Option<crate::ResultThreshold>),
 }
 
 pub fn result_display_edit(
@@ -4036,8 +4038,9 @@ pub fn result_display_edit(
     };
     let (start, end) = region_open_range(xml, node)?;
     use crate::sheet::{
-        RESULT_EXPONENT_ATTRIBUTE, RESULT_FORMAT_ATTRIBUTE, RESULT_IMAGINARY_ATTRIBUTE,
-        RESULT_PRECISION_ATTRIBUTE, RESULT_ZEROS_ATTRIBUTE,
+        RESULT_COMPLEX_THRESHOLD_ATTRIBUTE, RESULT_EXPONENT_ATTRIBUTE, RESULT_FORMAT_ATTRIBUTE,
+        RESULT_IMAGINARY_ATTRIBUTE, RESULT_PRECISION_ATTRIBUTE, RESULT_ZEROS_ATTRIBUTE,
+        RESULT_ZERO_THRESHOLD_ATTRIBUTE,
     };
     let (attribute, value) = match *change {
         ResultDisplayEdit::Format(format) => (
@@ -4075,9 +4078,32 @@ pub fn result_display_edit(
                 unit.map_or_else(|| "inherit".into(), |value| value.to_string()),
             )
         }
+        ResultDisplayEdit::ZeroThreshold(value) => (
+            RESULT_ZERO_THRESHOLD_ATTRIBUTE,
+            result_threshold_key(value)?,
+        ),
+        ResultDisplayEdit::ComplexThreshold(value) => (
+            RESULT_COMPLEX_THRESHOLD_ATTRIBUTE,
+            result_threshold_key(value)?,
+        ),
     };
     let opening = set_region_extension(xml, node, &xml[start..end], attribute, &value);
     Ok((start..end, opening))
+}
+
+fn result_threshold_key(value: Option<crate::ResultThreshold>) -> Calc<String> {
+    use crate::ResultThreshold;
+    match value {
+        None => Ok("inherit".into()),
+        Some(ResultThreshold::Off) => Ok("off".into()),
+        Some(ResultThreshold::Exponent(value)) if value <= ResultThreshold::MAX_EXPONENT => {
+            Ok(value.to_string())
+        }
+        Some(ResultThreshold::Exponent(_)) => Err(format!(
+            "Укажите порог от 0 до {}",
+            ResultThreshold::MAX_EXPONENT
+        )),
+    }
 }
 
 pub fn set_sheet_precision(xml: &str, precision: Option<usize>) -> Calc<String> {

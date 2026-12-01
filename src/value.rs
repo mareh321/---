@@ -89,6 +89,23 @@ impl ResultFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultThreshold {
+    Off,
+    Exponent(u8),
+}
+
+impl ResultThreshold {
+    pub const MAX_EXPONENT: u8 = 15;
+
+    fn cutoff(self) -> Option<f64> {
+        match self {
+            Self::Off => None,
+            Self::Exponent(digits) => Some(1. / 10_f64.powi(i32::from(digits))),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NumberDisplay {
     pub mode: ResultFormat,
@@ -96,10 +113,23 @@ pub(crate) struct NumberDisplay {
     pub trailing_zeros: Option<bool>,
     pub exponent_threshold: Option<u8>,
     pub imaginary_unit: Option<char>,
+    pub zero_threshold: Option<ResultThreshold>,
+    pub complex_threshold: Option<ResultThreshold>,
 }
 
 impl NumberDisplay {
+    fn zero_small_number(self, number: f64) -> f64 {
+        match self.zero_threshold.and_then(ResultThreshold::cutoff) {
+            Some(cutoff) if number.abs() < cutoff => 0.,
+            _ => number,
+        }
+    }
+
     pub(crate) fn number(self, number: f64) -> String {
+        self.format_number(self.zero_small_number(number))
+    }
+
+    fn format_number(self, number: f64) -> String {
         if !number.is_finite() {
             return number.to_string();
         }
@@ -556,22 +586,35 @@ impl Value {
     }
 
     pub(crate) fn format_result(&self, display: NumberDisplay) -> String {
-        let number = |value| display.number(value);
+        let mut real = display.zero_small_number(self.number);
+        let mut imaginary = display.zero_small_number(self.imaginary);
+        if real != 0. && imaginary != 0. {
+            if let Some(cutoff) = display.complex_threshold.and_then(ResultThreshold::cutoff) {
+                let real_abs = real.abs();
+                let imaginary_abs = imaginary.abs();
+                if real_abs / imaginary_abs < cutoff {
+                    real = 0.;
+                } else if imaginary_abs / real_abs < cutoff {
+                    imaginary = 0.;
+                }
+            }
+        }
+        let number = |value| display.format_number(value);
         let imaginary_unit = display.imaginary_unit.unwrap_or('i');
-        let mut out = if self.imaginary == 0. {
-            number(self.number)
-        } else if self.number == 0. {
-            format!("{}{imaginary_unit}", number(self.imaginary))
+        let mut out = if imaginary == 0. {
+            number(real)
+        } else if real == 0. {
+            format!("{}{imaginary_unit}", number(imaginary))
         } else {
-            let sign = if self.imaginary.is_sign_negative() {
+            let sign = if imaginary.is_sign_negative() {
                 '-'
             } else {
                 '+'
             };
             format!(
                 "{} {sign} {}{imaginary_unit}",
-                number(self.number),
-                number(self.imaginary.abs())
+                number(real),
+                number(imaginary.abs())
             )
         };
         for (unit, exponent) in BASE.into_iter().zip(self.dimensions) {
@@ -640,6 +683,29 @@ mod tests {
             zeros(ResultFormat::Engineering, 0.000012, 2, false),
             "12e-6"
         );
+    }
+
+    #[test]
+    fn result_small_values_obey_strict_absolute_and_relative_boundaries() {
+        let display = NumberDisplay {
+            digits: 8,
+            zero_threshold: Some(ResultThreshold::Exponent(3)),
+            complex_threshold: Some(ResultThreshold::Exponent(2)),
+            ..NumberDisplay::default()
+        };
+        let result = |re, im| {
+            Value::from_complex(Complex64::new(re, im), ZERO)
+                .unwrap()
+                .format_result(display)
+        };
+        assert_eq!(result(-0.0009, 0.), "0");
+        assert_eq!(result(0.001, 0.), "0.001");
+        assert_eq!(result(0.0009, -0.001), "-0.001i");
+        assert_eq!(result(1., -0.01), "1 - 0.01i");
+        assert_eq!(result(1., -0.009), "1");
+        assert_eq!(result(-0.009, -1.), "-1i");
+        assert_eq!(result(0.001, -0.001), "0.001 - 0.001i");
+        assert_eq!(display.number(0.0009), "0");
     }
 
     #[test]

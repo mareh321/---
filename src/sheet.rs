@@ -2,7 +2,7 @@ use crate::eval::{ConstraintKind, Datum, Expr, SolveBlockExpr, SolveMode};
 use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
-use crate::value::{Calc, NumberDisplay, ResultFormat, Value};
+use crate::value::{Calc, NumberDisplay, ResultFormat, ResultThreshold, Value};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ pub struct Region {
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
+    pub result_zero_threshold: Option<ResultThreshold>,
+    pub result_complex_threshold: Option<ResultThreshold>,
     #[cfg(feature = "mcp")]
     pub reference_region: Option<usize>,
     #[cfg(feature = "mcp")]
@@ -123,6 +125,8 @@ pub struct Sheet {
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
+    pub result_zero_threshold: Option<ResultThreshold>,
+    pub result_complex_threshold: Option<ResultThreshold>,
     cache: Vec<Option<Calc<Datum>>>,
     defaults: WorksheetDefaults,
     overrides: Vec<Option<Value>>,
@@ -562,6 +566,8 @@ impl Sheet {
                     result_trailing_zeros: None,
                     result_exponent_threshold: None,
                     result_imaginary_unit: None,
+                    result_zero_threshold: None,
+                    result_complex_threshold: None,
                     #[cfg(feature = "mcp")]
                     reference_region: None,
                     #[cfg(feature = "mcp")]
@@ -586,6 +592,8 @@ impl Sheet {
             result_trailing_zeros: result_trailing_zeros(root),
             result_exponent_threshold: result_exponent_threshold(root),
             result_imaginary_unit: result_imaginary_unit(root),
+            result_zero_threshold: result_threshold(root, RESULT_ZERO_THRESHOLD_ATTRIBUTE),
+            result_complex_threshold: result_threshold(root, RESULT_COMPLEX_THRESHOLD_ATTRIBUTE),
             cache: vec![None; size],
             defaults,
             overrides: vec![None; size],
@@ -666,6 +674,8 @@ impl Sheet {
             result_trailing_zeros: result_trailing_zeros(node),
             result_exponent_threshold: result_exponent_threshold(node),
             result_imaginary_unit: result_imaginary_unit(node),
+            result_zero_threshold: result_threshold(node, RESULT_ZERO_THRESHOLD_ATTRIBUTE),
+            result_complex_threshold: result_threshold(node, RESULT_COMPLEX_THRESHOLD_ATTRIBUTE),
             #[cfg(feature = "mcp")]
             reference_region: None,
             #[cfg(feature = "mcp")]
@@ -1977,6 +1987,10 @@ impl Sheet {
                 .result_exponent_threshold
                 .or(self.result_exponent_threshold),
             imaginary_unit: region.result_imaginary_unit.or(self.result_imaginary_unit),
+            zero_threshold: region.result_zero_threshold.or(self.result_zero_threshold),
+            complex_threshold: region
+                .result_complex_threshold
+                .or(self.result_complex_threshold),
         }
     }
 
@@ -2009,6 +2023,8 @@ pub(crate) const RESULT_PRECISION_ATTRIBUTE: &str = "result-precision";
 pub(crate) const RESULT_ZEROS_ATTRIBUTE: &str = "result-trailing-zeros";
 pub(crate) const RESULT_EXPONENT_ATTRIBUTE: &str = "result-exponent-threshold";
 pub(crate) const RESULT_IMAGINARY_ATTRIBUTE: &str = "result-imaginary-unit";
+pub(crate) const RESULT_ZERO_THRESHOLD_ATTRIBUTE: &str = "result-zero-threshold";
+pub(crate) const RESULT_COMPLEX_THRESHOLD_ATTRIBUTE: &str = "result-complex-threshold";
 pub(crate) const WORKSHEET_EXTENSION_NS: &str = "urn:list-rs:worksheet";
 
 fn result_format(node: Xml<'_, '_>) -> Option<ResultFormat> {
@@ -2034,6 +2050,17 @@ fn result_imaginary_unit(node: Xml<'_, '_>) -> Option<char> {
             "j" => Some('j'),
             _ => None,
         })
+}
+
+fn result_threshold(node: Xml<'_, '_>, attribute: &str) -> Option<ResultThreshold> {
+    match node.attribute((WORKSHEET_EXTENSION_NS, attribute))? {
+        "off" => Some(ResultThreshold::Off),
+        value => value
+            .parse::<u8>()
+            .ok()
+            .filter(|&value| value <= ResultThreshold::MAX_EXPONENT)
+            .map(ResultThreshold::Exponent),
+    }
 }
 
 #[cfg(test)]
