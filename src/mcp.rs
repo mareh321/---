@@ -219,6 +219,24 @@ impl ActiveSheet {
         }
         if error_json != Json::Null {
             fields.push(("error", error_json));
+            if let Some((origin, reason)) = self.sheet.calculation_error_origin(index) {
+                let source = &self.sheet.regions[origin];
+                let mut details = vec![
+                    ("region_id", Json::s(&source.source_id)),
+                    ("index", Json::u(origin + 1)),
+                    ("message", Json::s(reason)),
+                ];
+                if let Some(path) = &source.source_path {
+                    details.push(("path", Json::s(path.to_string_lossy())));
+                }
+                if let Some(reference) = source.reference_region {
+                    details.push((
+                        "reference_region_id",
+                        Json::s(&self.sheet.regions[reference].source_id),
+                    ));
+                }
+                fields.push(("error_origin", Json::obj(details)));
+            }
         }
         Json::obj(fields)
     }

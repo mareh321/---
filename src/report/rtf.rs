@@ -92,7 +92,11 @@ pub fn render_rtf_report(
                 styled_run(&mut rtf, text, format);
                 rtf.push_str("\\par}\n");
             } else {
-                let formula = &region.visual.formula;
+                let formula = if region.visual.formula.is_empty() {
+                    &region.label
+                } else {
+                    &region.visual.formula
+                };
                 let text = match sheet.display_with_precision(index, precision) {
                     Ok(_) if region.visual.function => formula.clone(),
                     Ok(value) if formula.ends_with('→') => format!("{formula} {value}"),

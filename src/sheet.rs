@@ -17,6 +17,10 @@ pub struct Region {
     pub label: String,
     pub text: Option<String>,
     pub imported: bool,
+    #[cfg(feature = "mcp")]
+    pub reference_region: Option<usize>,
+    #[cfg(feature = "mcp")]
+    pub source_path: Option<std::sync::Arc<Path>>,
     page_break: bool,
     disabled: bool,
     #[cfg(feature = "mcp")]
@@ -460,9 +464,13 @@ impl Sheet {
                 && kind(*node) == "component"
         });
         if let Some(node) = nested_effect {
+            let id = node
+                .ancestors()
+                .find(|&node| named(node, WS, "region"))
+                .and_then(|node| node.attribute("region-id"))
+                .unwrap_or("?");
             return Err(format!(
-                "лист содержит <{}>, который может менять порядок или значения расчётов",
-                kind(node)
+                "регион #{id} содержит <component>, который может менять порядок или значения расчётов",
             ));
         }
 
@@ -540,6 +548,10 @@ impl Sheet {
                     label: String::new(),
                     text: None,
                     imported: false,
+                    #[cfg(feature = "mcp")]
+                    reference_region: None,
+                    #[cfg(feature = "mcp")]
+                    source_path: None,
                     page_break: false,
                     disabled: false,
                     #[cfg(feature = "mcp")]
@@ -628,6 +640,10 @@ impl Sheet {
             label: String::new(),
             text: None,
             imported: false,
+            #[cfg(feature = "mcp")]
+            reference_region: None,
+            #[cfg(feature = "mcp")]
+            source_path: None,
             page_break: false,
             disabled: false,
             #[cfg(feature = "mcp")]
@@ -664,10 +680,25 @@ impl Sheet {
                 visiting.push(target_path.clone());
                 let imported = Self::import_internal(&ref_xml, target_path.parent(), visiting);
                 visiting.pop();
-                let mut child = imported?;
+                let mut child = imported.map_err(|error| {
+                    format!(
+                        "Подключение #{}, {}: {error}",
+                        region.source_id,
+                        target_path.display()
+                    )
+                })?;
                 let offset = self.regions.len();
+                #[cfg(feature = "mcp")]
+                let source_path: std::sync::Arc<Path> = target_path.into();
                 for mut child_region in child.regions.drain(..) {
                     child_region.imported = true;
+                    #[cfg(feature = "mcp")]
+                    {
+                        child_region.reference_region = Some(index);
+                        child_region
+                            .source_path
+                            .get_or_insert_with(|| source_path.clone());
+                    }
                     if let Some(Ok(expr)) = &mut child_region.formula {
                         expr.shift_refs(offset);
                     }
@@ -735,11 +766,18 @@ impl Sheet {
                 let math = content.ok_or("нет формулы")?;
                 let mut statement = math;
                 loop {
-                    statement = elements(statement)
-                        .find(|child| child.tag_name().namespace() == Some(ML))
-                        .ok_or_else(|| {
-                            format!("регион {} не содержит формулы math30", region.source_id)
-                        })?;
+                    let Some(next) =
+                        elements(statement).find(|child| child.tag_name().namespace() == Some(ML))
+                    else {
+                        region.label = "Формула".into();
+                        region.formula = Some(Err(format!(
+                            "регион #{} не содержит формулы math30",
+                            region.source_id
+                        )));
+                        self.regions[index] = region;
+                        return Ok(());
+                    };
+                    statement = next;
                     if !named(statement, ML, "provenance") {
                         break;
                     }
@@ -945,10 +983,11 @@ impl Sheet {
                         });
                     }
                     (tag, _) => {
-                        return Err(format!(
-                            "регион {} содержит неподдерживаемую операцию <{tag}>",
-                            region.source_id
-                        ))
+                        region.label = format!("<{tag}>");
+                        region.formula = Some(Err(format!(
+                            "регион #{} содержит неподдерживаемую операцию <{tag}>",
+                            region.source_id,
+                        )));
                     }
                 }
                 #[cfg(feature = "mcp")]
@@ -969,10 +1008,11 @@ impl Sheet {
             }
             Some("solveBlock") => region.text = Some("Блок решения".into()),
             Some(tag) => {
-                return Err(format!(
-                    "регион {} содержит неизвестный блок <{tag}>",
-                    region.source_id
-                ))
+                region.label = format!("<{tag}>");
+                region.formula = Some(Err(format!(
+                    "регион #{} содержит неподдерживаемый блок <{tag}>",
+                    region.source_id,
+                )));
             }
             None => region.text = Some("Пустой регион".into()),
         }
@@ -2109,11 +2149,26 @@ mod tests {
         assert!(sheet.display(0).unwrap_err().contains("размер массива"));
         assert!(sheet.display(1).unwrap_err().ends_with("#1"));
         assert_eq!(sheet.display(2).unwrap(), "42");
-        assert!(Sheet::import(&xml.replace(
+        let with_unknown = xml.replace(
             "<regions>",
-            "<regions><region top=\"4\"><component/></region>"
-        ))
-        .is_err());
+            "<regions><area><regions><region region-id=\"44\" top=\"4\"><unknownBlock key=\"keep\"/></region><region region-id=\"55\" top=\"5\"><math><m:unknown/></math></region></regions></area>",
+        );
+        #[cfg(feature = "mcp")]
+        let with_unknown = {
+            let copy = crate::editing::export_xml(&with_unknown, true).unwrap();
+            assert!(copy.contains("<unknownBlock key=\"keep\"/>"));
+            assert!(copy.contains("<m:unknown/>"));
+            assert!(!copy.contains("<m:result>"));
+            copy
+        };
+        let mut sheet = Sheet::import(&with_unknown).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display(2).unwrap(), "42");
+        assert!(sheet.display(3).unwrap_err().contains("#44"));
+        assert!(sheet.display(4).unwrap_err().contains("<unknown>"));
+        let component = with_unknown.replace("unknownBlock", "component");
+        let error = Sheet::import(&component).err().unwrap();
+        assert!(error.contains("#44") && error.contains("<component>"));
     }
 
     #[test]
@@ -2216,6 +2271,35 @@ mod tests {
         let mut reloaded = Sheet::import_from_path(&main_path).unwrap();
         reloaded.full();
         assert_eq!(reloaded.display(1).unwrap(), "20");
+
+        #[cfg(feature = "mcp")]
+        {
+            let nested_path = dir.join("nested.xmcd");
+            std::fs::write(&nested_path, wrap(
+                r#"<region region-id="18" top="10"><math disable-calc="true"><m:globalDefine><m:id>k</m:id><m:real>5</m:real></m:globalDefine></math></region>"#,
+            )).unwrap();
+            std::fs::write(
+                &lib_path,
+                wrap(r#"<region region-id="8" top="10"><reference href="nested.xmcd"/></region>"#),
+            )
+            .unwrap();
+            std::fs::write(&main_path, wrap(
+                r#"<region region-id="1" top="10"><reference href="lib.xmcd"/></region>
+                   <region region-id="2" top="30"><math><m:eval><m:id>k</m:id><m:result><m:real>99</m:real></m:result></m:eval></math></region>"#,
+            )).unwrap();
+            let mut sheet = Sheet::import_from_path(&main_path).unwrap();
+            sheet.full();
+            let (origin, reason) = sheet.calculation_error_origin(1).unwrap();
+            let source = &sheet.regions[origin];
+            assert_eq!(reason, DISABLED_CALCULATION);
+            assert_eq!(source.source_id, "18");
+            assert_eq!(source.reference_region, Some(0));
+            assert_eq!(
+                source.source_path.as_deref(),
+                Some(nested_path.canonicalize().unwrap().as_path())
+            );
+            assert!(sheet.display(1).is_err());
+        }
 
         // 2. Missing referenced file fails with clear error
         let missing_xml =

@@ -45,6 +45,10 @@ MCP-сервер запускается как отдельный процесс
 
 ## Сборка и проверка
 
+При ошибке вычисления `get_region` возвращает `error_origin` с номером
+и сообщением исходного региона. Для подключённого листа объект также
+содержит `path` и `reference_region_id` открытого листа.
+
 ```powershell
 cargo build --locked --release --features mcp --bin list-mcp
 python .\scripts\check_mcp.py .\target\release\list-mcp.exe

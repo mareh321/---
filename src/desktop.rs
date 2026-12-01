@@ -2668,8 +2668,14 @@ impl Workbench {
                             let source = &sheet.regions[origin];
                             let description = if origin == index {
                                 reason.to_owned()
-                            } else if source.imported {
-                                format!("Подключённый лист, #{} · {reason}", source.source_id)
+                            } else if let Some(path) = &source.source_path {
+                                format!(
+                                    "{} · #{} · {reason}",
+                                    path.file_name()
+                                        .unwrap_or(path.as_os_str())
+                                        .to_string_lossy(),
+                                    source.source_id
+                                )
                             } else {
                                 format!("Причина в #{} · {reason}", source.source_id)
                             };
@@ -5095,12 +5101,12 @@ impl Workbench {
             return;
         };
         let source = &self.document.sheet.regions[origin];
-        let diagnostic = if source.imported {
-            format!("Подключённый лист, #{} · {reason}", source.source_id)
+        let diagnostic = if let Some(path) = &source.source_path {
+            format!("{} · #{} · {reason}", path.display(), source.source_id)
         } else {
             format!("#{} · {reason}", source.source_id)
         };
-        let target = if source.imported { index } else { origin };
+        let target = source.reference_region.unwrap_or(origin);
         let id = self.document.sheet.regions[target].source_id.clone();
         match self.follow_region_link(&id) {
             Ok(()) => self.error = Some(diagnostic),
@@ -8199,7 +8205,11 @@ impl Workbench {
                 }
                 continue;
             }
-            let formula = &region.visual.formula;
+            let formula = if region.visual.formula.is_empty() {
+                &region.label
+            } else {
+                &region.visual.formula
+            };
             let result = self
                 .document
                 .sheet

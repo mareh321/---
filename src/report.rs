@@ -1085,7 +1085,11 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                 html.push_str(close_region);
                 continue;
             }
-            let formula = escape_html(&region.visual.formula);
+            let formula = escape_html(if region.visual.formula.is_empty() {
+                &region.label
+            } else {
+                &region.visual.formula
+            });
             match sheet.display_with_precision(idx, precision) {
                 Err(_) if region.calculation_disabled() => {
                     let _ = write!(
