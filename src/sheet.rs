@@ -2,7 +2,7 @@ use crate::eval::{ConstraintKind, Datum, Expr, SolveBlockExpr, SolveMode};
 use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
-use crate::value::{Calc, ResultFormat, Value};
+use crate::value::{Calc, NumberDisplay, ResultFormat, Value};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,8 @@ pub struct Region {
     pub text: Option<String>,
     pub imported: bool,
     pub result_format: Option<ResultFormat>,
+    pub result_precision: Option<usize>,
+    pub result_trailing_zeros: Option<bool>,
     #[cfg(feature = "mcp")]
     pub reference_region: Option<usize>,
     #[cfg(feature = "mcp")]
@@ -116,6 +118,7 @@ pub struct SnapshotReport {
 pub struct Sheet {
     pub regions: Vec<Region>,
     pub result_format: ResultFormat,
+    pub result_trailing_zeros: Option<bool>,
     cache: Vec<Option<Calc<Datum>>>,
     defaults: WorksheetDefaults,
     overrides: Vec<Option<Value>>,
@@ -551,6 +554,8 @@ impl Sheet {
                     text: None,
                     imported: false,
                     result_format: None,
+                    result_precision: None,
+                    result_trailing_zeros: None,
                     #[cfg(feature = "mcp")]
                     reference_region: None,
                     #[cfg(feature = "mcp")]
@@ -572,6 +577,7 @@ impl Sheet {
                 })
                 .collect(),
             result_format: result_format(root).unwrap_or_default(),
+            result_trailing_zeros: result_trailing_zeros(root),
             cache: vec![None; size],
             defaults,
             overrides: vec![None; size],
@@ -645,6 +651,11 @@ impl Sheet {
             text: None,
             imported: false,
             result_format: result_format(node),
+            result_precision: node
+                .attribute((WORKSHEET_EXTENSION_NS, RESULT_PRECISION_ATTRIBUTE))
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| (1..=15).contains(value)),
+            result_trailing_zeros: result_trailing_zeros(node),
             #[cfg(feature = "mcp")]
             reference_region: None,
             #[cfg(feature = "mcp")]
@@ -1097,14 +1108,14 @@ impl Sheet {
         if region.inline_math.is_empty() {
             return Some(Cow::Borrowed(rich));
         }
-        let digits = precision.unwrap_or(12);
+        let display = self.region_number_display(index, precision);
         let pending = self.calculation_pending(index);
         let rendered = rich.with_inline_results(region.inline_math.iter().map(|calculation| {
             let expression =
                 rich.body[calculation.source.start + 2..calculation.source.end - 2].trim();
             let value = match &calculation.result {
                 _ if pending => "[ожидает пересчёта]".into(),
-                Some(Ok(value)) => value.format_result(self.region_result_format(index), digits),
+                Some(Ok(value)) => value.format_result(display),
                 Some(Err(error)) => format!(
                     "[ошибка: {}]",
                     error.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1819,9 +1830,10 @@ impl Sheet {
             .ok_or("нет численного результата")?
             .as_ref()
             .map_err(Clone::clone)?;
-        let digits = precision.unwrap_or(12);
         match value {
-            Datum::Matrix(_) => Ok(value.details_result(self.region_result_format(index), digits)),
+            Datum::Matrix(_) => {
+                Ok(value.details_result(self.region_number_display(index, precision)))
+            }
             _ => self.display_with_precision(index, precision),
         }
     }
@@ -1945,10 +1957,13 @@ impl Sheet {
         self.display_with_precision(index, None)
     }
 
-    fn region_result_format(&self, index: usize) -> ResultFormat {
-        self.regions[index]
-            .result_format
-            .unwrap_or(self.result_format)
+    fn region_number_display(&self, index: usize, precision: Option<usize>) -> NumberDisplay {
+        let region = &self.regions[index];
+        NumberDisplay {
+            mode: region.result_format.unwrap_or(self.result_format),
+            digits: region.result_precision.or(precision).unwrap_or(12),
+            trailing_zeros: region.result_trailing_zeros.or(self.result_trailing_zeros),
+        }
     }
 
     pub fn display_with_precision(&self, index: usize, precision: Option<usize>) -> Calc<String> {
@@ -1957,31 +1972,37 @@ impl Sheet {
             .ok_or("нет численного результата")?
             .as_ref()
             .map_err(Clone::clone)?;
-        let digits = precision.unwrap_or(12);
-        let mode = self.region_result_format(index);
+        let display = self.region_number_display(index, precision);
         if let Some((label, unit)) = &self.regions[index].display_unit {
             let scalar = value.scalar()?;
             if matches!(label.as_str(), "°C" | "degC") {
                 let c = crate::engineering::kelvin_to_celsius(scalar)?;
-                return Ok(format!("{} {label}", c.format_result(mode, digits)));
+                return Ok(format!("{} {label}", c.format_result(display)));
             }
             if matches!(label.as_str(), "°F" | "degF") {
                 let f = crate::engineering::kelvin_to_fahrenheit(scalar)?;
-                return Ok(format!("{} {label}", f.format_result(mode, digits)));
+                return Ok(format!("{} {label}", f.format_result(display)));
             }
             let number = scalar.in_units(unit.eval(&self.cache)?.scalar()?)?;
-            return Ok(format!("{} {label}", number.format_result(mode, digits)));
+            return Ok(format!("{} {label}", number.format_result(display)));
         }
-        Ok(value.format_result(mode, digits))
+        Ok(value.format_result(display))
     }
 }
 
 pub(crate) const RESULT_FORMAT_ATTRIBUTE: &str = "result-display";
+pub(crate) const RESULT_PRECISION_ATTRIBUTE: &str = "result-precision";
+pub(crate) const RESULT_ZEROS_ATTRIBUTE: &str = "result-trailing-zeros";
 pub(crate) const WORKSHEET_EXTENSION_NS: &str = "urn:list-rs:worksheet";
 
 fn result_format(node: Xml<'_, '_>) -> Option<ResultFormat> {
     node.attribute((WORKSHEET_EXTENSION_NS, RESULT_FORMAT_ATTRIBUTE))
         .and_then(ResultFormat::from_key)
+}
+
+fn result_trailing_zeros(node: Xml<'_, '_>) -> Option<bool> {
+    node.attribute((WORKSHEET_EXTENSION_NS, RESULT_ZEROS_ATTRIBUTE))
+        .and_then(|value| value.parse().ok())
 }
 
 #[cfg(test)]

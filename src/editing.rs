@@ -4013,10 +4013,16 @@ pub fn read_sheet_precision(xml: &str) -> Calc<Option<usize>> {
     Ok(precision)
 }
 
-pub fn result_format_edit(
+pub enum ResultDisplayEdit {
+    Format(Option<crate::ResultFormat>),
+    RegionPrecision(Option<usize>),
+    TrailingZeros(Option<bool>),
+}
+
+pub fn result_display_edit(
     xml: &str,
     region_id: Option<&str>,
-    format: Option<crate::ResultFormat>,
+    change: &ResultDisplayEdit,
 ) -> Calc<(Range<usize>, String)> {
     let doc = document(xml)?;
     let node = if let Some(id) = region_id {
@@ -4027,13 +4033,29 @@ pub fn result_format_edit(
         doc.root_element()
     };
     let (start, end) = region_open_range(xml, node)?;
-    let opening = set_region_extension(
-        xml,
-        node,
-        &xml[start..end],
-        crate::sheet::RESULT_FORMAT_ATTRIBUTE,
-        format.map_or("inherit", crate::ResultFormat::key),
-    );
+    use crate::sheet::{
+        RESULT_FORMAT_ATTRIBUTE, RESULT_PRECISION_ATTRIBUTE, RESULT_ZEROS_ATTRIBUTE,
+    };
+    let (attribute, value) = match *change {
+        ResultDisplayEdit::Format(format) => (
+            RESULT_FORMAT_ATTRIBUTE,
+            format.map_or("inherit", crate::ResultFormat::key).into(),
+        ),
+        ResultDisplayEdit::RegionPrecision(precision) => {
+            if region_id.is_none() || precision.is_some_and(|digits| !(1..=15).contains(&digits)) {
+                return Err("Для региона укажите разрядность от 1 до 15".into());
+            }
+            (
+                RESULT_PRECISION_ATTRIBUTE,
+                precision.map_or_else(|| "inherit".into(), |digits| digits.to_string()),
+            )
+        }
+        ResultDisplayEdit::TrailingZeros(zeros) => (
+            RESULT_ZEROS_ATTRIBUTE,
+            zeros.map_or_else(|| "inherit".into(), |value| value.to_string()),
+        ),
+    };
+    let opening = set_region_extension(xml, node, &xml[start..end], attribute, &value);
     Ok((start..end, opening))
 }
 

@@ -5157,14 +5157,16 @@ impl Workbench {
         }
     }
 
-    fn apply_result_format(&mut self, index: Option<usize>, format: Option<list_rs::ResultFormat>) {
+    fn apply_result_display(&mut self, index: Option<usize>, change: editing::ResultDisplayEdit) {
+        use editing::ResultDisplayEdit;
         let id = index.map(|index| self.document.sheet.regions[index].source_id.as_str());
-        let change = editing::result_format_edit(&self.document.xml, id, format).and_then(|edit| {
-            let old_end = edit.0.end;
-            let delta = edit.1.len() as isize - edit.0.len() as isize;
-            editing::patch(&self.document.xml, vec![edit]).map(|xml| (xml, old_end, delta))
-        });
-        let (xml, old_end, delta) = match change {
+        let patch =
+            editing::result_display_edit(&self.document.xml, id, &change).and_then(|edit| {
+                let old_end = edit.0.end;
+                let delta = edit.1.len() as isize - edit.0.len() as isize;
+                editing::patch(&self.document.xml, vec![edit]).map(|xml| (xml, old_end, delta))
+            });
+        let (xml, old_end, delta) = match patch {
             Ok(change) => change,
             Err(error) => {
                 self.error = Some(error);
@@ -5183,9 +5185,26 @@ impl Workbench {
             }
         }
         if let Some(index) = index {
-            self.document.sheet.regions[index].result_format = format;
+            let region = &mut self.document.sheet.regions[index];
+            match change {
+                ResultDisplayEdit::Format(format) => region.result_format = format,
+                ResultDisplayEdit::RegionPrecision(precision) => {
+                    region.result_precision = precision
+                }
+                ResultDisplayEdit::TrailingZeros(zeros) => region.result_trailing_zeros = zeros,
+            }
         } else {
-            self.document.sheet.result_format = format.unwrap_or_default();
+            match change {
+                ResultDisplayEdit::Format(format) => {
+                    self.document.sheet.result_format = format.unwrap_or_default()
+                }
+                ResultDisplayEdit::TrailingZeros(zeros) => {
+                    self.document.sheet.result_trailing_zeros = zeros
+                }
+                ResultDisplayEdit::RegionPrecision(_) => {
+                    unreachable!("region precision requires a region")
+                }
+            }
         }
         self.record_undo(before);
         if let Some(index) = self.selected {
@@ -6116,6 +6135,7 @@ impl Workbench {
     }
 
     fn result_format_options(&mut self, ui: &mut egui::Ui, index: Option<usize>) {
+        use editing::ResultDisplayEdit;
         use list_rs::ResultFormat;
         let current = if let Some(index) = index {
             self.document.sheet.regions[index].result_format
@@ -6128,7 +6148,7 @@ impl Workbench {
                 .clicked()
         {
             if current.is_some() {
-                self.apply_result_format(index, None);
+                self.apply_result_display(index, ResultDisplayEdit::Format(None));
             }
             ui.close();
             return;
@@ -6143,12 +6163,57 @@ impl Workbench {
             };
             if ui.selectable_label(current == Some(mode), label).clicked() {
                 if current != Some(mode) {
-                    self.apply_result_format(index, Some(mode));
+                    self.apply_result_display(index, ResultDisplayEdit::Format(Some(mode)));
                 }
                 ui.close();
-                break;
+                return;
             }
         }
+        ui.separator();
+        if let Some(index) = index {
+            let precision = self.document.sheet.regions[index].result_precision;
+            ui.menu_button("Разрядность региона", |ui| {
+                for value in std::iter::once(None).chain((1..=15).map(Some)) {
+                    let label =
+                        value.map_or_else(|| "Как на листе".into(), |digits| digits.to_string());
+                    if ui.selectable_label(value == precision, label).clicked() {
+                        if value != precision {
+                            self.apply_result_display(
+                                Some(index),
+                                ResultDisplayEdit::RegionPrecision(value),
+                            );
+                        }
+                        ui.close();
+                        break;
+                    }
+                }
+            });
+        }
+        let zeros = index.map_or(self.document.sheet.result_trailing_zeros, |index| {
+            self.document.sheet.regions[index].result_trailing_zeros
+        });
+        ui.menu_button("Конечные нули", |ui| {
+            for (value, label) in [
+                (
+                    None,
+                    if index.is_some() {
+                        "Как на листе"
+                    } else {
+                        "По формату"
+                    },
+                ),
+                (Some(true), "Показывать"),
+                (Some(false), "Убирать"),
+            ] {
+                if ui.selectable_label(value == zeros, label).clicked() {
+                    if value != zeros {
+                        self.apply_result_display(index, ResultDisplayEdit::TrailingZeros(value));
+                    }
+                    ui.close();
+                    break;
+                }
+            }
+        });
     }
 
     fn toolbar(&mut self, ctx: &egui::Context) {
@@ -11157,6 +11222,7 @@ mod tests {
 
     #[test]
     fn result_formats_inherit_round_trip_and_leave_calculations_unchanged() {
+        use editing::ResultDisplayEdit::Format;
         use list_rs::ResultFormat;
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
@@ -11181,10 +11247,10 @@ mod tests {
         let before = app.document.export().unwrap();
         let original = Worksheet::load(&before, "Report".into(), None).unwrap();
         app.apply_precision(Some(3));
-        app.apply_result_format(None, Some(ResultFormat::Engineering));
+        app.apply_result_display(None, Format(Some(ResultFormat::Engineering)));
         app.select(fraction);
-        app.apply_result_format(Some(fraction), Some(ResultFormat::Fraction));
-        app.apply_result_format(Some(matrix), Some(ResultFormat::Fixed));
+        app.apply_result_display(Some(fraction), Format(Some(ResultFormat::Fraction)));
+        app.apply_result_display(Some(matrix), Format(Some(ResultFormat::Fixed)));
 
         assert_eq!(
             app.document
@@ -11224,7 +11290,7 @@ mod tests {
         assert!(html.contains("12.500e3") && html.contains("1/3") && html.contains("0.250"));
         app.undo();
         assert_eq!(app.document.sheet.regions[matrix].result_format, None);
-        app.apply_result_format(Some(fraction), None);
+        app.apply_result_display(Some(fraction), Format(None));
         assert_eq!(app.document.sheet.regions[fraction].result_format, None);
         assert_eq!(
             app.document
@@ -11234,7 +11300,7 @@ mod tests {
             "333.333e-3"
         );
         app.document.set_automatic_recalculation(false);
-        app.apply_result_format(None, Some(ResultFormat::Scientific));
+        app.apply_result_display(None, Format(Some(ResultFormat::Scientific)));
         assert_eq!(
             app.document
                 .sheet
@@ -11246,6 +11312,65 @@ mod tests {
         let reopened =
             Worksheet::load(&app.document.export().unwrap(), "Report".into(), None).unwrap();
         assert_eq!(reopened.sheet.input_value(pressure), Some(25000.));
+    }
+
+    #[test]
+    fn result_precision_and_zeros_inherit_independently_in_reports() {
+        use editing::ResultDisplayEdit::{Format, RegionPrecision, TrailingZeros};
+        use list_rs::ResultFormat;
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let first = app
+            .document
+            .insert(
+                Pos2::new(25., 35.),
+                editing::NewRegion::Formula("1.234567 ="),
+            )
+            .unwrap();
+        let second = app
+            .document
+            .insert(
+                Pos2::new(25., 85.),
+                editing::NewRegion::Formula("[1, 12.5; 30, 2] ="),
+            )
+            .unwrap();
+        app.apply_precision(Some(3));
+        app.apply_result_display(None, Format(Some(ResultFormat::Fixed)));
+        app.apply_result_display(None, TrailingZeros(Some(false)));
+        app.apply_result_display(Some(first), RegionPrecision(Some(2)));
+        app.apply_result_display(Some(second), TrailingZeros(Some(true)));
+        app.document.set_automatic_recalculation(false);
+        app.apply_result_display(Some(second), RegionPrecision(Some(4)));
+        assert_eq!(
+            app.document
+                .sheet
+                .display_with_precision(first, Some(3))
+                .unwrap(),
+            "1.23"
+        );
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(second, Some(3))
+                .unwrap(),
+            "1.0000\t12.5000\n30.0000\t2.0000"
+        );
+        let mut reopened =
+            Worksheet::load(&app.document.export().unwrap(), "Report".into(), None).unwrap();
+        reopened.sheet.full();
+        assert_eq!(reopened.sheet.result_trailing_zeros, Some(false));
+        assert_eq!(reopened.sheet.regions[second].result_precision, Some(4));
+        let html = reopened.build_html_report();
+        assert!(html.contains("= 1.23<") && html.contains("30.0000"));
+        app.apply_result_display(Some(second), RegionPrecision(None));
+        app.apply_result_display(Some(second), TrailingZeros(None));
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(second, Some(3))
+                .unwrap(),
+            "1\t12.5\n30\t2"
+        );
     }
 
     #[test]

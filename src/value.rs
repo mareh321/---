@@ -10,6 +10,10 @@ pub fn display_number(number: f64) -> String {
 }
 
 pub fn display_number_precision(number: f64, digits: usize) -> String {
+    general_number(number, digits, false)
+}
+
+fn general_number(number: f64, digits: usize, keep_zeros: bool) -> String {
     let digits = digits.clamp(1, 15);
     let frac = digits - 1;
     let number = if number == 0. { 0. } else { number };
@@ -22,15 +26,27 @@ pub fn display_number_precision(number: f64, digits: usize) -> String {
     if (-4..exp_hi).contains(&exponent) {
         let precision = (frac as i32 - exponent).max(0) as usize;
         let decimal = format!("{number:.precision$}");
-        if precision > 0 {
+        if precision > 0 && !keep_zeros {
             return decimal.trim_end_matches('0').trim_end_matches('.').into();
         }
         return decimal;
     }
     format!(
         "{}e{exponent}",
-        mantissa.trim_end_matches('0').trim_end_matches('.')
+        if keep_zeros {
+            mantissa
+        } else {
+            trim_decimal_zeros(mantissa)
+        }
     )
+}
+
+fn trim_decimal_zeros(mantissa: &str) -> &str {
+    if mantissa.contains('.') {
+        mantissa.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        mantissa
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,16 +81,27 @@ impl ResultFormat {
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|mode| mode.key() == key)
     }
+}
 
-    pub(crate) fn number(self, number: f64, digits: usize) -> String {
+#[derive(Clone, Copy)]
+pub(crate) struct NumberDisplay {
+    pub mode: ResultFormat,
+    pub digits: usize,
+    pub trailing_zeros: Option<bool>,
+}
+
+impl NumberDisplay {
+    pub(crate) fn number(self, number: f64) -> String {
         if !number.is_finite() {
             return number.to_string();
         }
-        let digits = digits.clamp(1, 15);
+        let digits = self.digits.clamp(1, 15);
         let number = if number == 0. { 0. } else { number };
-        match self {
-            Self::General => display_number_precision(number, digits),
-            Self::Fixed => {
+        let formatted = match self.mode {
+            ResultFormat::General => {
+                return general_number(number, digits, self.trailing_zeros == Some(true))
+            }
+            ResultFormat::Fixed => {
                 let result = format!("{number:.digits$}");
                 match result.strip_prefix('-') {
                     Some(unsigned) if unsigned.bytes().all(|c| matches!(c, b'0' | b'.')) => {
@@ -83,8 +110,8 @@ impl ResultFormat {
                     _ => result,
                 }
             }
-            Self::Scientific => format!("{number:.digits$e}"),
-            Self::Engineering => {
+            ResultFormat::Scientific => format!("{number:.digits$e}"),
+            ResultFormat::Engineering => {
                 // Redistribute the leading digits before rounding, without powers
                 // of ten that could underflow for subnormal numbers.
                 let scientific = format!("{number:.16e}");
@@ -99,9 +126,19 @@ impl ResultFormat {
                 }
                 format!("{rounded}e{engineering}")
             }
-            Self::Fraction => {
-                fraction(number, digits).unwrap_or_else(|| display_number_precision(number, digits))
+            ResultFormat::Fraction => {
+                return fraction(number, digits).unwrap_or_else(|| {
+                    general_number(number, digits, self.trailing_zeros == Some(true))
+                });
             }
+        };
+        if self.trailing_zeros != Some(false) {
+            return formatted;
+        }
+        if let Some((mantissa, exponent)) = formatted.split_once('e') {
+            format!("{}e{exponent}", trim_decimal_zeros(mantissa))
+        } else {
+            trim_decimal_zeros(&formatted).to_owned()
         }
     }
 }
@@ -498,11 +535,15 @@ impl Value {
 
 impl Value {
     pub fn format_precision(&self, digits: usize) -> String {
-        self.format_result(ResultFormat::General, digits)
+        self.format_result(NumberDisplay {
+            mode: ResultFormat::General,
+            digits,
+            trailing_zeros: None,
+        })
     }
 
-    pub(crate) fn format_result(&self, mode: ResultFormat, digits: usize) -> String {
-        let number = |value| mode.number(value, digits);
+    pub(crate) fn format_result(&self, display: NumberDisplay) -> String {
+        let number = |value| display.number(value);
         let mut out = if self.imaginary == 0. {
             number(self.number)
         } else if self.number == 0. {
@@ -550,15 +591,39 @@ mod tests {
 
     #[test]
     fn output_modes_handle_rounding_and_small_exponents() {
-        assert_eq!(ResultFormat::Engineering.number(999_999.5, 2), "1.00e6");
-        assert_eq!(ResultFormat::Engineering.number(0.000012, 2), "12.00e-6");
+        let out = |mode, number, digits| {
+            NumberDisplay {
+                mode,
+                digits,
+                trailing_zeros: None,
+            }
+            .number(number)
+        };
+        assert_eq!(out(ResultFormat::Engineering, 999_999.5, 2), "1.00e6");
+        assert_eq!(out(ResultFormat::Engineering, 0.000012, 2), "12.00e-6");
         assert_eq!(
-            ResultFormat::Engineering.number(f64::from_bits(1), 2),
+            out(ResultFormat::Engineering, f64::from_bits(1), 2),
             "4.94e-324"
         );
-        assert_eq!(ResultFormat::Fixed.number(-0.0001, 2), "0.00");
-        assert_eq!(ResultFormat::Scientific.number(12., 3), "1.200e1");
-        assert_eq!(ResultFormat::Fraction.number(-0.125, 3), "-1/8");
-        assert_eq!(ResultFormat::Fraction.number(1e-10, 3), "1e-10");
+        assert_eq!(out(ResultFormat::Fixed, -0.0001, 2), "0.00");
+        assert_eq!(out(ResultFormat::Scientific, 12., 3), "1.200e1");
+        assert_eq!(out(ResultFormat::Fraction, -0.125, 3), "-1/8");
+        assert_eq!(out(ResultFormat::Fraction, 1e-10, 3), "1e-10");
+        let zeros = |mode, number, digits, keep| {
+            NumberDisplay {
+                mode,
+                digits,
+                trailing_zeros: Some(keep),
+            }
+            .number(number)
+        };
+        assert_eq!(zeros(ResultFormat::General, 12., 4, true), "12.00");
+        assert_eq!(zeros(ResultFormat::General, 1e9, 3, true), "1.00e9");
+        assert_eq!(zeros(ResultFormat::Fixed, 1200., 4, false), "1200");
+        assert_eq!(zeros(ResultFormat::Scientific, 12., 3, false), "1.2e1");
+        assert_eq!(
+            zeros(ResultFormat::Engineering, 0.000012, 2, false),
+            "12e-6"
+        );
     }
 }
