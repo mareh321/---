@@ -5192,6 +5192,10 @@ impl Workbench {
                     region.result_precision = precision
                 }
                 ResultDisplayEdit::TrailingZeros(zeros) => region.result_trailing_zeros = zeros,
+                ResultDisplayEdit::ExponentThreshold(threshold) => {
+                    region.result_exponent_threshold = threshold
+                }
+                ResultDisplayEdit::ImaginaryUnit(unit) => region.result_imaginary_unit = unit,
             }
         } else {
             match change {
@@ -5200,6 +5204,12 @@ impl Workbench {
                 }
                 ResultDisplayEdit::TrailingZeros(zeros) => {
                     self.document.sheet.result_trailing_zeros = zeros
+                }
+                ResultDisplayEdit::ExponentThreshold(threshold) => {
+                    self.document.sheet.result_exponent_threshold = threshold
+                }
+                ResultDisplayEdit::ImaginaryUnit(unit) => {
+                    self.document.sheet.result_imaginary_unit = unit
                 }
                 ResultDisplayEdit::RegionPrecision(_) => {
                     unreachable!("region precision requires a region")
@@ -6208,6 +6218,52 @@ impl Workbench {
                 if ui.selectable_label(value == zeros, label).clicked() {
                     if value != zeros {
                         self.apply_result_display(index, ResultDisplayEdit::TrailingZeros(value));
+                    }
+                    ui.close();
+                    break;
+                }
+            }
+        });
+        let threshold = index.map_or(self.document.sheet.result_exponent_threshold, |index| {
+            self.document.sheet.regions[index].result_exponent_threshold
+        });
+        ui.menu_button("Порог показателя (Общий)", |ui| {
+            for value in std::iter::once(None).chain((1..=15).map(Some)) {
+                let label = match value {
+                    Some(limit) => format!("|показатель| ≥ {limit}"),
+                    None if index.is_some() => "Как на листе".into(),
+                    None => "Авто".into(),
+                };
+                if ui.selectable_label(value == threshold, label).clicked() {
+                    if value != threshold {
+                        self.apply_result_display(
+                            index,
+                            ResultDisplayEdit::ExponentThreshold(value),
+                        );
+                    }
+                    ui.close();
+                    break;
+                }
+            }
+        });
+        let unit = index.map_or(self.document.sheet.result_imaginary_unit, |index| {
+            self.document.sheet.regions[index].result_imaginary_unit
+        });
+        ui.menu_button("Мнимая единица", |ui| {
+            let options = if index.is_some() {
+                &[(None, "Как на листе"), (Some('i'), "i"), (Some('j'), "j")][..]
+            } else {
+                &[(Some('i'), "i"), (Some('j'), "j")][..]
+            };
+            for &(value, label) in options {
+                let current = if index.is_some() {
+                    unit
+                } else {
+                    unit.or(Some('i'))
+                };
+                if ui.selectable_label(value == current, label).clicked() {
+                    if value != current {
+                        self.apply_result_display(index, ResultDisplayEdit::ImaginaryUnit(value));
                     }
                     ui.close();
                     break;
@@ -11370,6 +11426,76 @@ mod tests {
                 .details_with_precision(second, Some(3))
                 .unwrap(),
             "1\t12.5\n30\t2"
+        );
+    }
+
+    #[test]
+    fn result_exponent_and_imaginary_settings_round_trip() {
+        use editing::ResultDisplayEdit::{ExponentThreshold, ImaginaryUnit};
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let scalar = app
+            .document
+            .insert(Pos2::new(25., 35.), editing::NewRegion::Formula("1000 ="))
+            .unwrap();
+        let matrix = app
+            .document
+            .insert(
+                Pos2::new(25., 85.),
+                editing::NewRegion::Formula("[1000 + 2*i, -3*i; 1, 0] ="),
+            )
+            .unwrap();
+
+        app.document.set_automatic_recalculation(false);
+        app.apply_result_display(None, ExponentThreshold(Some(3)));
+        app.apply_result_display(None, ImaginaryUnit(Some('j')));
+        app.apply_result_display(Some(matrix), ExponentThreshold(Some(4)));
+        assert_eq!(app.document.sheet.display(scalar).unwrap(), "1e3");
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(matrix, None)
+                .unwrap(),
+            "1000 + 2j\t-3j\n1\t0"
+        );
+        let matrix_id = &app.document.sheet.regions[matrix].source_id;
+        assert!(editing::result_display_edit(
+            &app.document.xml,
+            Some(matrix_id),
+            &ExponentThreshold(Some(0)),
+        )
+        .is_err());
+        assert!(
+            editing::result_display_edit(&app.document.xml, None, &ImaginaryUnit(Some('k')),)
+                .is_err()
+        );
+        let mut reopened =
+            Worksheet::load(&app.document.export().unwrap(), "Report".into(), None).unwrap();
+        reopened.sheet.full();
+        let html = reopened.build_html_report();
+        assert!(html.contains("= 1e3<") && html.contains("1000 + 2j"));
+        assert!(reopened
+            .sheet
+            .export_csv(matrix, ',', None)
+            .unwrap()
+            .contains("1000 + 2i"));
+
+        app.apply_result_display(Some(matrix), ImaginaryUnit(Some('i')));
+        app.apply_result_display(Some(matrix), ExponentThreshold(None));
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(matrix, None)
+                .unwrap(),
+            "1e3 + 2i\t-3i\n1\t0"
+        );
+        app.apply_result_display(Some(matrix), ImaginaryUnit(None));
+        assert_eq!(
+            app.document
+                .sheet
+                .details_with_precision(matrix, None)
+                .unwrap(),
+            "1e3 + 2j\t-3j\n1\t0"
         );
     }
 

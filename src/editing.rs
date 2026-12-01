@@ -4017,6 +4017,8 @@ pub enum ResultDisplayEdit {
     Format(Option<crate::ResultFormat>),
     RegionPrecision(Option<usize>),
     TrailingZeros(Option<bool>),
+    ExponentThreshold(Option<u8>),
+    ImaginaryUnit(Option<char>),
 }
 
 pub fn result_display_edit(
@@ -4034,7 +4036,8 @@ pub fn result_display_edit(
     };
     let (start, end) = region_open_range(xml, node)?;
     use crate::sheet::{
-        RESULT_FORMAT_ATTRIBUTE, RESULT_PRECISION_ATTRIBUTE, RESULT_ZEROS_ATTRIBUTE,
+        RESULT_EXPONENT_ATTRIBUTE, RESULT_FORMAT_ATTRIBUTE, RESULT_IMAGINARY_ATTRIBUTE,
+        RESULT_PRECISION_ATTRIBUTE, RESULT_ZEROS_ATTRIBUTE,
     };
     let (attribute, value) = match *change {
         ResultDisplayEdit::Format(format) => (
@@ -4054,6 +4057,24 @@ pub fn result_display_edit(
             RESULT_ZEROS_ATTRIBUTE,
             zeros.map_or_else(|| "inherit".into(), |value| value.to_string()),
         ),
+        ResultDisplayEdit::ExponentThreshold(threshold) => {
+            if threshold.is_some_and(|value| !(1..=15).contains(&value)) {
+                return Err("Укажите порог от 1 до 15".into());
+            }
+            (
+                RESULT_EXPONENT_ATTRIBUTE,
+                threshold.map_or_else(|| "inherit".into(), |value| value.to_string()),
+            )
+        }
+        ResultDisplayEdit::ImaginaryUnit(unit) => {
+            if unit.is_some_and(|value| !matches!(value, 'i' | 'j')) {
+                return Err("Укажите обозначение i или j".into());
+            }
+            (
+                RESULT_IMAGINARY_ATTRIBUTE,
+                unit.map_or_else(|| "inherit".into(), |value| value.to_string()),
+            )
+        }
     };
     let opening = set_region_extension(xml, node, &xml[start..end], attribute, &value);
     Ok((start..end, opening))

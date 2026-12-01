@@ -10,10 +10,13 @@ pub fn display_number(number: f64) -> String {
 }
 
 pub fn display_number_precision(number: f64, digits: usize) -> String {
-    general_number(number, digits, false)
+    general_number(number, digits, false, None)
 }
 
-fn general_number(number: f64, digits: usize, keep_zeros: bool) -> String {
+fn general_number(number: f64, digits: usize, keep_zeros: bool, threshold: Option<u8>) -> String {
+    if !number.is_finite() {
+        return number.to_string();
+    }
     let digits = digits.clamp(1, 15);
     let frac = digits - 1;
     let number = if number == 0. { 0. } else { number };
@@ -22,8 +25,11 @@ fn general_number(number: f64, digits: usize, keep_zeros: bool) -> String {
         .split_once('e')
         .expect("формат e содержит показатель степени");
     let exponent: i32 = exponent.parse().expect("показатель степени — целое число");
-    let exp_hi = (digits as i32).max(4);
-    if (-4..exp_hi).contains(&exponent) {
+    let decimal_exponents = threshold.map_or(-4..(digits as i32).max(4), |limit| {
+        let limit = i32::from(limit);
+        (1 - limit)..limit
+    });
+    if decimal_exponents.contains(&exponent) {
         let precision = (frac as i32 - exponent).max(0) as usize;
         let decimal = format!("{number:.precision$}");
         if precision > 0 && !keep_zeros {
@@ -83,11 +89,13 @@ impl ResultFormat {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct NumberDisplay {
     pub mode: ResultFormat,
     pub digits: usize,
     pub trailing_zeros: Option<bool>,
+    pub exponent_threshold: Option<u8>,
+    pub imaginary_unit: Option<char>,
 }
 
 impl NumberDisplay {
@@ -99,7 +107,12 @@ impl NumberDisplay {
         let number = if number == 0. { 0. } else { number };
         let formatted = match self.mode {
             ResultFormat::General => {
-                return general_number(number, digits, self.trailing_zeros == Some(true))
+                return general_number(
+                    number,
+                    digits,
+                    self.trailing_zeros == Some(true),
+                    self.exponent_threshold,
+                );
             }
             ResultFormat::Fixed => {
                 let result = format!("{number:.digits$}");
@@ -128,7 +141,7 @@ impl NumberDisplay {
             }
             ResultFormat::Fraction => {
                 return fraction(number, digits).unwrap_or_else(|| {
-                    general_number(number, digits, self.trailing_zeros == Some(true))
+                    general_number(number, digits, self.trailing_zeros == Some(true), None)
                 });
             }
         };
@@ -538,16 +551,17 @@ impl Value {
         self.format_result(NumberDisplay {
             mode: ResultFormat::General,
             digits,
-            trailing_zeros: None,
+            ..NumberDisplay::default()
         })
     }
 
     pub(crate) fn format_result(&self, display: NumberDisplay) -> String {
         let number = |value| display.number(value);
+        let imaginary_unit = display.imaginary_unit.unwrap_or('i');
         let mut out = if self.imaginary == 0. {
             number(self.number)
         } else if self.number == 0. {
-            format!("{}i", number(self.imaginary))
+            format!("{}{imaginary_unit}", number(self.imaginary))
         } else {
             let sign = if self.imaginary.is_sign_negative() {
                 '-'
@@ -555,7 +569,7 @@ impl Value {
                 '+'
             };
             format!(
-                "{} {sign} {}i",
+                "{} {sign} {}{imaginary_unit}",
                 number(self.number),
                 number(self.imaginary.abs())
             )
@@ -595,7 +609,7 @@ mod tests {
             NumberDisplay {
                 mode,
                 digits,
-                trailing_zeros: None,
+                ..NumberDisplay::default()
             }
             .number(number)
         };
@@ -614,6 +628,7 @@ mod tests {
                 mode,
                 digits,
                 trailing_zeros: Some(keep),
+                ..NumberDisplay::default()
             }
             .number(number)
         };
@@ -625,5 +640,20 @@ mod tests {
             zeros(ResultFormat::Engineering, 0.000012, 2, false),
             "12e-6"
         );
+    }
+
+    #[test]
+    fn result_exponent_threshold_applies_after_rounding() {
+        let general = NumberDisplay {
+            mode: ResultFormat::General,
+            digits: 3,
+            exponent_threshold: Some(3),
+            ..NumberDisplay::default()
+        };
+        assert_eq!(general.number(0.), "0");
+        assert_eq!(general.number(999.), "999");
+        assert_eq!(general.number(999.9), "1e3");
+        assert_eq!(general.number(0.01), "0.01");
+        assert_eq!(general.number(0.001), "1e-3");
     }
 }

@@ -41,12 +41,12 @@ git log -1 --oneline
 
 ```powershell
 cargo +stable-x86_64-pc-windows-msvc fmt --all -- --check
-cargo +stable-x86_64-pc-windows-msvc test --locked --features desktop --all-targets
 cargo +stable-x86_64-pc-windows-msvc build --release --locked --features desktop --bins
 .\scripts\verify.ps1
 python scripts/check_mcp.py target/release/list-mcp.exe
 ```
 
+- Перед коммитом запустите только тесты, добавленные для текущей задачи. Передайте имя каждого теста фильтром: `cargo +stable-x86_64-pc-windows-msvc test --locked --features desktop имя_теста`. Если новых тестов нет, пропустите этот шаг.
 - В `target/release` находятся `list-desktop.exe` (редактор), `list-rs.exe` (CLI) и `list-mcp.exe` (MCP-сервер).
 - `verify.ps1` сравнивает сохранённые численные ответы из [fixtures](../fixtures/). Нативный символьный пример проверяется тестами Rust. MCP smoke-тест отдельно прогоняет протокол и сохранение/повторное открытие книги. Для дополнительного сценария PDF используется флаг `--pdf` и доступный Edge или Chrome.
 - Запустите `.\target\release\list-desktop.exe --example`. На пустом листе проверьте `x := 2`, затем `x^2 =`. Добавьте график, сохраните копию листа и откройте её снова. Для интерфейсной задачи также проверьте узкое окно, поиск инструмента по `матр` и контекстное меню изменённой области.

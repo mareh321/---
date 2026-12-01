@@ -20,6 +20,8 @@ pub struct Region {
     pub result_format: Option<ResultFormat>,
     pub result_precision: Option<usize>,
     pub result_trailing_zeros: Option<bool>,
+    pub result_exponent_threshold: Option<u8>,
+    pub result_imaginary_unit: Option<char>,
     #[cfg(feature = "mcp")]
     pub reference_region: Option<usize>,
     #[cfg(feature = "mcp")]
@@ -119,6 +121,8 @@ pub struct Sheet {
     pub regions: Vec<Region>,
     pub result_format: ResultFormat,
     pub result_trailing_zeros: Option<bool>,
+    pub result_exponent_threshold: Option<u8>,
+    pub result_imaginary_unit: Option<char>,
     cache: Vec<Option<Calc<Datum>>>,
     defaults: WorksheetDefaults,
     overrides: Vec<Option<Value>>,
@@ -556,6 +560,8 @@ impl Sheet {
                     result_format: None,
                     result_precision: None,
                     result_trailing_zeros: None,
+                    result_exponent_threshold: None,
+                    result_imaginary_unit: None,
                     #[cfg(feature = "mcp")]
                     reference_region: None,
                     #[cfg(feature = "mcp")]
@@ -578,6 +584,8 @@ impl Sheet {
                 .collect(),
             result_format: result_format(root).unwrap_or_default(),
             result_trailing_zeros: result_trailing_zeros(root),
+            result_exponent_threshold: result_exponent_threshold(root),
+            result_imaginary_unit: result_imaginary_unit(root),
             cache: vec![None; size],
             defaults,
             overrides: vec![None; size],
@@ -656,6 +664,8 @@ impl Sheet {
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|value| (1..=15).contains(value)),
             result_trailing_zeros: result_trailing_zeros(node),
+            result_exponent_threshold: result_exponent_threshold(node),
+            result_imaginary_unit: result_imaginary_unit(node),
             #[cfg(feature = "mcp")]
             reference_region: None,
             #[cfg(feature = "mcp")]
@@ -1963,6 +1973,10 @@ impl Sheet {
             mode: region.result_format.unwrap_or(self.result_format),
             digits: region.result_precision.or(precision).unwrap_or(12),
             trailing_zeros: region.result_trailing_zeros.or(self.result_trailing_zeros),
+            exponent_threshold: region
+                .result_exponent_threshold
+                .or(self.result_exponent_threshold),
+            imaginary_unit: region.result_imaginary_unit.or(self.result_imaginary_unit),
         }
     }
 
@@ -1993,6 +2007,8 @@ impl Sheet {
 pub(crate) const RESULT_FORMAT_ATTRIBUTE: &str = "result-display";
 pub(crate) const RESULT_PRECISION_ATTRIBUTE: &str = "result-precision";
 pub(crate) const RESULT_ZEROS_ATTRIBUTE: &str = "result-trailing-zeros";
+pub(crate) const RESULT_EXPONENT_ATTRIBUTE: &str = "result-exponent-threshold";
+pub(crate) const RESULT_IMAGINARY_ATTRIBUTE: &str = "result-imaginary-unit";
 pub(crate) const WORKSHEET_EXTENSION_NS: &str = "urn:list-rs:worksheet";
 
 fn result_format(node: Xml<'_, '_>) -> Option<ResultFormat> {
@@ -2003,6 +2019,21 @@ fn result_format(node: Xml<'_, '_>) -> Option<ResultFormat> {
 fn result_trailing_zeros(node: Xml<'_, '_>) -> Option<bool> {
     node.attribute((WORKSHEET_EXTENSION_NS, RESULT_ZEROS_ATTRIBUTE))
         .and_then(|value| value.parse().ok())
+}
+
+fn result_exponent_threshold(node: Xml<'_, '_>) -> Option<u8> {
+    node.attribute((WORKSHEET_EXTENSION_NS, RESULT_EXPONENT_ATTRIBUTE))
+        .and_then(|value| value.parse().ok())
+        .filter(|value| (1..=15).contains(value))
+}
+
+fn result_imaginary_unit(node: Xml<'_, '_>) -> Option<char> {
+    node.attribute((WORKSHEET_EXTENSION_NS, RESULT_IMAGINARY_ATTRIBUTE))
+        .and_then(|value| match value {
+            "i" => Some('i'),
+            "j" => Some('j'),
+            _ => None,
+        })
 }
 
 #[cfg(test)]

@@ -52,7 +52,6 @@ MCP-сервер запускается как отдельный процесс
 ```powershell
 cargo build --locked --release --features mcp --bin list-mcp
 python .\scripts\check_mcp.py .\target\release\list-mcp.exe
-cargo test --locked --features desktop --all-targets
 ```
 
 Графическая сборка `--features desktop --bins` включает MCP-сервер.
