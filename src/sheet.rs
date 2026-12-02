@@ -2,7 +2,9 @@ use crate::eval::{CachedValue, ConstraintKind, Datum, Expr, NameRef, SolveBlockE
 use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
-use crate::value::{Calc, NumberDisplay, ResultFormat, ResultRadix, ResultThreshold, Value};
+use crate::value::{
+    Calc, NumberDisplay, ResultFormat, ResultNotation, ResultRadix, ResultThreshold, Value,
+};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,7 @@ pub struct Region {
     pub result_radix: Option<ResultRadix>,
     pub result_precision: Option<usize>,
     pub native_result_decimal_places: Option<usize>,
+    native_result_notation: Option<ResultNotation>,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
@@ -130,6 +133,7 @@ pub struct Sheet {
     pub result_radix: Option<ResultRadix>,
     stored_result_precision: Option<usize>,
     native_result_decimal_places: Option<usize>,
+    native_result_notation: Option<ResultNotation>,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
@@ -594,6 +598,7 @@ impl Sheet {
                     result_radix: None,
                     result_precision: None,
                     native_result_decimal_places: None,
+                    native_result_notation: None,
                     result_trailing_zeros: None,
                     result_exponent_threshold: None,
                     result_imaginary_unit: None,
@@ -626,6 +631,7 @@ impl Sheet {
                 .and_then(ResultRadix::from_key),
             stored_result_precision: stored_result_precision(root),
             native_result_decimal_places: native_decimal_places(worksheet_results),
+            native_result_notation: native_result_notation(worksheet_results),
             result_trailing_zeros: worksheet_attribute(
                 RESULT_ZEROS_ATTRIBUTE,
                 "show-trailing-zeros",
@@ -747,6 +753,7 @@ impl Sheet {
             },
             result_trailing_zeros: region_attribute(RESULT_ZEROS_ATTRIBUTE, "show-trailing-zeros")
                 .and_then(|value| value.parse().ok()),
+            native_result_notation: native_result_notation(native_format),
             result_exponent_threshold: region_attribute(
                 RESULT_EXPONENT_ATTRIBUTE,
                 "exponential-threshold",
@@ -2180,6 +2187,10 @@ impl Sheet {
             .or(self.stored_result_precision);
         NumberDisplay {
             mode: region.result_format.unwrap_or(self.result_format),
+            notation: region
+                .native_result_notation
+                .or(self.native_result_notation)
+                .unwrap_or_default(),
             radix: region
                 .result_radix
                 .or(self.result_radix)
@@ -2276,6 +2287,22 @@ fn native_decimal_places(native: Option<NativeResultFormat<'_, '_>>) -> Option<u
         .filter(|&value| value <= 15)
 }
 
+fn native_result_notation(native: Option<NativeResultFormat<'_, '_>>) -> Option<ResultNotation> {
+    let (mode, node) = native?;
+    let enabled = |name| matches!(node.attribute(name), Some("true" | "1"));
+    Some(match mode {
+        ResultFormat::Scientific | ResultFormat::Engineering => {
+            if enabled("use-e-notation") {
+                ResultNotation::PaddedExponent
+            } else {
+                ResultNotation::PowerOfTen
+            }
+        }
+        ResultFormat::Fraction if enabled("use-mixed-numbers") => ResultNotation::MixedFraction,
+        _ => ResultNotation::Plain,
+    })
+}
+
 fn native_result_format<'a, 'input>(
     container: Xml<'a, 'input>,
 ) -> Option<NativeResultFormat<'a, 'input>> {
@@ -2294,6 +2321,8 @@ fn native_result_format<'a, 'input>(
             ResultFormat::Scientific
         } else if named(node, WS, "engineering") {
             ResultFormat::Engineering
+        } else if named(node, WS, "fraction") {
+            ResultFormat::Fraction
         } else {
             return None;
         };
@@ -2865,19 +2894,69 @@ mod tests {
                 <m:eval><m:real>9.9</m:real></m:eval>
                 <resultFormat><scientific precision="0"/></resultFormat>
               </math></region>
+              <region region-id="5" top="50"><math>
+                <m:eval><m:real>0.00012</m:real></m:eval>
+                <resultFormat><scientific precision="1" use-e-notation="false"/></resultFormat>
+              </math></region>
             </regions>
         </worksheet>"#;
         let check = |xml| {
             let mut sheet = Sheet::import(xml).unwrap();
             sheet.full();
-            for (index, expected) in ["1.20e5", "1e6", "12.35e3", "1e1"].into_iter().enumerate() {
+            for (index, expected) in [
+                "1.20E+005",
+                "1E+006",
+                "12.35 × 10³",
+                "1 × 10¹",
+                "1.2 × 10⁻⁴",
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 assert_eq!(sheet.display(index).unwrap(), expected);
             }
             assert_eq!(
                 sheet.display_with_precision(0, Some(4)).unwrap(),
-                "1.2000e5"
+                "1.2000E+005"
             );
             assert_eq!(sheet.export_csv(2, ',', None).unwrap().trim(), "12346");
+        };
+        check(xml);
+        #[cfg(feature = "mcp")]
+        check(&crate::editing::export_xml(xml, true).unwrap());
+    }
+
+    #[test]
+    fn native_fraction_and_mixed_number_results_survive_export() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+            xmlns:m="http://schemas.mathsoft.com/math30">
+            <settings><presentation><mathRendering><results>
+              <fraction precision="12" use-mixed-numbers="true"/>
+            </results></mathRendering></presentation></settings>
+            <regions>
+              <region region-id="1" top="10"><math><m:eval><m:real>2.75</m:real></m:eval></math></region>
+              <region region-id="2" top="20"><math>
+                <m:eval><m:real>-2.75</m:real></m:eval>
+                <resultFormat><fraction precision="12" use-mixed-numbers="1"/></resultFormat>
+              </math></region>
+              <region region-id="3" top="30"><math>
+                <m:eval><m:real>-2.75</m:real></m:eval>
+                <resultFormat><fraction precision="12" use-mixed-numbers="false"/></resultFormat>
+              </math></region>
+              <region region-id="4" top="40"><math><m:eval><m:real>-0.25</m:real></m:eval></math></region>
+              <region region-id="5" top="50"><math><m:eval><m:real>-2</m:real></m:eval></math></region>
+            </regions>
+        </worksheet>"#;
+        let check = |xml| {
+            let mut sheet = Sheet::import(xml).unwrap();
+            sheet.full();
+            for (index, expected) in ["2 3/4", "-2 3/4", "-11/4", "-1/4", "-2"]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(sheet.display(index).unwrap(), expected);
+            }
+            assert_eq!(sheet.export_csv(1, ',', None).unwrap().trim(), "-2.75");
         };
         check(xml);
         #[cfg(feature = "mcp")]

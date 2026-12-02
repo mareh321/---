@@ -1,0 +1,217 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<?validation-md5-digest e0a84c4bf9fb85e515f565a0891232ef?>
+<worksheet version="3.0.3" xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:ws="http://schemas.mathsoft.com/worksheet30" xmlns:ml="http://schemas.mathsoft.com/math30" xmlns:u="http://schemas.mathsoft.com/units10" xmlns:p="http://schemas.mathsoft.com/provenance10">
+	<pointReleaseData/>
+	<metadata>
+		<generator>Mathcad Professional 14.1</generator>
+		<userData>
+			<title/>
+			<description/>
+			<author>Пользователь Windows</author>
+			<company/>
+			<keywords/>
+			<revisedBy>Пользователь Windows</revisedBy>
+		</userData>
+		<identityInfo>
+			<revision>1</revision>
+			<documentID>31C32F7B-206D-4DBD-884C-FF84AD9E016E</documentID>
+			<versionID>9DF87C8B-3F3A-4A39-B7E2-8B133F13B802</versionID>
+			<parentVersionID>00000000-0000-0000-0000-000000000000</parentVersionID>
+			<branchID>00000000-0000-0000-0000-000000000000</branchID>
+		</identityInfo>
+	</metadata>
+	<settings>
+		<presentation>
+			<textRendering>
+				<textStyles>
+					<textStyle name="Обычный">
+						<blockAttr margin-left="0" margin-right="0" text-indent="0" text-align="left" list-style-type="none" tabs="inherit"/>
+						<inlineAttr font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false" line-through="false" vertical-align="baseline"/>
+					</textStyle>
+				</textStyles>
+			</textRendering>
+			<mathRendering equation-color="#000">
+				<operators multiplication="dot" derivative="derivative" literal-subscript="small" definition="colon-equal" global-definition="triple-equal" local-definition="left-arrow" equality="bold-equal" symbolic-evaluation="right-arrow"/>
+				<mathStyles>
+					<mathStyle name="Переменные" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Константы" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 1" font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 2" font-family="Courier New" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 3" font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 4" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 5" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 6" font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 7" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Шрифт математического текста" font-family="Times New Roman" font-charset="0" font-size="14" font-weight="normal" font-style="normal" underline="false"/>
+				</mathStyles>
+				<dimensionNames mass="масса" length="длина" time="время" current="сила тока" thermodynamic-temperature="температура" luminous-intensity="сила света" amount-of-substance="количество вещества" display="false"/>
+				<symbolics derivation-steps-style="vertical-insert" show-comments="false" evaluate-in-place="false"/>
+				<results numeric-only="true">
+					<general precision="3" show-trailing-zeros="false" radix="dec" complex-threshold="10" zero-threshold="15" imaginary-value="i" exponential-threshold="3"/>
+					<matrix display-style="auto" expand-nested-arrays="false"/>
+					<unit format-units="false" simplify-units="false" fractional-unit-exponent="false"/>
+				</results>
+			</mathRendering>
+			<pageModel show-page-frame="false" show-header-frame="false" show-footer-frame="false" header-footer-start-page="1" paper-code="1" orientation="portrait" print-single-page-width="false" page-width="612" page-height="792">
+				<margins left="72" right="72" top="72" bottom="72"/>
+				<header use-full-page-width="false"/>
+				<footer use-full-page-width="false"/>
+			</pageModel>
+			<colorModel background-color="#fff" default-highlight-color="#ffff80"/>
+			<language math="ru" UI="ru"/>
+		</presentation>
+		<calculation>
+			<builtInVariables array-origin="0" convergence-tolerance="0.001" constraint-tolerance="0.001" random-seed="1" prn-precision="4" prn-col-width="8"/>
+			<calculationBehavior automatic-recalculation="true" matrix-strict-singularity-check="false" optimize-expressions="false" exact-boolean="true" strings-use-origin="false" zero-over-zero="error">
+				<compatibility multiple-assignment="MC12" local-assignment="MC11"/>
+			</calculationBehavior>
+			<units>
+				<currentUnitSystem name="si" customized="false"/>
+			</units>
+		</calculation>
+		<editor view-annotations="false" view-regions="false">
+			<ruler is-visible="false" ruler-unit="in"/>
+			<grid granularity-x="6" granularity-y="6"/>
+		</editor>
+		<fileFormat image-type="image/png" image-quality="75" save-numeric-results="true" exclude-large-results="true" save-text-images="false" screen-dpi="96"/>
+		<miscellaneous>
+			<handbook handbook-region-tag-ub="0" can-delete-original-handbook-regions="true" can-delete-user-regions="true" can-print="true" can-copy="true" can-save="true" file-permission-mask="5242914"/>
+		</miscellaneous>
+	</settings>
+	<regions>
+		<region region-id="1" left="36" top="33" width="85.5" height="12.75" align-x="68.25" align-y="42" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:real>120000</ml:real>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:real>120000</ml:real>
+					</result>
+				</ml:eval>
+				<resultFormat numeric-only="true">
+					<scientific use-e-notation="true" precision="2" show-trailing-zeros="true" radix="dec" complex-threshold="10" zero-threshold="15" imaginary-value="i"/>
+					<matrix display-style="auto" expand-nested-arrays="false"/>
+					<unit format-units="false" simplify-units="false" fractional-unit-exponent="false"/>
+				</resultFormat>
+			</math>
+			<rendering item-idref="1"/>
+		</region>
+		<region region-id="2" left="36" top="57" width="91.5" height="18.75" align-x="70.5" align-y="72" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:real>0.00012</ml:real>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:real>0.00012</ml:real>
+					</result>
+				</ml:eval>
+				<resultFormat numeric-only="true">
+					<scientific use-e-notation="false" precision="1" show-trailing-zeros="false" radix="dec" complex-threshold="10" zero-threshold="15" imaginary-value="i"/>
+					<matrix display-style="auto" expand-nested-arrays="false"/>
+					<unit format-units="false" simplify-units="false" fractional-unit-exponent="false"/>
+				</resultFormat>
+			</math>
+			<rendering item-idref="2"/>
+		</region>
+		<region region-id="3" left="36" top="87" width="86.25" height="18.75" align-x="63.75" align-y="102" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:real>12346</ml:real>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:real>12346</ml:real>
+					</result>
+				</ml:eval>
+				<resultFormat numeric-only="true">
+					<engineering use-e-notation="false" precision="2" show-trailing-zeros="true" radix="dec" complex-threshold="10" zero-threshold="15" imaginary-value="i"/>
+					<matrix display-style="auto" expand-nested-arrays="false"/>
+					<unit format-units="false" simplify-units="false" fractional-unit-exponent="false"/>
+				</resultFormat>
+			</math>
+			<rendering item-idref="3"/>
+		</region>
+		<region region-id="4" left="36" top="116.25" width="58.5" height="27.75" align-x="62.25" align-y="132" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:real>-2.75</ml:real>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:real>-2.75</ml:real>
+					</result>
+				</ml:eval>
+				<resultFormat numeric-only="true">
+					<fraction precision="12" use-mixed-numbers="true" radix="dec" complex-threshold="10" zero-threshold="15" imaginary-value="i"/>
+					<matrix display-style="auto" expand-nested-arrays="false"/>
+					<unit format-units="false" simplify-units="false" fractional-unit-exponent="false"/>
+				</resultFormat>
+			</math>
+			<rendering item-idref="4"/>
+		</region>
+		<region region-id="5" left="36" top="146.25" width="57" height="27.75" align-x="62.25" align-y="162" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:real>-2.75</ml:real>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:real>-2.75</ml:real>
+					</result>
+				</ml:eval>
+				<resultFormat numeric-only="true">
+					<fraction precision="12" use-mixed-numbers="false" radix="dec" complex-threshold="10" zero-threshold="15" imaginary-value="i"/>
+					<matrix display-style="auto" expand-nested-arrays="false"/>
+					<unit format-units="false" simplify-units="false" fractional-unit-exponent="false"/>
+				</resultFormat>
+			</math>
+			<rendering item-idref="5"/>
+		</region>
+	</regions>
+	<binaryContent>
+		<item item-id="1">iVBORw0KGgoAAAANSUhEUgAAAHIAAAARCAYAAAABvfiJAAAAAXNSR0IArs4c6QAAAARnQU1B
+AACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAGaSURBVFhH7ZfRkcMgDESpi4Koh2po
+xsUoo8Qmi0AYzrqPMLwZPrxxJDYLxnG0WQInhc1vsoNchB3kIlRBHtGTCwkVit6Rczw8xaO4
+mfx/6gbUfpAJb/lajkBa9QJZ706nRGGiRxHk2zR/EYwfMeQGKThyPtLnkhuhyauZlf6clh9k
+3tsneCyHNU6FYpT9tHqa3qrbZ2BHAtgsBbgPDFrpRnT9ICPehubXCFKrp+mwG/1gmvNBnqtW
+3scrmpta6VbI+ioD3mSQ7V1TB6nV0/TM+dgd+T3mgkwhF+X7sAFOzkIvwbNMDG2uJ10/yIC3
+eh7XuSZ1GD5SUurpfRDenffHzUSQiUI+Q3SzVroVuh9kzNuTHdmqp+mSFAyDrIppz3crvaCz
+4uubCzQ/yLA3dX5IHaRaT9MLWDcKkrVvv0jhvWrEG5f2xvdn3YaWH2TOW+PH5s9LoQ5Srafp
++NXvI79HGSSvELHSebuXuwD+75yHcfUfyEp/SsPP1Ysvp7zl63p01skXWa+nt+Z9Q7UjN7/J
+DnIRdpCLsINchBfMSEUl5zXuTgAAAABJRU5ErkJggg==</item>
+		<item item-id="2">iVBORw0KGgoAAAANSUhEUgAAAHoAAAAZCAYAAAD+OToQAAAAAXNSR0IArs4c6QAAAARnQU1B
+AACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAHESURBVGhD7ZjhrcMgDISZi4E8D9Ow
+DMO4IoEWbBxKGqQm+JPej/pZveTO0BCDyhIYWlCeiQa9CBr0ImjQNyc4i9YFWmZo0LfGIxij
+QT8dD4BOV/TDCQ6d16374QR04DDGq0HfjoDOGjSm8Qe+bvUOc7Ya9GNpD0QvbA365pxb0cGh
+3SbEvrcGhtQzWk8XWW9L5bTy/l/heiXztJu6B76McCLoeCZLottFAHJLpJ7Rerp58vsTHLxv
+2oNBY/cHjito6ZXM0m7ryr7M4hO0h+Ji9ulmnkg9o/VcaU16ZoIBh3olF2sz3Y4vM3gHTS8m
+TjXdEqSe0XqG/r8imn3Rqsoc6pWI2vFYQwYgOITOd1Jd+pn6MoMq6FKsJS71jNYz9IYrPDD9
+nfZTJ98eOYd6JaJ2xCPYFLY4EDVUt+fLDP406Ghm38BRZL2SL7RD7LFo00uLHlS358sM/vI3
+Or7D5dXM3BV9rJ3IQfcGIsF0O77MQH7qbt6E1DNa32EGpNrHA4dw4aS39Eq+0/596+75MoP+
+OTrVSgNYz5l6nGqyErdjTbVKfztjVjT0ynv7TvvEw1hLNyL5Mgl9M7YIGvQiaNCLoEEvwguV
+1A5wLbF8eAAAAABJRU5ErkJggg==</item>
+		<item item-id="3">iVBORw0KGgoAAAANSUhEUgAAAHMAAAAZCAYAAAACLBHaAAAAAXNSR0IArs4c6QAAAARnQU1B
+AACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAIZSURBVGhD7Zdh0sQQDIady4Gcx2lc
+xmHyTbBtJFRrzTddk2dmf1S7vPEKYUDZBsMblN9FzdwINXMj1MwXE70FYwwYY8FH/laiZr6V
+6MEVB5OpLvAvBGrmLxAc2BupqWa+ngjej7MSUTPfTPRg05lpNDN3IZ2Z1sPITjXzJwjg1MxN
+mC2AZBkcwdu8b/P7zugeFJwBWVGf/cl38zzRTenHEMCV88oYB6ukSp30bDw1nLqM/L5DZebR
+Aflz9O4YAM059u7RPagIrJvLBPFvv+SRbspFDPT/q2jpzHNSTExzNr9wbmQmoTdYYxsI3oOv
+MjNnCv9uFVO6KVUMZ1au1it0Bkee8xz1whjx3Eyxwhv3oOCSoGqbLRPqMEvE6vye57opjRhS
+c95d2oZG8I4tEMz0noYC18mfcc7a4415ZqbIwNYKPieGmpn7dRDwubkFp6/IOcd+8uOKZ7op
+rRj4+15WY5VZ3g0XTIbrxGc67j+Z2S+P81lQggq+OquomatEt5jRTaliYASegZSI/VuwbjwG
+wnWunJfbZl4GRFZvKjZYVqE43m9b9PrMvNZN6WUgamq1Fz5m3lgwiND532cmtp3jnRXgQSWI
+NvMz81N6kwpuEVO6KZ0Yhlv0l9usqGZv9NGjNhMDYpkgMy0PnLel66wR90zSf+cvczzQTc/r
+bgyN/iQTBVCv38Y9cwaRmcrvomZuhJq5EWrmRvwBItlqrLj3bKAAAAAASUVORK5CYII=</item>
+		<item item-id="4">iVBORw0KGgoAAAANSUhEUgAAAE4AAAAlCAYAAADsmd+EAAAAAXNSR0IArs4c6QAAAARnQU1B
+AACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAGNSURBVGhD7ZndsYQgDEapi4JST6qh
+GYrJDlxUVBiT6PXF78zw4s8ajyGE2SDARTgeADogzgnEOfm8uMxRQggSQhTOx7Nzvi0us1Cz
+VQVSOl4x5dviehJJNKQcxFWyMOuzrQBxmSXWGheQcR5qjYssWnUQt5KEIM4BFgc9Ww8XTK1I
+QSkuC8f2gGmjmISWINrYYunPkdhC9KCJ9x4qcZlpfXiiMC6iKe2EJNoE9fe/gSrem6jE7ajL
+91XWZGFagt2yzVJDHkMVrx2fuKsv2G1l+mOlX3pdniZeB3ZxitVnPjVL9o2+fl+TDsNYtE8o
+4vXQxGkD1/Q6/TQ909c+P/fiPd0zGFdcX9Ghe+kkNM2S8sKj39CKsKGL14daXOl51ncY1bCF
+RF0bcuCfps0IdbxOVOLqkr7LhNYbtYLfizp95USPZI+FabwPohIHzkCcE4hrlJpoqb8QV/nb
+3UCckbKgMTLOSGYpfzdgqprYdjkQZyHx2t9BnJrxNk8r78Pi9iDjnEDcS0CcE4hzAnFOfjEX
+jjVQOXxhAAAAAElFTkSuQmCC</item>
+		<item item-id="5">iVBORw0KGgoAAAANSUhEUgAAAEwAAAAlCAYAAADobA+5AAAAAXNSR0IArs4c6QAAAARnQU1B
+AACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAFuSURBVGhD7ZjbDYMwDEUzVwbyPJ7G
+y2QYV4FQ8o7NR0XBR+Ln0qLk4FgWjg0Vrg6MOSZMiQlT8gphAT07oDoe5jMeL2yT4lwjZpSv
+eLywyKiSRvkME9bJZ5iwTj7DhHXyGSask88wYZ18xvOFEezjQz1CjPIFQmGB0aeHO88Y6vsR
+YjgWkK5zHfk9YPny7odIWED4SiJw7Dxy44yoEEFwisn//++IhBUEZL+sksAIh9SzuvwDrF0T
+1quwnIAMtZxN9P9L0wsjWG56fARjtfWqM++R1aVoyL8gCZMumBhW1VUcx5a8t11nvd4mF1wS
+ZL9KyDZLDMOqiBvtPWMt4C6IhcUh77v2Xo86IMjGiQrBcb47ImHbKFG8+TSLpUZezoNVBV0c
+EO+KSJhxYsKUvFJYbDFXu8P7hHX6robXCSNERqswIWnksSMpIjDibsmESSAsPlGZsAXt8H3t
+y8lrhOVYhSkxYT/EhCkxYUpMmJIPRhtmzbfbckkAAAAASUVORK5CYII=</item>
+	</binaryContent>
+</worksheet>

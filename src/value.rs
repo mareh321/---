@@ -193,11 +193,21 @@ impl ResultThreshold {
 }
 
 #[derive(Clone, Copy, Default)]
+pub(crate) enum ResultNotation {
+    #[default]
+    Plain,
+    PowerOfTen,
+    PaddedExponent,
+    MixedFraction,
+}
+
+#[derive(Clone, Copy, Default)]
 pub(crate) struct NumberDisplay {
     pub mode: ResultFormat,
     pub digits: usize,
     pub radix: ResultRadix,
     pub native_decimal_places: Option<usize>,
+    pub notation: ResultNotation,
     pub trailing_zeros: Option<bool>,
     pub exponent_threshold: Option<u8>,
     pub imaginary_unit: Option<char>,
@@ -270,23 +280,50 @@ impl NumberDisplay {
                 format!("{rounded}e{engineering}")
             }
             ResultFormat::Fraction => {
-                return fraction(number, digits).unwrap_or_else(|| {
+                let accuracy = self.native_decimal_places.unwrap_or(digits);
+                return fraction(
+                    number,
+                    accuracy,
+                    matches!(self.notation, ResultNotation::MixedFraction),
+                )
+                .unwrap_or_else(|| {
                     general_number(number, digits, self.trailing_zeros == Some(true), None)
                 });
             }
         };
-        if self.trailing_zeros != Some(false) {
-            return formatted;
-        }
         if let Some((mantissa, exponent)) = formatted.split_once('e') {
-            format!("{}e{exponent}", trim_decimal_zeros(mantissa))
-        } else {
+            let mantissa = if self.trailing_zeros == Some(false) {
+                trim_decimal_zeros(mantissa)
+            } else {
+                mantissa
+            };
+            match self.notation {
+                ResultNotation::PowerOfTen => {
+                    let superscript: String = exponent
+                        .chars()
+                        .map(|symbol| match symbol {
+                            '-' => '⁻',
+                            digit => ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹']
+                                [digit.to_digit(10).unwrap() as usize],
+                        })
+                        .collect();
+                    format!("{mantissa} × 10{superscript}")
+                }
+                ResultNotation::PaddedExponent => {
+                    let exponent: i32 = exponent.parse().unwrap();
+                    format!("{mantissa}E{exponent:+04}")
+                }
+                _ => format!("{mantissa}e{exponent}"),
+            }
+        } else if self.trailing_zeros == Some(false) {
             trim_decimal_zeros(&formatted).to_owned()
+        } else {
+            formatted
         }
     }
 }
 
-fn fraction(number: f64, digits: usize) -> Option<String> {
+fn fraction(number: f64, digits: usize, mixed: bool) -> Option<String> {
     let magnitude = number.abs();
     if magnitude == 0. || magnitude >= 1e9 {
         return None;
@@ -309,6 +346,8 @@ fn fraction(number: f64, digits: usize) -> Option<String> {
             let h = if number.is_sign_negative() { -h } else { h };
             return Some(if k == 1 {
                 h.to_string()
+            } else if mixed && h.abs() > k {
+                format!("{} {}/{k}", h / k, (h % k).abs())
             } else {
                 format!("{h}/{k}")
             });
