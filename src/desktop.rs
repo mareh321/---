@@ -9091,6 +9091,9 @@ fn detect_image_meta(bytes: &[u8], path: &Path) -> (String, u32, u32) {
         let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
         return ("image/bmp".into(), w.max(1), h.max(1));
     }
+    if let Some((width, height)) = list_rs::raster::jpeg_dimensions(bytes) {
+        return ("image/jpeg".into(), width, height);
+    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -9108,45 +9111,10 @@ fn decode_image_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         return decode_png_rgba(bytes);
     }
-    if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
-        return decode_bmp_rgba(bytes);
+    if bytes.starts_with(b"BM") {
+        return list_rs::raster::decode_bmp_rgba(bytes);
     }
-    None
-}
-
-fn decode_bmp_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    let offset = u32::from_le_bytes([bytes[10], bytes[11], bytes[12], bytes[13]]) as usize;
-    let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
-    let h_signed = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
-    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
-    let comp = u32::from_le_bytes([bytes[30], bytes[31], bytes[32], bytes[33]]);
-    if w <= 0 || h_signed == 0 || comp != 0 || (bpp != 24 && bpp != 32) {
-        return None;
-    }
-    let width = w as usize;
-    let height = h_signed.unsigned_abs() as usize;
-    if width > 4096 || height > 4096 {
-        return None;
-    }
-    let bytes_per_px = (bpp / 8) as usize;
-    let row_stride = (width * bytes_per_px).div_ceil(4) * 4;
-    if offset + row_stride * height > bytes.len() {
-        return None;
-    }
-    let mut rgba = vec![0u8; width * height * 4];
-    for y in 0..height {
-        let src_y = if h_signed > 0 { height - 1 - y } else { y };
-        let row = &bytes[offset + src_y * row_stride..];
-        for x in 0..width {
-            let s = x * bytes_per_px;
-            let d = (y * width + x) * 4;
-            rgba[d] = row[s + 2];
-            rgba[d + 1] = row[s + 1];
-            rgba[d + 2] = row[s];
-            rgba[d + 3] = if bytes_per_px == 4 { row[s + 3] } else { 255 };
-        }
-    }
-    Some((width, height, rgba))
+    list_rs::raster::decode_jpeg_rgba(bytes)
 }
 
 fn decode_png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
@@ -9982,6 +9950,47 @@ mod tests {
             .contains("font-family:'Georgia',serif"));
         app.undo();
         assert!(app.document.sheet.regions.is_empty());
+    }
+
+    #[test]
+    fn raster_compat_jpeg_has_real_size_and_decodes_for_the_canvas() {
+        use image::{codecs::jpeg::JpegEncoder, ExtendedColorType};
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, 95)
+            .encode(&[240, 20, 10].repeat(6), 3, 2, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(
+            detect_image_meta(&bytes, Path::new("renamed.bin")),
+            ("image/jpeg".into(), 3, 2)
+        );
+        let (width, height, rgba) = decode_image_rgba(&bytes).unwrap();
+        assert_eq!((width, height), (3, 2));
+        assert_eq!(rgba.len(), 24);
+        assert!(rgba
+            .chunks_exact(4)
+            .all(|p| p[0] > 220 && p[1] < 40 && p[2] < 30 && p[3] == 255));
+        assert!(decode_image_rgba(b"\xff\xd8").is_none());
+
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let spec = editing::ImageSpec {
+            name: "photo.jpg".into(),
+            mime: "image/jpeg".into(),
+            width: width as u32,
+            height: height as u32,
+            data_base64: editing::encode_base64(&bytes),
+        };
+        let index = app
+            .document
+            .insert(Pos2::new(25., 35.), editing::NewRegion::Image(&spec))
+            .unwrap();
+        let id = app.document.sheet.regions[index].source_id.clone();
+        let xml = app.document.export().unwrap();
+        app.document = Worksheet::load(&xml, "Photo".into(), None).unwrap();
+        let saved = app.document.images[&index].clone();
+        assert_eq!(saved, spec);
+        assert!(app.ensure_image_texture(&ctx, &id, &saved).is_some());
+        assert_eq!(app.textures[&id].as_ref().unwrap().size(), [3, 2]);
     }
 
     #[test]

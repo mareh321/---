@@ -163,15 +163,36 @@ fn escape(rtf: &mut String, text: &str) {
 }
 
 fn picture(rtf: &mut String, image: &ImageSpec, content_width: f32, content_height: f32) -> bool {
-    let Some(bytes) = decode_base64(&image.data_base64) else {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    let Some(mut bytes) = decode_base64(&image.data_base64) else {
         return false;
     };
-    let kind = match image.mime.as_str() {
-        "image/png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => r"\pngblip",
-        "image/jpeg" if bytes.starts_with(b"\xff\xd8") => r"\jpegblip",
+    let (kind, width, height) = match image.mime.as_str() {
+        "image/png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+            (r"\pngblip", image.width.max(1), image.height.max(1))
+        }
+        "image/jpeg" => {
+            let Some((width, height)) = crate::raster::jpeg_dimensions(&bytes) else {
+                return false;
+            };
+            (r"\jpegblip", width, height)
+        }
+        "image/bmp" => {
+            let Some((width, height, rgba)) = crate::raster::decode_bmp_rgba(&bytes) else {
+                return false;
+            };
+            let (width, height) = (width as u32, height as u32);
+            bytes.clear();
+            if PngEncoder::new(&mut bytes)
+                .write_image(&rgba, width, height, ExtendedColorType::Rgba8)
+                .is_err()
+            {
+                return false;
+            }
+            (r"\pngblip", width, height)
+        }
         _ => return false,
     };
-    let (width, height) = (image.width.max(1), image.height.max(1));
     let scale = 0.75_f32
         .min(content_width / width as f32)
         .min(content_height * 0.75 / height as f32);
@@ -189,4 +210,49 @@ fn picture(rtf: &mut String, image: &ImageSpec, content_width: f32, content_heig
     }
     rtf.push_str("}\\par}\n");
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editing::encode_base64;
+
+    #[test]
+    fn raster_compat_bmp_embeds_real_png_pixels_in_rtf() {
+        let mut bmp = vec![0_u8; 62];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&62_u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54_u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40_u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&2_i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1_u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32_u16.to_le_bytes());
+        bmp[54..].copy_from_slice(&[200, 30, 20, 255, 10, 20, 240, 128]);
+
+        let mut image = ImageSpec {
+            name: "Scheme".into(),
+            mime: "image/bmp".into(),
+            width: 320,
+            height: 220,
+            data_base64: encode_base64(&bmp),
+        };
+        let mut rtf = String::new();
+        assert!(picture(&mut rtf, &image, 400., 600.));
+        let (_, payload) = rtf
+            .split_once(r"\pngblip\picw1\pich2\picwgoal15\pichgoal30 ")
+            .unwrap();
+        let hex: String = payload.split_once('}').unwrap().0.lines().collect();
+        let png: Vec<_> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect();
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(decoded.dimensions(), (1, 2));
+        assert_eq!(decoded.into_raw(), vec![240, 20, 10, 128, 20, 30, 200, 255]);
+        image.data_base64 = encode_base64(&bmp[..58]);
+        assert!(!picture(&mut String::new(), &image, 400., 600.));
+    }
 }

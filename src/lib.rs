@@ -14,6 +14,8 @@ pub mod plot;
 #[cfg(feature = "mcp")]
 mod presentation;
 #[cfg(feature = "mcp")]
+pub mod raster;
+#[cfg(feature = "mcp")]
 pub mod report;
 #[cfg(feature = "mcp")]
 pub mod rich_text;

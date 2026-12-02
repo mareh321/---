@@ -6,8 +6,8 @@ default-run = "list-rs"
 
 [features]
 default = []
-mcp = ["dep:url"]
-desktop = ["dep:arboard", "dep:eframe", "dep:image", "dep:rfd", "dep:windows", "mcp"]
+mcp = ["dep:url", "dep:image"]
+desktop = ["dep:arboard", "dep:eframe", "dep:rfd", "dep:windows", "mcp"]
 
 [[bin]]
 name = "list-desktop"
@@ -26,7 +26,7 @@ num-complex = "0.4.6"
 flate2 = "1.1"
 arboard = { version = "3.7", optional = true }
 eframe = { version = "0.33", optional = true, default-features = false, features = ["default_fonts", "glow", "accesskit"] }
-image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg"] }
 rfd = { version = "0.15", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
