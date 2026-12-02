@@ -2,7 +2,7 @@ use crate::eval::{CachedValue, ConstraintKind, Datum, Expr, NameRef, SolveBlockE
 use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
-use crate::value::{Calc, NumberDisplay, ResultFormat, ResultThreshold, Value};
+use crate::value::{Calc, NumberDisplay, ResultFormat, ResultRadix, ResultThreshold, Value};
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ pub struct Region {
     pub text: Option<String>,
     pub imported: bool,
     pub result_format: Option<ResultFormat>,
+    pub result_radix: Option<ResultRadix>,
     pub result_precision: Option<usize>,
     pub native_result_decimal_places: Option<usize>,
     pub result_trailing_zeros: Option<bool>,
@@ -125,6 +126,7 @@ pub struct SnapshotReport {
 pub struct Sheet {
     pub regions: Vec<Region>,
     pub result_format: ResultFormat,
+    pub result_radix: Option<ResultRadix>,
     native_result_decimal_places: Option<usize>,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
@@ -586,6 +588,7 @@ impl Sheet {
                     text: None,
                     imported: false,
                     result_format: None,
+                    result_radix: None,
                     result_precision: None,
                     native_result_decimal_places: None,
                     result_trailing_zeros: None,
@@ -616,6 +619,8 @@ impl Sheet {
                 })
                 .collect(),
             result_format: result_format(root, worksheet_results).unwrap_or_default(),
+            result_radix: worksheet_attribute(RESULT_RADIX_ATTRIBUTE, "radix")
+                .and_then(ResultRadix::from_key),
             native_result_decimal_places: native_decimal_places(worksheet_results),
             result_trailing_zeros: worksheet_attribute(
                 RESULT_ZEROS_ATTRIBUTE,
@@ -722,6 +727,8 @@ impl Sheet {
             text: None,
             imported: false,
             result_format: result_format(node, native_format),
+            result_radix: region_attribute(RESULT_RADIX_ATTRIBUTE, "radix")
+                .and_then(ResultRadix::from_key),
             result_precision: node
                 .attribute((WORKSHEET_EXTENSION_NS, RESULT_PRECISION_ATTRIBUTE))
                 .and_then(|value| value.parse::<usize>().ok())
@@ -2082,6 +2089,10 @@ impl Sheet {
         let region = &self.regions[index];
         NumberDisplay {
             mode: region.result_format.unwrap_or(self.result_format),
+            radix: region
+                .result_radix
+                .or(self.result_radix)
+                .unwrap_or_default(),
             digits: region.result_precision.or(precision).unwrap_or(12),
             native_decimal_places: region.native_result_decimal_places.or_else(|| {
                 if region.result_precision.or(precision).is_none() {
@@ -2127,6 +2138,7 @@ impl Sheet {
 }
 
 pub(crate) const RESULT_FORMAT_ATTRIBUTE: &str = "result-display";
+pub(crate) const RESULT_RADIX_ATTRIBUTE: &str = "result-radix";
 pub(crate) const RESULT_PRECISION_ATTRIBUTE: &str = "result-precision";
 pub(crate) const RESULT_ZEROS_ATTRIBUTE: &str = "result-trailing-zeros";
 pub(crate) const RESULT_EXPONENT_ATTRIBUTE: &str = "result-exponent-threshold";
@@ -2168,7 +2180,10 @@ fn native_result_format<'a, 'input>(
     container: Xml<'a, 'input>,
 ) -> Option<NativeResultFormat<'a, 'input>> {
     elements(container).find_map(|node| {
-        if !matches!(node.attribute("radix"), None | Some("dec")) {
+        if node
+            .attribute("radix")
+            .is_some_and(|key| ResultRadix::from_key(key).is_none())
+        {
             return None;
         }
         let mode = if named(node, WS, "decimal") {

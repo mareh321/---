@@ -126,6 +126,55 @@ impl ResultFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResultRadix {
+    #[default]
+    Decimal,
+    Binary,
+    Octal,
+    Hexadecimal,
+}
+
+impl ResultRadix {
+    pub const ALL: [Self; 4] = [Self::Decimal, Self::Binary, Self::Octal, Self::Hexadecimal];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Decimal => "dec",
+            Self::Binary => "bin",
+            Self::Octal => "oct",
+            Self::Hexadecimal => "hex",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+
+    fn integer(self, number: f64) -> Option<String> {
+        let magnitude = number.abs();
+        if self == Self::Decimal || magnitude.fract() != 0. || magnitude > (1_u64 << 53) as f64 {
+            return None;
+        }
+        let magnitude = magnitude as u64;
+        let sign = if number < 0. { "-" } else { "" };
+        Some(match self {
+            Self::Binary => format!("{sign}{magnitude:b}b"),
+            Self::Octal => format!("{sign}{magnitude:o}o"),
+            Self::Hexadecimal => {
+                let digits = format!("{magnitude:x}");
+                let prefix = if digits.as_bytes()[0].is_ascii_alphabetic() {
+                    "0"
+                } else {
+                    ""
+                };
+                format!("{sign}{prefix}{digits}h")
+            }
+            Self::Decimal => unreachable!(),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultThreshold {
     Off,
@@ -147,6 +196,7 @@ impl ResultThreshold {
 pub(crate) struct NumberDisplay {
     pub mode: ResultFormat,
     pub digits: usize,
+    pub radix: ResultRadix,
     pub native_decimal_places: Option<usize>,
     pub trailing_zeros: Option<bool>,
     pub exponent_threshold: Option<u8>,
@@ -175,22 +225,27 @@ impl NumberDisplay {
         let number = if number == 0. { 0. } else { number };
         let formatted = match self.mode {
             ResultFormat::General => {
-                if let Some(places) = self.native_decimal_places {
-                    return native_general_number(
+                let keep_zeros = self.trailing_zeros == Some(true);
+                let decimal = match self.native_decimal_places {
+                    Some(places) => native_general_number(
                         number,
                         places,
-                        self.trailing_zeros == Some(true),
+                        keep_zeros,
                         self.exponent_threshold.unwrap_or(3),
-                    );
+                    ),
+                    None => general_number(number, digits, keep_zeros, self.exponent_threshold),
+                };
+                if !decimal.contains('e') {
+                    if let Some(integer) = self.radix.integer(number) {
+                        return integer;
+                    }
                 }
-                return general_number(
-                    number,
-                    digits,
-                    self.trailing_zeros == Some(true),
-                    self.exponent_threshold,
-                );
+                return decimal;
             }
             ResultFormat::Fixed => {
+                if let Some(integer) = self.radix.integer(number) {
+                    return integer;
+                }
                 fixed_number(number, self.native_decimal_places.unwrap_or(digits))
             }
             ResultFormat::Scientific => format!("{number:.digits$e}"),
@@ -625,7 +680,10 @@ impl Value {
         })
     }
 
-    pub(crate) fn format_result(&self, display: NumberDisplay) -> String {
+    pub(crate) fn format_result(&self, mut display: NumberDisplay) -> String {
+        if self.imaginary != 0. {
+            display.radix = ResultRadix::Decimal;
+        }
         let mut real = display.zero_small_number(self.number);
         let mut imaginary = display.zero_small_number(self.imaginary);
         if real != 0. && imaginary != 0. {
@@ -746,6 +804,26 @@ mod tests {
         assert_eq!(result(-0.009, -1.), "-1i");
         assert_eq!(result(0.001, -0.001), "0.001 - 0.001i");
         assert_eq!(display.number(0.0009), "0");
+    }
+
+    #[test]
+    fn result_radix_formats_only_exact_integers_and_respects_output_mode() {
+        let mut display = NumberDisplay {
+            mode: ResultFormat::Fixed,
+            digits: 2,
+            radix: ResultRadix::Hexadecimal,
+            ..NumberDisplay::default()
+        };
+        assert_eq!(display.number(10.), "0ah");
+        assert_eq!(display.number(-31.), "-1fh");
+        assert_eq!(display.number(0.), "0h");
+        assert_eq!(display.number(10.5), "10.50");
+        assert_eq!(
+            display.number(9_007_199_254_740_994.),
+            "9007199254740994.00"
+        );
+        display.mode = ResultFormat::Scientific;
+        assert_eq!(display.number(31.), "3.10e1");
     }
 
     #[test]

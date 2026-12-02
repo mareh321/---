@@ -5188,6 +5188,7 @@ impl Workbench {
             let region = &mut self.document.sheet.regions[index];
             match change {
                 ResultDisplayEdit::Format(format) => region.result_format = format,
+                ResultDisplayEdit::Radix(radix) => region.result_radix = radix,
                 ResultDisplayEdit::RegionPrecision(precision) => {
                     region.result_precision = precision;
                     region.native_result_decimal_places = None;
@@ -5207,6 +5208,7 @@ impl Workbench {
                 ResultDisplayEdit::Format(format) => {
                     self.document.sheet.result_format = format.unwrap_or_default()
                 }
+                ResultDisplayEdit::Radix(radix) => self.document.sheet.result_radix = radix,
                 ResultDisplayEdit::TrailingZeros(zeros) => {
                     self.document.sheet.result_trailing_zeros = zeros
                 }
@@ -6157,7 +6159,7 @@ impl Workbench {
 
     fn result_format_options(&mut self, ui: &mut egui::Ui, index: Option<usize>) {
         use editing::ResultDisplayEdit;
-        use list_rs::ResultFormat;
+        use list_rs::{ResultFormat, ResultRadix};
         let current = if let Some(index) = index {
             self.document.sheet.regions[index].result_format
         } else {
@@ -6217,6 +6219,33 @@ impl Workbench {
                 }
             });
         }
+        let radix = index.map_or(
+            Some(self.document.sheet.result_radix.unwrap_or_default()),
+            |index| self.document.sheet.regions[index].result_radix,
+        );
+        ui.menu_button("Основание счисления", |ui| {
+            let options = index
+                .is_some()
+                .then_some(None)
+                .into_iter()
+                .chain(ResultRadix::ALL.map(Some));
+            for value in options {
+                let label = match value {
+                    None => "Как на листе",
+                    Some(ResultRadix::Decimal) => "Десятичное",
+                    Some(ResultRadix::Binary) => "Двоичное",
+                    Some(ResultRadix::Octal) => "Восьмеричное",
+                    Some(ResultRadix::Hexadecimal) => "Шестнадцатеричное",
+                };
+                if ui.selectable_label(value == radix, label).clicked() {
+                    if value != radix {
+                        self.apply_result_display(index, ResultDisplayEdit::Radix(value));
+                    }
+                    ui.close();
+                    break;
+                }
+            }
+        });
         let zeros = index.map_or(self.document.sheet.result_trailing_zeros, |index| {
             self.document.sheet.regions[index].result_trailing_zeros
         });
@@ -11507,6 +11536,66 @@ mod tests {
     }
 
     #[test]
+    fn result_radix_inherits_and_preserves_native_xmcd_and_csv() {
+        use editing::ResultDisplayEdit::Radix;
+        use list_rs::ResultRadix::{Binary, Decimal, Hexadecimal, Octal};
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (i, formula) in ["10 =", "[-10, 8; 1.5, 1 + 2*i] =", "1000 ="]
+            .into_iter()
+            .enumerate()
+        {
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 55. * i as f32),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+        }
+        let mut xml =
+            app.document
+                .export()
+                .unwrap()
+                .replacen("<generator>List-rs", "<generator>Mathcad", 1);
+        xml = xml.replacen("radix=\"dec\"", "radix=\"hex\"", 1);
+        let (matrix_end, _) = xml.match_indices("</math>").nth(1).unwrap();
+        xml.insert_str(
+            matrix_end,
+            r#"<resultFormat><general radix="oct"/></resultFormat>"#,
+        );
+        app.document = Worksheet::load(&xml, "Native radix".into(), None).unwrap();
+        app.document.sheet.full();
+        assert_eq!(app.document.sheet.result_radix, Some(Hexadecimal));
+        assert_eq!(app.document.sheet.display(0).unwrap(), "0ah");
+        assert_eq!(app.document.sheet.display(2).unwrap(), "1e3");
+        assert_eq!(
+            app.document.sheet.details_with_precision(1, None).unwrap(),
+            "-12o\t10o\n1.5\t1 + 2i"
+        );
+        let csv = app.document.sheet.export_csv(1, ',', None).unwrap();
+
+        app.apply_result_display(None, Radix(Some(Binary)));
+        app.apply_result_display(Some(0), Radix(Some(Decimal)));
+        app.apply_result_display(Some(1), Radix(None));
+        assert_eq!(app.document.sheet.display(0).unwrap(), "10");
+        assert_eq!(
+            app.document.sheet.details_with_precision(1, None).unwrap(),
+            "-1010b\t1000b\n1.5\t1 + 2i"
+        );
+
+        let saved = app.document.export().unwrap();
+        assert!(saved.contains(r#"radix="hex""#) && saved.contains(r#"<general radix="oct"/>"#));
+        let mut reopened = Worksheet::load(&saved, "Copy".into(), None).unwrap();
+        reopened.sheet.full();
+        assert_eq!(reopened.sheet.result_radix, Some(Binary));
+        assert_eq!(reopened.sheet.regions[1].result_radix, None);
+        assert!(reopened.build_html_report().contains("-1010b"));
+        assert_eq!(reopened.sheet.export_csv(1, ',', None).unwrap(), csv);
+        app.apply_result_display(Some(0), Radix(Some(Octal)));
+        assert_eq!(app.document.sheet.display(0).unwrap(), "12o");
+    }
+
+    #[test]
     fn native_worksheet_result_format_round_trips_with_region_and_sheet_overrides() {
         use editing::ResultDisplayEdit::{ImaginaryUnit, RegionPrecision, ZeroThreshold};
         use list_rs::ResultThreshold::Exponent;
@@ -11603,7 +11692,7 @@ mod tests {
             "",
             r#"<resultFormat><decimal precision="2" show-trailing-zeros="true" radix="dec"/></resultFormat>"#,
             r#"<resultFormat><general precision="4" imaginary-value="j" exponential-threshold="1" radix="dec"/></resultFormat>"#,
-            r#"<resultFormat><decimal precision="2" radix="hex"/></resultFormat>"#,
+            r#"<resultFormat><decimal precision="2" radix="unsupported"/></resultFormat>"#,
             r#"<resultFormat><general zero-threshold="3" complex-threshold="2"/></resultFormat>"#,
         ].into_iter();
         let xml = xml

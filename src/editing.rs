@@ -4015,6 +4015,7 @@ pub fn read_sheet_precision(xml: &str) -> Calc<Option<usize>> {
 
 pub enum ResultDisplayEdit {
     Format(Option<crate::ResultFormat>),
+    Radix(Option<crate::ResultRadix>),
     RegionPrecision(Option<usize>),
     TrailingZeros(Option<bool>),
     ExponentThreshold(Option<u8>),
@@ -4039,13 +4040,17 @@ pub fn result_display_edit(
     let (start, end) = region_open_range(xml, node)?;
     use crate::sheet::{
         RESULT_COMPLEX_THRESHOLD_ATTRIBUTE, RESULT_EXPONENT_ATTRIBUTE, RESULT_FORMAT_ATTRIBUTE,
-        RESULT_IMAGINARY_ATTRIBUTE, RESULT_PRECISION_ATTRIBUTE, RESULT_ZEROS_ATTRIBUTE,
-        RESULT_ZERO_THRESHOLD_ATTRIBUTE,
+        RESULT_IMAGINARY_ATTRIBUTE, RESULT_PRECISION_ATTRIBUTE, RESULT_RADIX_ATTRIBUTE,
+        RESULT_ZEROS_ATTRIBUTE, RESULT_ZERO_THRESHOLD_ATTRIBUTE,
     };
     let (attribute, value) = match *change {
         ResultDisplayEdit::Format(format) => (
             RESULT_FORMAT_ATTRIBUTE,
             format.map_or("inherit", crate::ResultFormat::key).into(),
+        ),
+        ResultDisplayEdit::Radix(radix) => (
+            RESULT_RADIX_ATTRIBUTE,
+            radix.map_or("inherit", crate::ResultRadix::key).into(),
         ),
         ResultDisplayEdit::RegionPrecision(precision) => {
             if region_id.is_none() || precision.is_some_and(|digits| !(1..=15).contains(&digits)) {
