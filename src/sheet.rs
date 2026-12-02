@@ -1,4 +1,4 @@
-use crate::eval::{ConstraintKind, Datum, Expr, SolveBlockExpr, SolveMode};
+use crate::eval::{CachedValue, ConstraintKind, Datum, Expr, NameRef, SolveBlockExpr, SolveMode};
 use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
@@ -34,6 +34,8 @@ pub struct Region {
     pub visual: RegionVisual,
     #[cfg(feature = "mcp")]
     defines_name: bool,
+    #[cfg(feature = "mcp")]
+    sets_solver_error: bool,
     #[cfg(feature = "mcp")]
     inline_math: Vec<InlineCalculation>,
     input_unit: Option<Value>,
@@ -127,7 +129,7 @@ pub struct Sheet {
     pub result_imaginary_unit: Option<char>,
     pub result_zero_threshold: Option<ResultThreshold>,
     pub result_complex_threshold: Option<ResultThreshold>,
-    cache: Vec<Option<Calc<Datum>>>,
+    cache: Vec<Option<Calc<CachedValue>>>,
     defaults: WorksheetDefaults,
     overrides: Vec<Option<Value>>,
     dependents: Vec<Vec<usize>>,
@@ -135,7 +137,7 @@ pub struct Sheet {
     queued: Vec<bool>,
     eval_order: Vec<usize>,
     eval_rank: Vec<usize>,
-    exported_names: HashMap<String, usize>,
+    exported_names: HashMap<String, NameRef>,
     #[cfg(feature = "mcp")]
     redefinitions: Vec<(usize, usize)>,
     #[cfg(feature = "desktop")]
@@ -224,7 +226,7 @@ fn unit_label(node: Xml<'_, '_>) -> String {
 
 fn input_literal(
     node: Xml<'_, '_>,
-    names: &HashMap<String, usize>,
+    names: &HashMap<String, NameRef>,
     defaults: WorksheetDefaults,
 ) -> Option<(Value, f64)> {
     if named(node, ML, "real") {
@@ -341,7 +343,7 @@ fn compile_solve_block<'a, 'input>(
     operator: Xml<'a, 'input>,
     args: &[Xml<'a, 'input>],
     raw_constraints: &[PendingConstraint<'a, 'input>],
-    names: &HashMap<String, usize>,
+    names: &HashMap<String, NameRef>,
     deps: &mut Vec<usize>,
     defaults: WorksheetDefaults,
 ) -> Calc<Expr> {
@@ -387,9 +389,11 @@ fn compile_solve_block<'a, 'input>(
     let mut var_names = Vec::with_capacity(var_nodes.len());
     for &vn in var_nodes {
         let name = identifier(vn)?;
-        let &guess_idx = names
-            .get(&name)
-            .ok_or_else(|| format!("задайте начальное приближение {name} выше блока Given"))?;
+        let Some(&NameRef::Value(guess_idx)) = names.get(&name) else {
+            return Err(format!(
+                "задайте начальное приближение {name} выше блока Given"
+            ));
+        };
         deps.push(guess_idx);
         vars.push((name.clone(), guess_idx));
         var_names.push(name);
@@ -401,7 +405,7 @@ fn compile_solve_block<'a, 'input>(
     };
     let objective = if let Some(node) = obj_node {
         if let Ok(fn_name) = identifier(node) {
-            if let Some(&fn_idx) = names.get(&fn_name) {
+            if let Some(&NameRef::Value(fn_idx)) = names.get(&fn_name) {
                 compiler.deps.push(fn_idx);
                 let call_args = var_names.iter().map(|v| Expr::Local(v.clone())).collect();
                 Some(Expr::Call(fn_idx, call_args))
@@ -579,6 +583,8 @@ impl Sheet {
                     #[cfg(feature = "mcp")]
                     defines_name: false,
                     #[cfg(feature = "mcp")]
+                    sets_solver_error: false,
+                    #[cfg(feature = "mcp")]
                     inline_math: Vec::new(),
                     input_unit: None,
                     #[cfg(feature = "mcp")]
@@ -656,7 +662,7 @@ impl Sheet {
         &mut self,
         index: usize,
         node: Xml<'a, 'input>,
-        names: &mut HashMap<String, usize>,
+        names: &mut HashMap<String, NameRef>,
         base_dir: Option<&Path>,
         visiting: &mut Vec<PathBuf>,
         pending_solve: &mut Option<Vec<PendingConstraint<'a, 'input>>>,
@@ -687,6 +693,8 @@ impl Sheet {
             #[cfg(feature = "mcp")]
             defines_name: false,
             #[cfg(feature = "mcp")]
+            sets_solver_error: false,
+            #[cfg(feature = "mcp")]
             inline_math: Vec::new(),
             input_unit: None,
             #[cfg(feature = "mcp")]
@@ -696,6 +704,7 @@ impl Sheet {
             display_unit: None,
         };
         let mut deps = Vec::new();
+        let mut sets_solver_error = false;
         let content = elements(node).find(|child| !named(*child, WS, "rendering"));
         match content.map(kind) {
             Some("reference" | "include") => {
@@ -764,7 +773,7 @@ impl Sheet {
                     self.eval_order.push(idx + offset);
                 }
                 for (name, idx) in child.exported_names {
-                    names.insert(name, idx + offset);
+                    names.insert(name, idx.shifted(offset));
                 }
                 region.label = "Ссылка".into();
                 region.text = Some(format!("Ссылка: {href}"));
@@ -882,6 +891,8 @@ impl Sheet {
                             if pending_solve.is_some() {
                                 if let Some((mode, op, args)) = extract_solve_call(*expr) {
                                     let raw_c = pending_solve.take().unwrap_or_default();
+                                    sets_solver_error =
+                                        matches!(mode, SolveMode::Find | SolveMode::Minerr);
                                     if matches!(target, parse::Target::Variable(_)) {
                                         compile_solve_block(
                                             mode,
@@ -924,10 +935,10 @@ impl Sheet {
                                 result
                             }
                         });
-                        let _previous = names.insert(name, index);
+                        let _previous = names.insert(name, NameRef::Value(index));
                         #[cfg(feature = "mcp")]
                         if let Some(previous) = _previous {
-                            self.redefinitions.push((index, previous));
+                            self.redefinitions.push((index, previous.index()));
                         }
                     }
                     ("eval", [expr, ..]) => {
@@ -939,6 +950,8 @@ impl Sheet {
                             if pending_solve.is_some() {
                                 if let Some((mode, op, args)) = extract_solve_call(*expr) {
                                     let raw_c = pending_solve.take().unwrap_or_default();
+                                    sets_solver_error =
+                                        matches!(mode, SolveMode::Find | SolveMode::Minerr);
                                     compile_solve_block(
                                         mode,
                                         op,
@@ -992,7 +1005,7 @@ impl Sheet {
                                 sym.collect_vars(&mut used);
                                 let mut bindings = Vec::new();
                                 for var_name in used {
-                                    if let Some(&ref_idx) = names.get(&var_name) {
+                                    if let Some(&NameRef::Value(ref_idx)) = names.get(&var_name) {
                                         deps.push(ref_idx);
                                         bindings.push((var_name, ref_idx));
                                     }
@@ -1052,6 +1065,13 @@ impl Sheet {
             }
             None => region.text = Some("Пустой регион".into()),
         }
+        if sets_solver_error {
+            names.insert("ERR".into(), NameRef::SolverError(index));
+            #[cfg(feature = "mcp")]
+            {
+                region.sets_solver_error = true;
+            }
+        }
         deps.sort_unstable();
         deps.dedup();
         for dep in deps {
@@ -1095,8 +1115,8 @@ impl Sheet {
         }
         if let Some(formula) = &self.regions[index].formula {
             let result = match (self.overrides[index], formula) {
-                (Some(value), _) => Ok(value.into()),
-                (None, Ok(expr)) => expr.eval(&self.cache),
+                (Some(value), _) => Ok(CachedValue::from(Datum::from(value))),
+                (None, Ok(expr)) => expr.eval_cached(&self.cache),
                 (None, Err(reason)) => Err(reason.clone()),
             };
             self.cache[index] = Some(result);
@@ -1407,7 +1427,10 @@ impl Sheet {
         for &idx in &self.eval_order[..chart_rank] {
             let r = &self.regions[idx];
             if r.defines_name {
-                names.insert(r.label.clone(), idx);
+                names.insert(r.label.clone(), NameRef::Value(idx));
+            }
+            if r.sets_solver_error {
+                names.insert("ERR".into(), NameRef::SolverError(idx));
             }
         }
         let series_values = |name: &str| -> Calc<Vec<Value>> {
@@ -1415,13 +1438,15 @@ impl Sheet {
             let index = names
                 .get(trimmed)
                 .ok_or_else(|| format!("Определите {trimmed} выше графика"))?;
-            let datum = self.cache[*index]
-                .as_ref()
-                .ok_or("нет значения для графика")?
-                .as_ref()
-                .map_err(Clone::clone)?;
+            let datum = index.read(
+                self.cache[index.index()]
+                    .as_ref()
+                    .ok_or("нет значения для графика")?
+                    .as_ref()
+                    .map_err(Clone::clone)?,
+            )?;
             match datum {
-                Datum::Scalar(value) => Ok(vec![*value]),
+                Datum::Scalar(value) => Ok(vec![value]),
                 other => other.vector_values(),
             }
         };
@@ -1701,7 +1726,10 @@ impl Sheet {
         for &idx in &self.eval_order[..chart_rank] {
             let r = &self.regions[idx];
             if r.defines_name {
-                names.insert(r.label.clone(), idx);
+                names.insert(r.label.clone(), NameRef::Value(idx));
+            }
+            if r.sets_solver_error {
+                names.insert("ERR".into(), NameRef::SolverError(idx));
             }
         }
         match &spec.source {
@@ -1710,11 +1738,13 @@ impl Sheet {
                 let index = *names
                     .get(trimmed)
                     .ok_or_else(|| format!("Определите матрицу {trimmed} выше графика"))?;
-                let datum = self.cache[index]
-                    .as_ref()
-                    .ok_or("нет вычисленной матрицы для 3D-графика")?
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                let datum = index.read(
+                    self.cache[index.index()]
+                        .as_ref()
+                        .ok_or("нет вычисленной матрицы для 3D-графика")?
+                        .as_ref()
+                        .map_err(Clone::clone)?,
+                )?;
                 let (rows, cols, nums) = datum.as_surface_matrix()?;
                 let mut z_min = f64::INFINITY;
                 let mut z_max = f64::NEG_INFINITY;
@@ -1850,10 +1880,10 @@ impl Sheet {
             .ok_or("нет численного результата")?
             .as_ref()
             .map_err(Clone::clone)?;
-        match value {
-            Datum::Matrix(_) => {
-                Ok(value.details_result(self.region_number_display(index, precision)))
-            }
+        match &value.datum {
+            Datum::Matrix(_) => Ok(value
+                .datum
+                .details_result(self.region_number_display(index, precision))),
             _ => self.display_with_precision(index, precision),
         }
     }
@@ -1879,7 +1909,7 @@ impl Sheet {
             .ok_or("нет численного результата для экспорта")?
             .as_ref()
             .map_err(Clone::clone)?;
-        value.to_csv(delimiter, precision.unwrap_or(12))
+        value.datum.to_csv(delimiter, precision.unwrap_or(12))
     }
 
     #[cfg(feature = "mcp")]
@@ -1889,6 +1919,7 @@ impl Sheet {
             .as_ref()?
             .as_ref()
             .ok()?
+            .datum
             .as_real_matrix()
     }
 
@@ -1910,7 +1941,7 @@ impl Sheet {
             .ok_or("нет численного результата для графика")?
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok((&self.regions[index].label, value.vector_values()?))
+        Ok((&self.regions[index].label, value.datum.vector_values()?))
     }
 
     pub fn verify_snapshots_report(&self) -> SnapshotReport {
@@ -1931,7 +1962,8 @@ impl Sheet {
             };
             let actual = self.cache[index]
                 .as_ref()
-                .and_then(|result| result.as_ref().ok());
+                .and_then(|result| result.as_ref().ok())
+                .map(|entry| &entry.datum);
             match actual {
                 Some(actual) if actual.near(expected) => matched += 1,
                 Some(actual) => {
@@ -2002,7 +2034,7 @@ impl Sheet {
             .map_err(Clone::clone)?;
         let display = self.region_number_display(index, precision);
         if let Some((label, unit)) = &self.regions[index].display_unit {
-            let scalar = value.scalar()?;
+            let scalar = value.datum.scalar()?;
             if matches!(label.as_str(), "°C" | "degC") {
                 let c = crate::engineering::kelvin_to_celsius(scalar)?;
                 return Ok(format!("{} {label}", c.format_result(display)));
@@ -2014,7 +2046,7 @@ impl Sheet {
             let number = scalar.in_units(unit.eval(&self.cache)?.scalar()?)?;
             return Ok(format!("{} {label}", number.format_result(display)));
         }
-        Ok(value.format_result(display))
+        Ok(value.datum.format_result(display))
     }
 }
 
@@ -2171,7 +2203,12 @@ mod tests {
         incremental.set(1, None, None).unwrap();
         assert_eq!(incremental.incremental(), 3);
         assert_eq!(incremental.incremental(), 0);
-        let result = incremental.cache[1].as_ref().unwrap().as_ref().unwrap();
+        let result = &incremental.cache[1]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .datum;
         assert_eq!(result.scalar().unwrap().number, 40000.);
     }
 
@@ -2462,6 +2499,49 @@ mod tests {
             assert!(sheet.display(region).unwrap_err().contains("выше CTOL"));
         }
         assert!(sheet.display(27).unwrap_err().contains("неотрицательным"));
+    }
+
+    #[test]
+    fn native_minerr_updates_err_and_recalculates_its_dependents() {
+        let xml = include_str!("../fixtures/mathcad15-minerr.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let report = sheet.verify_snapshots_report();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.matched, 13);
+        assert!(sheet.set_input(0, Some(5.), None).unwrap());
+        assert_eq!(sheet.incremental(), 4);
+        let solution: f64 = sheet.display(6).unwrap().parse().unwrap();
+        let error: f64 = sheet.display(7).unwrap().parse().unwrap();
+        assert!((solution - 3.).abs() < 1e-8);
+        assert!((error - 8_f64.sqrt()).abs() < 1e-8);
+        assert_eq!(sheet.display(37).unwrap(), "50");
+    }
+
+    #[test]
+    fn native_minerr_preserves_find_residual_and_propagates_a_later_failure() {
+        let xml = include_str!("../fixtures/mathcad15-minerr-find-error.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let region = |id: &str| {
+            sheet
+                .regions
+                .iter()
+                .position(|region| region.source_id == id)
+                .unwrap()
+        };
+        let error: f64 = sheet.display(region("36")).unwrap().parse().unwrap();
+        assert!((error - 0.0021213203435595661).abs() < 1e-10);
+        let failed = region("42");
+        assert!(sheet.display(failed).unwrap_err().contains("CTOL"));
+        assert_eq!(
+            sheet.display(region("43")).unwrap_err(),
+            format!(
+                "{}{n}",
+                crate::eval::DEPENDENCY_ERROR_PREFIX,
+                n = failed + 1
+            )
+        );
     }
 
     #[test]

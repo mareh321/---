@@ -1,5 +1,6 @@
 use crate::eval::{
-    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Matrix, Stmt, MAX_CELLS,
+    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Matrix, NameRef, Stmt,
+    MAX_CELLS,
 };
 use crate::value::{Calc, Value};
 use roxmltree::Node;
@@ -332,14 +333,16 @@ pub(crate) struct WorksheetDefaults {
 }
 
 pub struct Compiler<'a> {
-    pub names: &'a HashMap<String, usize>,
+    pub names: &'a HashMap<String, NameRef>,
     pub deps: &'a mut Vec<usize>,
     pub(crate) defaults: WorksheetDefaults,
 }
 
 impl Compiler<'_> {
     fn reference(&mut self, name: &str) -> Option<usize> {
-        let &index = self.names.get(name)?;
+        let &NameRef::Value(index) = self.names.get(name)? else {
+            return None;
+        };
         self.deps.push(index);
         Some(index)
     }
@@ -363,8 +366,12 @@ impl Compiler<'_> {
         if let Some(index) = params.iter().position(|param| param == &name) {
             return Ok(Expr::Param(index));
         }
-        if let Some(index) = self.reference(&name) {
-            return Ok(Expr::Ref(index));
+        if let Some(&reference) = self.names.get(&name) {
+            self.deps.push(reference.index());
+            return Ok(match reference {
+                NameRef::Value(index) => Expr::Ref(index),
+                NameRef::SolverError(index) => Expr::SolverError(index),
+            });
         }
         let value = match name.as_str() {
             "ORIGIN" => Some(self.defaults.origin),

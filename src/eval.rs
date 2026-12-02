@@ -3,7 +3,53 @@ use num_complex::Complex64;
 use std::{cell::Cell, fmt, sync::Arc};
 
 pub const MAX_CELLS: usize = 100_000;
-pub type Cache = [Option<Calc<Datum>>];
+pub type Cache = [Option<Calc<CachedValue>>];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedValue {
+    pub datum: Datum,
+    solver_error: Option<Value>,
+}
+
+impl From<Datum> for CachedValue {
+    fn from(datum: Datum) -> Self {
+        Self {
+            datum,
+            solver_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameRef {
+    Value(usize),
+    SolverError(usize),
+}
+
+impl NameRef {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Value(index) | Self::SolverError(index) => index,
+        }
+    }
+
+    pub fn shifted(self, offset: usize) -> Self {
+        match self {
+            Self::Value(index) => Self::Value(index + offset),
+            Self::SolverError(index) => Self::SolverError(index + offset),
+        }
+    }
+
+    pub fn read(self, value: &CachedValue) -> Calc<Datum> {
+        match self {
+            Self::Value(_) => Ok(value.datum.clone()),
+            Self::SolverError(_) => value
+                .solver_error
+                .map(Datum::from)
+                .ok_or_else(|| "ERR не определена".into()),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Datum {
@@ -591,6 +637,7 @@ impl Stmt {
 pub enum Expr {
     Literal(Value),
     Ref(usize),
+    SolverError(usize),
     Param(usize),
     Local(String),
     Builtin(String, Vec<Expr>),
@@ -670,11 +717,14 @@ impl Context<'_> {
         if let Some((_, value)) = self.bindings.iter().rev().find(|(at, _)| *at == index) {
             return Ok((*value).into());
         }
+        self.entry(index).map(|entry| entry.datum.clone())
+    }
+
+    fn entry(&self, index: usize) -> Calc<&CachedValue> {
         self.cache[index]
             .as_ref()
             .ok_or("зависимость ещё не рассчитана")?
             .as_ref()
-            .cloned()
             .map_err(|_| format!("{DEPENDENCY_ERROR_PREFIX}{}", index + 1))
     }
 
@@ -794,7 +844,7 @@ impl Expr {
         }
         match self {
             Self::Literal(_) | Self::Param(_) | Self::Local(_) => {}
-            Self::Ref(idx) => *idx += offset,
+            Self::Ref(idx) | Self::SolverError(idx) => *idx += offset,
             Self::Builtin(_, args) | Self::Matrix(_, _, args) | Self::Range(args) => {
                 for arg in args {
                     arg.shift_refs(offset);
@@ -874,14 +924,23 @@ impl Expr {
     }
 
     pub fn eval(&self, cache: &Cache) -> Calc<Datum> {
-        self.evaluate(&Context {
+        self.eval_cached(cache).map(|entry| entry.datum)
+    }
+
+    pub fn eval_cached(&self, cache: &Cache) -> Calc<CachedValue> {
+        let context = Context {
             cache,
             params: &[],
             bindings: &[],
             locals: &[],
             budget: &Cell::new(1_000_000),
             call_depth: 0,
-        })
+        };
+        if let Self::SolveBlock(block) = self {
+            context.spend(1)?;
+            return eval_solve_block(block, &context);
+        }
+        self.evaluate(&context).map(CachedValue::from)
     }
 
     fn evaluate(&self, ctx: &Context<'_>) -> Calc<Datum> {
@@ -889,6 +948,7 @@ impl Expr {
         match self {
             Self::Literal(value) => Ok((*value).into()),
             Self::Ref(index) => ctx.get(*index),
+            Self::SolverError(index) => NameRef::SolverError(*index).read(ctx.entry(*index)?),
             Self::Param(index) => ctx
                 .params
                 .get(*index)
@@ -1002,7 +1062,7 @@ impl Expr {
                 Ok(Datum::Symbolic(Arc::new(result)))
             }
             Self::Calculus(calc) => Ok(calc.evaluate(ctx)?.into()),
-            Self::SolveBlock(sb) => eval_solve_block(sb, ctx),
+            Self::SolveBlock(sb) => eval_solve_block(sb, ctx).map(|entry| entry.datum),
         }
     }
 }
@@ -2317,7 +2377,7 @@ fn optimize_builtin(
     f64_vec_to_datum(&sol, scalar_out)
 }
 
-fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<Datum> {
+fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue> {
     if sb.vars.is_empty() {
         return Err("блок решения требует хотя бы одну искомую переменную".into());
     }
@@ -2373,18 +2433,20 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<Datum> {
                     .collect()
             };
             let sol = solve_lm(&mut residuals, &x0, false, ctx)?;
+            let errors = residuals(&sol)?;
             if let Some(tolerance) = tolerance {
-                let max_error = residuals(&sol)?
-                    .into_iter()
-                    .map(f64::abs)
-                    .fold(0., f64::max);
+                let max_error = errors.iter().copied().map(f64::abs).fold(0., f64::max);
                 if max_error > tolerance {
                     return Err(format!(
                         "решатель не сошёлся (макс. невязка {max_error:.2e} выше CTOL={tolerance:.2e}); уточните начальное приближение или используйте minerr"
                     ));
                 }
             }
-            f64_vec_to_datum(&sol, scalar_out)
+            let norm = errors.into_iter().fold(0., f64::hypot);
+            Ok(CachedValue {
+                datum: f64_vec_to_datum(&sol, scalar_out)?,
+                solver_error: Some(Value::scalar(norm)?),
+            })
         }
         SolveMode::Minimize | SolveMode::Maximize => {
             let obj = sb
@@ -2398,7 +2460,7 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<Datum> {
             };
             if sb.constraints.is_empty() {
                 let sol = solve_bfgs(|x| Ok(sign * eval_with_vars(obj, x)?), &x0, None, ctx)?;
-                return f64_vec_to_datum(&sol, scalar_out);
+                return f64_vec_to_datum(&sol, scalar_out).map(CachedValue::from);
             }
             let violation = |kind: &ConstraintKind, expr: &Expr, pt: &[f64]| -> Calc<f64> {
                 let value = eval_with_vars(expr, pt)?;
@@ -2430,7 +2492,7 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<Datum> {
                     max_violation = max_violation.max(violation(kind, expr, &x)?);
                 }
                 if max_violation <= FEASIBILITY_TOLERANCE {
-                    return f64_vec_to_datum(&x, scalar_out);
+                    return f64_vec_to_datum(&x, scalar_out).map(CachedValue::from);
                 }
             }
             Err("Оптимизация не нашла точку, удовлетворяющую ограничениям".into())
@@ -3031,7 +3093,10 @@ mod tests {
     fn regress_metadata_drives_interp_and_keeps_spline_and_line_paths() {
         let x = matrix(5, 1, &[0., 1., 2., 3., 4.]);
         let y = matrix(5, 1, &[1., 6., 17., 34., 57.]);
-        let mut inputs = vec![Some(Ok(Datum::Matrix(x))), Some(Ok(Datum::Matrix(y)))];
+        let mut inputs = vec![
+            Some(Ok(Datum::Matrix(x).into())),
+            Some(Ok(Datum::Matrix(y).into())),
+        ];
         let literal = |n| Expr::Literal(Value::scalar(n).unwrap());
         let fit = Expr::Builtin(
             "regress".into(),
@@ -3055,7 +3120,7 @@ mod tests {
             2
         );
         assert!(regression_degree(Value::scalar(2. + 1e-10).unwrap()).is_err());
-        inputs.push(Some(Ok(fit)));
+        inputs.push(Some(Ok(fit.into())));
         let value = Expr::Builtin(
             "interp".into(),
             vec![Expr::Ref(2), Expr::Ref(0), Expr::Ref(1), literal(2.5)],
@@ -3067,7 +3132,7 @@ mod tests {
         let spline = Expr::Builtin("cspline".into(), vec![Expr::Ref(0), Expr::Ref(1)])
             .eval(&inputs)
             .unwrap();
-        inputs[2] = Some(Ok(spline));
+        inputs[2] = Some(Ok(spline.into()));
         let value = Expr::Builtin(
             "interp".into(),
             vec![Expr::Ref(2), Expr::Ref(0), Expr::Ref(1), literal(2.)],

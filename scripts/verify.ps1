@@ -15,7 +15,8 @@ $names = @(
     'mathcad15-fft.xmcd',
     'mathcad15-regress.xmcd',
     'mathcad15-given-find.xmcd',
-    'mathcad15-tolerances.xmcd'
+    'mathcad15-tolerances.xmcd',
+    'mathcad15-minerr.xmcd'
 )
 
 foreach ($name in $names) {

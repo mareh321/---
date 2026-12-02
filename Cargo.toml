@@ -1,6 +1,6 @@
 [package]
 name = "list-rs"
-version = "0.6.26"
+version = "0.6.27"
 edition = "2021"
 default-run = "list-rs"
 
