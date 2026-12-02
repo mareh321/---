@@ -1262,10 +1262,14 @@ impl Worksheet {
 
     #[cfg(test)]
     fn build_html_report(&self) -> String {
-        self.build_html_report_range(None)
+        self.build_report_range(None, false)
     }
 
-    fn build_html_report_range(&self, range: Option<std::ops::RangeInclusive<usize>>) -> String {
+    fn build_report_range(
+        &self,
+        range: Option<std::ops::RangeInclusive<usize>>,
+        rtf: bool,
+    ) -> String {
         let titles: HashMap<usize, String> = self
             .plots
             .iter()
@@ -1299,7 +1303,12 @@ impl Worksheet {
                 )
             })
             .collect();
-        report::render_html_report_range(
+        let render = if rtf {
+            report::render_rtf_report_with_charts
+        } else {
+            report::render_html_report_range
+        };
+        render(
             &self.name,
             &self.sheet,
             &charts,
@@ -3194,7 +3203,7 @@ impl Workbench {
         ctx: &egui::Context,
     ) {
         if matches!(format, ReportFormat::Print) {
-            match report::open_print_dialog(&self.document.build_html_report_range(range)) {
+            match report::open_print_dialog(&self.document.build_report_range(range, false)) {
                 Ok(()) => {
                     self.error = None;
                     self.status = "Отчёт передан в окно печати".into();
@@ -3226,18 +3235,9 @@ impl Workbench {
             path.set_extension(extension);
         }
         if matches!(format, ReportFormat::Html | ReportFormat::Rtf) {
-            let contents = if matches!(format, ReportFormat::Rtf) {
-                report::render_rtf_report(
-                    &self.document.name,
-                    &self.document.sheet,
-                    &self.document.images,
-                    &self.document.page_settings,
-                    self.document.precision,
-                    range,
-                )
-            } else {
-                self.document.build_html_report_range(range)
-            };
+            let contents = self
+                .document
+                .build_report_range(range, matches!(format, ReportFormat::Rtf));
             match report::write_report(&path, &contents) {
                 Ok(()) => {
                     self.error = None;
@@ -3247,7 +3247,7 @@ impl Workbench {
             }
             return;
         }
-        let html = self.document.build_html_report_range(range);
+        let html = self.document.build_report_range(range, false);
         let (sender, receiver) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -9950,6 +9950,92 @@ mod tests {
             .contains("font-family:'Georgia',serif"));
         app.undo();
         assert!(app.document.sheet.regions.is_empty());
+    }
+
+    #[test]
+    fn rtf_charts_render_2d_and_3d_only_on_the_selected_pages() {
+        let mut doc = Worksheet::blank().unwrap();
+        let chart = editing::ChartSpec::Function {
+            expression: "x^2".into(),
+            from: -2.,
+            to: 2.,
+        };
+        doc.insert(Pos2::new(25., 35.), editing::NewRegion::Chart(&chart))
+            .unwrap();
+        doc.insert(Pos2::new(25., 400.), editing::NewRegion::PageBreak)
+            .unwrap();
+        doc.insert(
+            Pos2::new(25., 430.),
+            editing::NewRegion::Plot3d(&editing::Plot3dSpec::default_surface()),
+        )
+        .unwrap();
+        let pictures = |rtf: &str| {
+            rtf.split(r"\pngblip")
+                .skip(1)
+                .map(|pict| {
+                    let (_, hex) = pict.split_once(' ').unwrap();
+                    let hex = hex.split_once('}').unwrap().0.lines().collect::<String>();
+                    let png: Vec<_> = (0..hex.len())
+                        .step_by(2)
+                        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+                        .collect();
+                    image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                        .unwrap()
+                        .into_rgba8()
+                })
+                .collect::<Vec<_>>()
+        };
+        let report = doc.build_report_range(None, true);
+        let all = pictures(&report);
+        assert!(report.contains("\\page\n"));
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].dimensions(), (1280, 600));
+        assert!(all[0]
+            .pixels()
+            .any(|p| p[0] < 40 && p[1] > 85 && (70..150).contains(&p[2])));
+        assert_eq!(all[1].dimensions(), (1280, 640));
+        assert!(all[1]
+            .pixels()
+            .any(|p| p[0] > 150 && p[1] < 180 && p[2] < 80));
+        let page_two = doc.build_report_range(Some(2..=2), true);
+        assert!(!page_two.contains("\\page\n"));
+        assert_eq!(pictures(&page_two).as_slice(), &all[1..]);
+    }
+
+    #[test]
+    fn rtf_charts_keep_region_diagnostics_for_disabled_and_failed_plots() {
+        let mut doc = Worksheet::blank().unwrap();
+        let valid = editing::ChartSpec::Function {
+            expression: "x^2".into(),
+            from: -2.,
+            to: 2.,
+        };
+        let index = doc
+            .insert(Pos2::new(25., 35.), editing::NewRegion::Chart(&valid))
+            .unwrap();
+        let id = doc.sheet.regions[index].source_id.clone();
+        let xml = editing::set_plot_calculation_disabled(&doc.xml, &id, true).unwrap();
+        doc = Worksheet::load(&xml, "Diagnostics".into(), None).unwrap();
+        let mut invalid = editing::Plot3dSpec::default_surface();
+        invalid.source = editing::Plot3dSource::Matrix {
+            name: "MissingData".into(),
+        };
+        let (xml, failed) =
+            editing::insert_region(&doc.xml, 25., 375., editing::NewRegion::Plot3d(&invalid))
+                .unwrap();
+        doc = Worksheet::load(&xml, "Diagnostics".into(), None).unwrap();
+        let failed_index = doc
+            .sheet
+            .regions
+            .iter()
+            .position(|region| region.source_id == failed)
+            .unwrap();
+        assert!(doc.plots3d[&failed_index].grid.is_err());
+        let report = doc.build_report_range(None, true);
+        assert!(report.contains(&format!("#{id} ")));
+        assert!(report.contains(r"\u1042?\u1099?\u1095?"));
+        assert!(report.contains("MissingData"));
+        assert!(!report.contains(r"\pngblip"));
     }
 
     #[test]

@@ -1,10 +1,12 @@
-use super::{compute_pages, page_labels};
+use super::{
+    compute_pages, page_labels, render_chart_svg, render_plot3d_svg, ChartReport, Plot3dReport,
+};
 use crate::editing::{
     decode_base64, ImageSpec, PageSettings, TextAlignment, TextFormat, TextScript,
 };
 use crate::rich_text::ParagraphList;
 use crate::sheet::Sheet;
-use std::{collections::HashMap, fmt::Write, ops::RangeInclusive};
+use std::{cell::OnceCell, collections::HashMap, fmt::Write, ops::RangeInclusive};
 
 pub fn render_rtf_report(
     title: &str,
@@ -14,6 +16,29 @@ pub fn render_rtf_report(
     precision: Option<usize>,
     range: Option<RangeInclusive<usize>>,
 ) -> String {
+    render_rtf_report_with_charts(
+        title,
+        sheet,
+        &HashMap::new(),
+        &HashMap::new(),
+        images,
+        settings,
+        precision,
+        range,
+    )
+}
+
+pub fn render_rtf_report_with_charts(
+    title: &str,
+    sheet: &Sheet,
+    charts: &HashMap<usize, ChartReport<'_>>,
+    plots3d: &HashMap<usize, Plot3dReport<'_>>,
+    images: &HashMap<usize, ImageSpec>,
+    settings: &PageSettings,
+    precision: Option<usize>,
+    range: Option<RangeInclusive<usize>>,
+) -> String {
+    let svg_options = OnceCell::new();
     let pages = compute_pages(sheet, settings.pagination_height());
     let paper = settings.paper.unwrap_or_default();
     let (width, height) = paper.dimensions_mm();
@@ -53,16 +78,62 @@ pub fn render_rtf_report(
                     paragraph(&mut rtf, &format!("Изображение · {}", image.name), r"\i");
                 }
             } else if region.visual.graphical {
-                let caption = if region.visual.plot_calculation_disabled {
-                    "Вычисление графика отключено"
+                let graph = if region.visual.plot_calculation_disabled {
+                    Err("Вычисление графика отключено".into())
+                } else if let Some(chart) = charts.get(&index) {
+                    chart
+                        .curves
+                        .as_ref()
+                        .map_err(|error| format!("График ({}): {error}", chart.title))
+                        .and_then(|_| {
+                            let svg = render_chart_svg(chart);
+                            if svg.starts_with("<svg ") {
+                                Ok(svg)
+                            } else {
+                                Err(format!(
+                                    "График ({}): нет точек для отображения",
+                                    chart.title
+                                ))
+                            }
+                        })
+                } else if let Some(plot) = plots3d.get(&index) {
+                    plot.grid
+                        .as_ref()
+                        .map(|_| render_plot3d_svg(plot))
+                        .map_err(|error| format!("3D-график ({}): {error}", plot.spec.title()))
                 } else {
-                    "График доступен в отчёте HTML или PDF"
+                    Err("График недоступен для экспорта".into())
                 };
-                paragraph(
-                    &mut rtf,
-                    &format!("#{} · {caption}", region.source_id),
-                    r"\i",
-                );
+                let image = graph.and_then(|svg| {
+                    let options = svg_options.get_or_init(|| {
+                        let mut options = resvg::usvg::Options {
+                            font_family: "Arial".into(),
+                            ..Default::default()
+                        };
+                        let fonts = options.fontdb_mut();
+                        fonts.load_system_fonts();
+                        let family = ["Arial", "Segoe UI", "DejaVu Sans", "Liberation Sans"]
+                            .into_iter()
+                            .find(|name| {
+                                fonts.faces().any(|face| {
+                                    face.families.iter().any(|(family, _)| family == name)
+                                })
+                            })
+                            .unwrap_or("Arial");
+                        fonts.set_sans_serif_family(family);
+                        options.font_family = family.into();
+                        options
+                    });
+                    graph_picture(&mut rtf, &svg, options, (content_width, content_height))
+                        .ok_or_else(|| "Не удалось отрисовать график".into())
+                });
+                if let Err(message) = image {
+                    paragraph(
+                        &mut rtf,
+                        &format!("#{} · {message}", region.source_id),
+                        r"\i",
+                    );
+                }
             } else if let Some(rich) = sheet.rendered_rich_text(index, precision) {
                 for part in rich.paragraphs() {
                     let alignment = match part.format.alignment {
@@ -193,7 +264,57 @@ fn picture(rtf: &mut String, image: &ImageSpec, content_width: f32, content_heig
         }
         _ => return false,
     };
-    let scale = 0.75_f32
+    append_picture(
+        rtf,
+        kind,
+        &bytes,
+        (width, height),
+        (content_width, content_height),
+        0.75,
+    );
+    true
+}
+
+fn graph_picture(
+    rtf: &mut String,
+    svg: &str,
+    options: &resvg::usvg::Options<'_>,
+    content: (f32, f32),
+) -> Option<()> {
+    use resvg::tiny_skia::{Pixmap, Transform};
+    const DENSITY: f32 = 2.;
+    if !svg.starts_with("<svg ") {
+        return None;
+    }
+    let tree = resvg::usvg::Tree::from_str(svg, options).ok()?;
+    let size = tree.size().to_int_size();
+    let mut pixmap = Pixmap::new(size.width().checked_mul(2)?, size.height().checked_mul(2)?)?;
+    resvg::render(
+        &tree,
+        Transform::from_scale(DENSITY, DENSITY),
+        &mut pixmap.as_mut(),
+    );
+    let bytes = pixmap.encode_png().ok()?;
+    append_picture(
+        rtf,
+        r"\pngblip",
+        &bytes,
+        (pixmap.width(), pixmap.height()),
+        content,
+        0.75 / DENSITY,
+    );
+    Some(())
+}
+
+fn append_picture(
+    rtf: &mut String,
+    kind: &str,
+    bytes: &[u8],
+    (width, height): (u32, u32),
+    (content_width, content_height): (f32, f32),
+    pixel_points: f32,
+) {
+    let scale = pixel_points
         .min(content_width / width as f32)
         .min(content_height * 0.75 / height as f32);
     let _ = write!(
@@ -209,7 +330,6 @@ fn picture(rtf: &mut String, image: &ImageSpec, content_width: f32, content_heig
         rtf.push('\n');
     }
     rtf.push_str("}\\par}\n");
-    true
 }
 
 #[cfg(test)]

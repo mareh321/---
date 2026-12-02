@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod rtf;
-pub use rtf::render_rtf_report;
+pub use rtf::{render_rtf_report, render_rtf_report_with_charts};
 
 pub type CurveData = Vec<(String, Vec<Option<[f64; 2]>>)>;
 

@@ -290,7 +290,11 @@ impl ActiveSheet {
         Json::arr(errs)
     }
 
-    fn build_html_report(&self, range: Option<std::ops::RangeInclusive<usize>>) -> Calc<String> {
+    fn build_report(
+        &self,
+        range: Option<std::ops::RangeInclusive<usize>>,
+        rtf: bool,
+    ) -> Calc<String> {
         let specs = editing::charts(&self.xml)?;
         let opts = editing::chart_options(&self.xml)?;
         let specs3d = editing::plots3d(&self.xml)?;
@@ -350,7 +354,12 @@ impl ActiveSheet {
             })
             .collect();
 
-        Ok(report::render_html_report_range(
+        let render = if rtf {
+            report::render_rtf_report_with_charts
+        } else {
+            report::render_html_report_range
+        };
+        Ok(render(
             &self.name,
             &self.sheet,
             &charts,
@@ -1093,31 +1102,9 @@ impl McpServer {
             _ => return Err("Для диапазона задайте first_page и last_page".into()),
         };
         match format {
-            "html" => report::write_html_report(path, &self.doc.build_html_report(range)?)?,
-            "pdf" => report::export_pdf_via_browser(&self.doc.build_html_report(range)?, path)?,
-            "rtf" => {
-                let specs = editing::images(&self.doc.xml)?;
-                let images = self
-                    .doc
-                    .sheet
-                    .regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, region)| !region.imported)
-                    .filter_map(|(index, region)| {
-                        Some((index, specs.get(&region.source_id)?.clone()))
-                    })
-                    .collect();
-                let rtf = report::render_rtf_report(
-                    &self.doc.name,
-                    &self.doc.sheet,
-                    &images,
-                    &self.doc.page_settings,
-                    self.doc.precision,
-                    range,
-                );
-                report::write_report(path, &rtf)?;
-            }
+            "html" => report::write_html_report(path, &self.doc.build_report(range, false)?)?,
+            "pdf" => report::export_pdf_via_browser(&self.doc.build_report(range, false)?, path)?,
+            "rtf" => report::write_report(path, &self.doc.build_report(range, true)?)?,
             other => {
                 return Err(format!(
                     "неподдерживаемый формат отчёта {other}; используйте html, pdf или rtf"
