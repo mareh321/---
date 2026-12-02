@@ -30,7 +30,13 @@ fn general_number(number: f64, digits: usize, keep_zeros: bool, threshold: Optio
         (1 - limit)..limit
     });
     if decimal_exponents.contains(&exponent) {
-        let precision = (frac as i32 - exponent).max(0) as usize;
+        if exponent > frac as i32 {
+            // The rounded mantissa already contains all significant digits.
+            let mut decimal = mantissa.replace('.', "");
+            decimal.extend(std::iter::repeat_n('0', (exponent - frac as i32) as usize));
+            return decimal;
+        }
+        let precision = (frac as i32 - exponent) as usize;
         let decimal = format!("{number:.precision$}");
         if precision > 0 && !keep_zeros {
             return decimal.trim_end_matches('0').trim_end_matches('.').into();
@@ -721,5 +727,19 @@ mod tests {
         assert_eq!(general.number(999.9), "1e3");
         assert_eq!(general.number(0.01), "0.01");
         assert_eq!(general.number(0.001), "1e-3");
+    }
+
+    #[test]
+    fn result_general_format_keeps_significant_digits_in_decimal_notation() {
+        let general = NumberDisplay {
+            digits: 3,
+            exponent_threshold: Some(6),
+            ..NumberDisplay::default()
+        };
+        assert_eq!(general.number(12345.), "12300");
+        assert_eq!(general.number(-123456.), "-123000");
+        assert_eq!(general.number(999.9), "1000");
+        assert_eq!(general.number(999999.), "1e6");
+        assert_eq!(general.number(12.345), "12.3");
     }
 }

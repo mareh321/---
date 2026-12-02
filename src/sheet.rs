@@ -2481,17 +2481,20 @@ mod tests {
             assert!((actual - expected).abs() < 1e-8, "region {index}: {actual}");
         }
 
-        let changed = xml.replacen("<ml:real>10</ml:real>", "<ml:real>14</ml:real>", 1);
-        let copy = crate::editing::export_xml(&changed, true).unwrap();
-        assert!(copy.contains("<ml:Find"));
-        let mut reopened = Sheet::import(&copy).unwrap();
-        reopened.full();
-        for (index, expected) in [(8, 8.), (9, 6.)] {
-            let actual: f64 = reopened.display(index).unwrap().parse().unwrap();
-            assert!((actual - expected).abs() < 1e-8, "region {index}: {actual}");
+        #[cfg(feature = "mcp")]
+        {
+            let changed = xml.replacen("<ml:real>10</ml:real>", "<ml:real>14</ml:real>", 1);
+            let copy = crate::editing::export_xml(&changed, true).unwrap();
+            assert!(copy.contains("<ml:Find"));
+            let mut reopened = Sheet::import(&copy).unwrap();
+            reopened.full();
+            for (index, expected) in [(8, 8.), (9, 6.)] {
+                let actual: f64 = reopened.display(index).unwrap().parse().unwrap();
+                assert!((actual - expected).abs() < 1e-8, "region {index}: {actual}");
+            }
+            let direct: f64 = reopened.display(24).unwrap().parse().unwrap();
+            assert!((direct - 5.).abs() < 1e-8);
         }
-        let direct: f64 = reopened.display(24).unwrap().parse().unwrap();
-        assert!((direct - 5.).abs() < 1e-8);
     }
 
     #[test]
