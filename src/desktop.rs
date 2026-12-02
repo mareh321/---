@@ -400,6 +400,7 @@ struct PlotRegion {
     render_options: editing::ChartOptions,
     curves: Calc<chart_view::Curves>,
     viewport: chart_view::Viewport,
+    zoom_history: Vec<chart_view::Viewport>,
 }
 
 #[derive(Clone, Copy)]
@@ -410,16 +411,35 @@ enum PlotZoom {
 }
 
 impl PlotZoom {
-    fn apply(self, viewport: &mut chart_view::Viewport) {
+    fn apply(self, viewport: &mut chart_view::Viewport, history: &mut Vec<chart_view::Viewport>) {
+        if matches!(self, Self::Out) {
+            if let Some(previous) = history.pop() {
+                *viewport = previous;
+                return;
+            }
+        }
+        let previous = *viewport;
         match self {
             Self::Out => viewport.factor = (viewport.factor / 1.4).max(0.25),
             Self::In => viewport.factor = (viewport.factor * 1.4).min(16.0),
             Self::Reset => *viewport = chart_view::Viewport::default(),
         }
+        if !matches!(self, Self::Out) && previous != *viewport {
+            remember_zoom(history, previous);
+        }
     }
 }
 
+fn remember_zoom(history: &mut Vec<chart_view::Viewport>, viewport: chart_view::Viewport) {
+    const MAX_ZOOM_STEPS: usize = 32;
+    if history.len() == MAX_ZOOM_STEPS {
+        history.remove(0);
+    }
+    history.push(viewport);
+}
+
 struct ChartZoom {
+    history: Vec<chart_view::Viewport>,
     region_id: String,
     preview: chart_view::Viewport,
     transform: Option<chart_view::PlotTransform>,
@@ -434,11 +454,11 @@ struct ChartZoomDrag {
 
 impl ChartZoom {
     fn change_zoom(&mut self, change: PlotZoom) {
-        change.apply(&mut self.preview);
+        change.apply(&mut self.preview, &mut self.history);
         self.drag = None;
     }
 
-    fn select_area(&mut self, ui: &egui::Ui, transform: chart_view::PlotTransform) {
+    fn select_area(&mut self, ui: &egui::Ui, transform: chart_view::PlotTransform, polar: bool) {
         let visible = transform.grid.intersect(ui.clip_rect());
         if !ui.input(|input| input.raw.focused) {
             self.drag = None;
@@ -479,7 +499,13 @@ impl ChartZoom {
                 });
             } else if let Some(drag) = self.drag.take() {
                 let end = pos.clamp(visible.min, visible.max);
-                if let Some(bounds) = drag.transform.selection(drag.start, end) {
+                let selected = if polar {
+                    drag.transform.radial_selection(end)
+                } else {
+                    drag.transform.selection(drag.start, end)
+                };
+                if let Some(bounds) = selected {
+                    remember_zoom(&mut self.history, self.preview);
                     self.preview = chart_view::Viewport {
                         factor: 1.,
                         frame: Some(bounds),
@@ -495,7 +521,22 @@ impl ChartZoom {
         }
         if let Some((drag, pos)) = self.drag.as_ref().zip(ui.ctx().pointer_latest_pos()) {
             let rect = Rect::from_two_pos(drag.start, pos).intersect(visible);
-            ui.painter().with_clip_rect(visible).rect(
+            let painter = ui.painter().with_clip_rect(visible);
+            if polar {
+                if let Some((origin, radius)) = drag
+                    .transform
+                    .radial_guide(pos.clamp(visible.min, visible.max))
+                {
+                    painter.circle(
+                        origin,
+                        radius,
+                        Color32::from_rgba_unmultiplied(37, 112, 218, 34),
+                        Stroke::new(1.0_f32, ACCENT),
+                    );
+                }
+                return;
+            }
+            painter.rect(
                 rect,
                 0.,
                 Color32::from_rgba_unmultiplied(37, 112, 218, 34),
@@ -663,7 +704,7 @@ impl Worksheet {
                 let spec = specs.get(&region.source_id)?.clone();
                 let options = opts.get(&region.source_id).cloned().unwrap_or_default();
                 let curves = if automatic_recalculation || region.visual.plot_calculation_disabled {
-                    sheet.chart_curves(index, &spec)
+                    sheet.chart_curves_with_options(index, &spec, &options)
                 } else {
                     Err(CALCULATION_PENDING.into())
                 };
@@ -679,6 +720,7 @@ impl Worksheet {
                         options,
                         curves,
                         viewport: chart_view::Viewport::default(),
+                        zoom_history: Vec::new(),
                     },
                 ))
             })
@@ -816,7 +858,8 @@ impl Worksheet {
                 graph.render_options =
                     self.sheet
                         .resolved_chart_options(index, &graph.options, graph.spec.is_polar());
-                self.sheet.chart_curves(index, &graph.spec)
+                self.sheet
+                    .chart_curves_with_options(index, &graph.spec, &graph.options)
             };
         }
         for (&index, graph) in &mut self.plots3d {
@@ -3708,6 +3751,7 @@ impl Workbench {
             return;
         };
         let preview = plot.viewport;
+        let history = plot.zoom_history.clone();
         let region_id = self.document.sheet.regions[index].source_id.clone();
         self.select(index);
         self.chart_trace = None;
@@ -3719,6 +3763,7 @@ impl Workbench {
             return;
         }
         self.chart_zoom = Some(ChartZoom {
+            history,
             region_id,
             preview,
             transform: None,
@@ -3833,7 +3878,9 @@ impl Workbench {
         let mut open = true;
         let mut edit = false;
         let mut accept = false;
+        let mut save_bounds = false;
         let mut cancel = false;
+        let polar = self.document.plots[&index].spec.is_polar();
         egui::Window::new("Масштаб графика")
             .id(egui::Id::new("chart_zoom"))
             .default_pos(Pos2::new((ctx.content_rect().right() - 325.).max(0.), 275.))
@@ -3866,7 +3913,11 @@ impl Workbench {
                     ctx.request_repaint();
                 }
                 if zoom.selecting {
-                    ui.label("Протяните рамку внутри графика.");
+                    ui.label(if polar {
+                        "Протяните указатель до границы радиуса."
+                    } else {
+                        "Протяните рамку внутри графика."
+                    });
                 }
                 let bounds = zoom.transform.map(|transform| transform.data_bounds());
                 let plot = &self.document.plots[&index];
@@ -3886,22 +3937,68 @@ impl Workbench {
                     ui.label(format!("{label}  {range}"));
                 }
                 ui.horizontal(|ui| {
-                    accept = ui.button("ОК").clicked();
+                    accept = ui
+                        .button("ОК")
+                        .on_hover_text("Подтвердить только масштаб просмотра")
+                        .clicked();
                     cancel = ui.button("Отмена").clicked();
                 });
+                save_bounds = ui
+                    .add_enabled(
+                        zoom.transform.is_some() && self.can_edit_region(index),
+                        egui::Button::new("Записать как пределы"),
+                    )
+                    .clicked();
             });
         if !open || cancel {
             ctx.request_repaint();
         } else if edit {
             self.edit_chart(index);
+        } else if save_bounds {
+            if let Some(transform) = zoom.transform {
+                if let Err(error) = self.save_chart_view_bounds(index, transform.data_bounds()) {
+                    self.error = Some(error);
+                    self.chart_zoom = Some(zoom);
+                }
+            }
+            ctx.request_repaint();
         } else if accept {
             if let Some(plot) = self.document.plots.get_mut(&index) {
                 plot.viewport = zoom.preview;
+                plot.zoom_history = zoom.history;
             }
             ctx.request_repaint();
         } else {
             self.chart_zoom = Some(zoom);
         }
+    }
+
+    fn save_chart_view_bounds(&mut self, index: usize, [x, y, y2]: [[f64; 2]; 3]) -> Calc<()> {
+        let plot = self.document.plots.get(&index).ok_or("не найден график")?;
+        let spec = plot.spec.clone();
+        let mut options = plot.options.clone();
+        [options.x_min, options.x_max] = x.map(Some);
+        [options.y_min, options.y_max] = y.map(Some);
+        if options.secondary_axis(spec.is_polar()).is_some() {
+            if let Some(axis) = &mut options.y2 {
+                [axis.min, axis.max] = y2.map(Some);
+            }
+        }
+        if options != plot.options {
+            let before = self.document.snapshot();
+            self.document.change_chart(index, &spec, &options, false)?;
+            self.record_undo(before);
+        }
+        let plot = self
+            .document
+            .plots
+            .get_mut(&index)
+            .ok_or("не найден график")?;
+        plot.viewport = chart_view::Viewport::default();
+        plot.zoom_history.clear();
+        self.error = None;
+        self.status = "Пределы графика записаны".into();
+        Ok(())
     }
 
     fn edit_chart(&mut self, index: usize) {
@@ -7026,7 +7123,7 @@ impl Workbench {
                             {
                                 zoom.change_zoom(change);
                             } else {
-                                change.apply(&mut plot.viewport);
+                                change.apply(&mut plot.viewport, &mut plot.zoom_history);
                             }
                         }
                     }
@@ -8044,7 +8141,7 @@ impl Workbench {
                     zoom.transform = rendered.transform;
                     if zoom.selecting {
                         if let Some(transform) = rendered.transform {
-                            zoom.select_area(ui, transform);
+                            zoom.select_area(ui, transform, plot.spec.is_polar());
                         } else {
                             zoom.drag = None;
                         }
@@ -9557,6 +9654,187 @@ mod tests {
         assert_eq!(app.document.rects[index], region);
         assert!(app.undo_stack.is_empty());
         assert!(!app.document.unsaved);
+    }
+
+    #[test]
+    fn chart_zoom_polar_history_and_saved_bounds_are_independent() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let spec = editing::ChartSpec::Polar {
+            expression: "2".into(),
+            from: 0.,
+            to: 180.,
+        };
+        let options = editing::ChartOptions {
+            polar_degrees: true,
+            polar_clockwise: true,
+            ..Default::default()
+        };
+        let index = app
+            .document
+            .insert(
+                Pos2::new(25., 35.),
+                editing::NewRegion::ChartConfigured(&spec, &options),
+            )
+            .unwrap();
+        let plot = &app.document.plots[&index];
+        let point = plot.curves.as_ref().unwrap()[0].1[160].unwrap();
+        assert!(
+            point[0].abs() < 1e-8 && (point[1] + 2.).abs() < 1e-8,
+            "{point:?}"
+        );
+        assert_eq!(options.polar_coordinates(0., -2.), (2., 90.));
+
+        app.open_chart_zoom(index);
+        let frame = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 740.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.workspace(ctx);
+                    app.chart_tools(ctx);
+                },
+            )
+        };
+        frame(&mut app, vec![]);
+        let zoom = app.chart_zoom.as_mut().unwrap();
+        let transform = zoom.transform.unwrap();
+        let (origin, _) = transform.radial_guide(transform.grid.center()).unwrap();
+        let end = origin + vec2(35., 42.);
+        let bounds = transform.radial_selection(end).unwrap();
+        assert_eq!(bounds[0], bounds[1]);
+        assert!(transform.radial_selection(origin).is_none());
+        zoom.selecting = true;
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![pointer(end, true)]);
+        frame(&mut app, vec![pointer(end, false)]);
+        let zoom = app.chart_zoom.as_mut().unwrap();
+        assert_eq!(zoom.preview.frame, Some(bounds));
+        let radial = zoom.preview;
+        zoom.change_zoom(PlotZoom::In);
+        zoom.change_zoom(PlotZoom::Out);
+        assert_eq!(zoom.preview, radial);
+        zoom.change_zoom(PlotZoom::Out);
+        assert_eq!(zoom.preview, chart_view::Viewport::default());
+        zoom.preview = radial;
+        let before = app.document.export().unwrap();
+        frame(&mut app, vec![]);
+        let result = frame(&mut app, vec![]);
+        let save = result
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Записать как пределы" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(app.document.export().unwrap(), before);
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(save), pointer(save, true)],
+        );
+        frame(&mut app, vec![pointer(save, false)]);
+        assert!(app.chart_zoom.is_none());
+        assert_eq!(
+            app.document.plots[&index].viewport,
+            chart_view::Viewport::default()
+        );
+        let exported = app.document.export().unwrap();
+        assert_ne!(exported, before);
+        let reopened = Worksheet::load(&exported, "Copy".into(), None).unwrap();
+        assert!(reopened.plots[&index].options.x_min.unwrap() < 0.);
+        assert!(reopened.plots[&index].options.y_max.unwrap() > 0.);
+        assert!(reopened.plots[&index].options.polar_clockwise);
+        assert!(reopened.plots[&index].options.polar_degrees);
+        app.undo();
+        assert_eq!(app.document.export().unwrap(), before);
+        app.redo();
+        assert_eq!(app.document.export().unwrap(), exported);
+    }
+
+    #[test]
+    fn chart_zoom_dual_axis_copy_preserves_source_and_legacy_xmcdz() {
+        use std::io::Write;
+        let ctx = egui::Context::default();
+        let seed = include_str!("../fixtures/Complex_numbers_variant_24_calculations.xmcd");
+        let dir = std::env::temp_dir().join(format!(
+            "list-graph-copy-{}-{}",
+            std::process::id(),
+            desktop_session::next_id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("source.xmcdz");
+        let copy = dir.join("copy.xmcd");
+
+        let mut compressor =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        compressor.write_all(seed.as_bytes()).unwrap();
+        let original = compressor.finish().unwrap();
+        std::fs::write(&source, &original).unwrap();
+        let xml = list_rs::read_xml(&source).unwrap();
+        assert_eq!(xml, seed);
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.document = Worksheet::load(&xml, "Source".into(), Some(source.clone())).unwrap();
+        let index = *app.document.plots.keys().min().unwrap();
+        assert!(!app.document.plots[&index].options.y2_enabled);
+
+        let chart = editing::ChartSpec::Function {
+            expression: "x;1000*x".into(),
+            from: 1.,
+            to: 5.,
+        };
+        let mut options = editing::ChartOptions {
+            y2_enabled: true,
+            y2: Some(editing::SecondaryAxis {
+                label: "Right scale".into(),
+                logarithmic: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        options.appearance.traces[1].secondary_y = true;
+        let original_state = app.document.snapshot();
+        app.document
+            .change_chart(index, &chart, &options, true)
+            .unwrap();
+        app.record_undo(original_state);
+        let configured = app.document.export().unwrap();
+        let native_payload = |xml: &str| {
+            let tree = roxmltree::Document::parse(xml).unwrap();
+            tree.descendants()
+                .filter(|node| node.has_tag_name("plot") || node.has_tag_name("binaryContent"))
+                .map(|node| xml[node.range()].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(native_payload(seed), native_payload(&configured));
+        app.undo();
+        assert!(!app.document.plots[&index].options.y2_enabled);
+        app.redo();
+        assert_eq!(app.document.plots[&index].options, options);
+        assert_eq!(app.document.chart_defaults.as_ref(), Some(&options));
+        editing::write_copy(&copy, &configured).unwrap();
+        let reopened_xml = list_rs::read_xml(&copy).unwrap();
+        let reopened = Worksheet::load(&reopened_xml, "Copy".into(), Some(copy.clone())).unwrap();
+        assert_eq!(reopened.plots[&index].options, options);
+        assert!(reopened.plots[&index].curves.as_ref().unwrap()[1]
+            .1
+            .iter()
+            .flatten()
+            .all(|[x, y]| (*y - 1000. * x).abs() < 1e-8));
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        std::fs::remove_file(copy).unwrap();
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

@@ -1498,6 +1498,8 @@ pub struct ChartOptions {
     pub y_label: String,
     pub y2_enabled: bool,
     pub axis_markers: [[Option<f64>; 2]; 3],
+    pub polar_degrees: bool,
+    pub polar_clockwise: bool,
     /// Retained when the right-hand axis is hidden.
     pub y2: Option<SecondaryAxis>,
     pub appearance: ChartAppearance,
@@ -1519,6 +1521,8 @@ impl Default for ChartOptions {
             y_label: String::new(),
             y2_enabled: false,
             axis_markers: Default::default(),
+            polar_degrees: false,
+            polar_clockwise: false,
             y2: None,
             appearance: ChartAppearance::default(),
         }
@@ -1526,6 +1530,16 @@ impl Default for ChartOptions {
 }
 
 impl ChartOptions {
+    pub fn polar_coordinates(&self, x: f64, y: f64) -> (f64, f64) {
+        let angle = if self.polar_clockwise { -y } else { y }.atan2(x);
+        let angle = if self.polar_degrees {
+            angle.to_degrees()
+        } else {
+            angle
+        };
+        (x.hypot(y), angle)
+    }
+
     pub fn radial_markers(
         &self,
         [[xmin, xmax], [ymin, ymax]]: [[f64; 2]; 2],
@@ -1670,6 +1684,12 @@ impl ChartOptions {
                 }
             }
         }
+        if self.polar_degrees {
+            out.push_str(" polar-degrees=\"true\"");
+        }
+        if self.polar_clockwise {
+            out.push_str(" polar-clockwise=\"true\"");
+        }
         if self.log_x {
             out.push_str(" log-x=\"true\"");
         }
@@ -1788,6 +1808,8 @@ impl ChartOptions {
             x_label: node.attribute("x-label").unwrap_or_default().into(),
             y_label: node.attribute("y-label").unwrap_or_default().into(),
             y2_enabled,
+            polar_degrees: node.attribute("polar-degrees") == Some("true"),
+            polar_clockwise: node.attribute("polar-clockwise") == Some("true"),
             axis_markers: [
                 ["x-marker-1", "x-marker-2"],
                 ["y-marker-1", "y-marker-2"],

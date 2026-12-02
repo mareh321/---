@@ -1558,6 +1558,16 @@ impl Sheet {
         before: usize,
         chart: &crate::editing::ChartSpec,
     ) -> Calc<Vec<(String, Vec<Option<[f64; 2]>>)>> {
+        self.chart_curves_with_options(before, chart, &crate::editing::ChartOptions::default())
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn chart_curves_with_options(
+        &self,
+        before: usize,
+        chart: &crate::editing::ChartSpec,
+        options: &crate::editing::ChartOptions,
+    ) -> Calc<Vec<(String, Vec<Option<[f64; 2]>>)>> {
         use crate::editing::{ChartSpec, FormulaSource};
         if self
             .regions
@@ -1824,7 +1834,19 @@ impl Sheet {
                             .sample(&self.cache, Value::scalar(angle)?)
                             .ok()
                             .filter(|v| v.imaginary == 0. && v.number.abs() < 1e100);
-                        points.push(r.map(|rv| [rv.number * angle.cos(), rv.number * angle.sin()]));
+                        let radians = if options.polar_degrees {
+                            angle.to_radians()
+                        } else {
+                            angle
+                        };
+                        let radians = if options.polar_clockwise {
+                            -radians
+                        } else {
+                            radians
+                        };
+                        points.push(
+                            r.map(|rv| [rv.number * radians.cos(), rv.number * radians.sin()]),
+                        );
                     }
                     if points.iter().all(Option::is_none) {
                         return Err(format!(

@@ -307,7 +307,7 @@ impl ActiveSheet {
             }
             if let Some(spec) = specs.get(&region.source_id) {
                 let options = opts.get(&region.source_id).cloned().unwrap_or_default();
-                let curves = self.sheet.chart_curves(idx, spec);
+                let curves = self.sheet.chart_curves_with_options(idx, spec, &options);
                 let options = self
                     .sheet
                     .resolved_chart_options(idx, &options, spec.is_polar());
@@ -740,7 +740,12 @@ impl McpServer {
         let eval_note = if kind == "chart" {
             let specs = editing::charts(&candidate.xml)?;
             if let Some(spec) = specs.get(&region_id) {
-                candidate.sheet.chart_curves(idx, spec)?;
+                let options = editing::chart_options(&candidate.xml)?;
+                candidate.sheet.chart_curves_with_options(
+                    idx,
+                    spec,
+                    &options.get(&region_id).cloned().unwrap_or_default(),
+                )?;
             }
             None
         } else if kind == "plot3d" {
@@ -1193,10 +1198,13 @@ fn parse_chart_spec(args: &Json) -> Calc<ChartSpec> {
         "polar" => Ok(ChartSpec::Polar {
             expression: required_str(args, "expression")?.into(),
             from: args.get("from").and_then(Json::as_f64).unwrap_or(0.0),
-            to: args
-                .get("to")
-                .and_then(Json::as_f64)
-                .unwrap_or(std::f64::consts::TAU),
+            to: args.get("to").and_then(Json::as_f64).unwrap_or_else(|| {
+                if args.get("polar_degrees").and_then(Json::as_bool) == Some(true) {
+                    360.
+                } else {
+                    std::f64::consts::TAU
+                }
+            }),
         }),
         other => Err(format!(
             "неизвестный режим графика {other}; допустимы function, vectors, parametric, polar"
@@ -1206,6 +1214,14 @@ fn parse_chart_spec(args: &Json) -> Calc<ChartSpec> {
 
 fn parse_chart_options(args: &Json) -> ChartOptions {
     ChartOptions {
+        polar_degrees: args
+            .get("polar_degrees")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+        polar_clockwise: args
+            .get("polar_clockwise")
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
         log_x: args.get("log_x").and_then(Json::as_bool).unwrap_or(false),
         log_y: args.get("log_y").and_then(Json::as_bool).unwrap_or(false),
         equal_scale: args
@@ -1383,6 +1399,8 @@ fn tools_schema() -> Json {
                 ("matrix", prop("string", "Имя матрицы для plot3d")),
                 ("from", prop("number", "Начало диапазона x/t/θ")),
                 ("to", prop("number", "Конец диапазона x/t/θ")),
+                ("polar_degrees", prop("boolean", "Использовать градусы для θ в полярном графике. По умолчанию радианы.")),
+                ("polar_clockwise", prop("boolean", "Отсчитывать положительный угол по часовой стрелке в полярном графике.")),
                 ("title", prop("string", "Заголовок области для kind=area")),
                 ("left", prop("number", "Координата X на листе (по умолчанию 12)")),
                 ("top", prop("number", "Координата Y на листе (по умолчанию ниже последнего региона)")),

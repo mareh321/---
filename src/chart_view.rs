@@ -141,6 +141,22 @@ impl PlotTransform {
         valid_bounds(bounds).then_some(bounds)
     }
 
+    pub fn radial_guide(&self, end: Pos2) -> Option<(Pos2, f32)> {
+        let origin = self.project([0., 0.], false)?;
+        let radius = origin.distance(self.grid.clamp(end));
+        radius.is_finite().then_some((origin, radius))
+    }
+
+    pub fn radial_selection(&self, end: Pos2) -> Option<[[f64; 2]; 3]> {
+        if !end.is_finite() || self.radial_guide(end)?.1 < 4. {
+            return None;
+        }
+        let [x, y, _] = self.data_at(self.grid.clamp(end));
+        let radius = x.hypot(y);
+        let bounds = [[-radius, radius], [-radius, radius], [0., 1.]];
+        valid_bounds(bounds).then_some(bounds)
+    }
+
     pub fn data_bounds(&self) -> [[f64; 2]; 3] {
         std::array::from_fn(|i| self.bounds[i].map(|v| unmap_coord(v, self.logarithmic[i])))
     }
@@ -206,6 +222,8 @@ pub struct Draft {
     y2_max: String,
     y2_marker_inputs: [String; 2],
     axis_marker_inputs: [[String; 2]; 3],
+    polar_degrees: bool,
+    polar_clockwise: bool,
     appearance: ChartAppearance,
     pub tab: ChartTab,
     pub save_defaults: bool,
@@ -241,6 +259,8 @@ impl Default for Draft {
             y2_max: String::new(),
             y2_marker_inputs: Default::default(),
             axis_marker_inputs: Default::default(),
+            polar_degrees: false,
+            polar_clockwise: false,
             appearance: Default::default(),
             tab: ChartTab::Data,
             save_defaults: false,
@@ -340,6 +360,8 @@ impl Draft {
         self.x_label = options.x_label.clone();
         self.y_label = options.y_label.clone();
         self.show_y2 = options.y2_enabled;
+        self.polar_degrees = options.polar_degrees;
+        self.polar_clockwise = options.polar_clockwise;
         self.y2 = options.y2.clone().unwrap_or_default();
         self.remember_applied_format(options);
         self.y2_min = self.y2.min.map(|v| v.to_string()).unwrap_or_default();
@@ -687,7 +709,12 @@ impl Draft {
             }
             DraftMode::Polar => {
                 field(ui, "r(θ) =", &mut self.expression, 295.);
-                ui.label("Угол θ (или t) в радианах, до четырёх кривых через «;».");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.polar_degrees, false, "Радианы");
+                    ui.selectable_value(&mut self.polar_degrees, true, "Градусы");
+                    ui.checkbox(&mut self.polar_clockwise, "По часовой стрелке");
+                });
+                ui.label("Угол θ (или t) задан в выбранных единицах. До четырёх кривых через «;».");
                 ui.horizontal(|ui| {
                     field(ui, "θ от", &mut self.from, 80.);
                     field(ui, "до", &mut self.to, 80.);
@@ -821,6 +848,8 @@ impl Draft {
         }
         Ok(ChartOptions {
             axis_markers,
+            polar_degrees: self.polar_degrees,
+            polar_clockwise: self.polar_clockwise,
             log_x,
             log_y,
             equal_scale: self.equal_scale,
@@ -1405,14 +1434,18 @@ pub fn draw(
         canvas.hline(grid.x_range(), dot.y, guide);
         canvas.circle_filled(dot, 4., color);
         let readout = if is_polar {
-            let r = x.hypot(y);
-            let deg = y.atan2(x).to_degrees();
+            let (radius, angle) = options.polar_coordinates(x, y);
+            let units = if options.polar_degrees {
+                "°"
+            } else {
+                " рад"
+            };
             format!(
-                "x = {}   y = {}   r = {}   θ = {}°",
+                "x = {}   y = {}   r = {}   θ = {}{units}",
                 tick(x),
                 tick(y),
-                tick(r),
-                tick(deg)
+                tick(radius),
+                tick(angle)
             )
         } else if let Some(y2) = sample.y2 {
             format!("x = {}   y = {}   y2 = {}", tick(x), tick(y), tick(y2))
