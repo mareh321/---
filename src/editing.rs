@@ -2497,22 +2497,29 @@ pub fn images(xml: &str) -> Calc<std::collections::HashMap<String, ImageSpec>> {
         let Some(id) = node.attribute("region") else {
             continue;
         };
-        let width = node
-            .attribute("width")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(280);
-        let height = node
-            .attribute("height")
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(180);
+        let data = node.text().unwrap_or_default().trim();
+        let dimensions = |attribute, fallback| {
+            node.attribute(attribute)
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(fallback)
+        };
+        let (mime, width, height) = decode_base64(data)
+            .and_then(|bytes| crate::raster::image_metadata(&bytes))
+            .unwrap_or_else(|| {
+                (
+                    node.attribute("mime").unwrap_or("image/png"),
+                    dimensions("width", 280),
+                    dimensions("height", 180),
+                )
+            });
         result.insert(
             id.into(),
             ImageSpec {
                 name: node.attribute("name").unwrap_or("Изображение").into(),
-                mime: node.attribute("mime").unwrap_or("image/png").into(),
+                mime: mime.into(),
                 width,
                 height,
-                data_base64: node.text().unwrap_or_default().trim().into(),
+                data_base64: data.into(),
             },
         );
     }

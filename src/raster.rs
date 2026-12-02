@@ -20,6 +20,21 @@ fn bounded_reader(bytes: &[u8], format: ImageFormat) -> ImageReader<Cursor<&[u8]
     reader
 }
 
+pub fn image_metadata(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let (width, height) = bounded_reader(bytes, ImageFormat::Png)
+            .into_dimensions()
+            .ok()?;
+        Some(("image/png", width, height))
+    } else if bytes.starts_with(b"BM") {
+        let bmp = bmp_layout(bytes)?;
+        Some(("image/bmp", bmp.width as u32, bmp.height as u32))
+    } else {
+        let (width, height) = jpeg_dimensions(bytes)?;
+        Some(("image/jpeg", width, height))
+    }
+}
+
 pub fn decode_png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let image = bounded_reader(bytes, ImageFormat::Png)
         .decode()
@@ -46,7 +61,16 @@ pub fn decode_jpeg_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     Some((width as usize, height as usize, image.into_raw()))
 }
 
-pub fn decode_bmp_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+struct BmpLayout {
+    offset: usize,
+    width: usize,
+    height: usize,
+    top_down: bool,
+    bytes_per_pixel: usize,
+    row_stride: usize,
+}
+
+fn bmp_layout(bytes: &[u8]) -> Option<BmpLayout> {
     if bytes.len() < 54 || !bytes.starts_with(b"BM") {
         return None;
     }
@@ -72,9 +96,28 @@ pub fn decode_bmp_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     if offset.checked_add(row_stride * height)? > bytes.len() {
         return None;
     }
+    Some(BmpLayout {
+        offset,
+        width,
+        height,
+        top_down: h_signed < 0,
+        bytes_per_pixel: bytes_per_px,
+        row_stride,
+    })
+}
+
+pub fn decode_bmp_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let BmpLayout {
+        offset,
+        width,
+        height,
+        top_down,
+        bytes_per_pixel: bytes_per_px,
+        row_stride,
+    } = bmp_layout(bytes)?;
     let mut rgba = vec![0u8; width * height * 4];
     for y in 0..height {
-        let src_y = if h_signed > 0 { height - 1 - y } else { y };
+        let src_y = if top_down { y } else { height - 1 - y };
         let row = &bytes[offset + src_y * row_stride..];
         for x in 0..width {
             let s = x * bytes_per_px;

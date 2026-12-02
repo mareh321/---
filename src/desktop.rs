@@ -3408,13 +3408,12 @@ impl Workbench {
             self.error = Some("Размер изображения превышает 4 МБ".into());
             return;
         }
-        let (mime, w, h) = detect_image_meta(&bytes, &path);
-        let spec = editing::ImageSpec {
-            name: file_name(&path),
-            mime,
-            width: w,
-            height: h,
-            data_base64: editing::encode_base64(&bytes),
+        let spec = match image_spec_from_file_bytes(&bytes, &path) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
         };
         let before = self.document.snapshot();
         let at = self.position_for_insert();
@@ -9087,31 +9086,17 @@ fn inline_font_size(zoom: f32) -> f32 {
     (15. * zoom).clamp(13., 24.)
 }
 
-fn detect_image_meta(bytes: &[u8], path: &Path) -> (String, u32, u32) {
-    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return ("image/png".into(), w.max(1), h.max(1));
-    }
-    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
-        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
-        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
-        return ("image/bmp".into(), w.max(1), h.max(1));
-    }
-    if let Some((width, height)) = list_rs::raster::jpeg_dimensions(bytes) {
-        return ("image/jpeg".into(), width, height);
-    }
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "bmp" => "image/bmp",
-        _ => "image/png",
-    };
-    (mime.into(), 320, 220)
+fn image_spec_from_file_bytes(bytes: &[u8], path: &Path) -> Calc<editing::ImageSpec> {
+    let invalid = || "Не удалось прочитать изображение PNG, JPEG или BMP".to_owned();
+    let (mime, _, _) = list_rs::raster::image_metadata(bytes).ok_or_else(invalid)?;
+    let (width, height, _) = decode_image_rgba(bytes).ok_or_else(invalid)?;
+    Ok(editing::ImageSpec {
+        name: file_name(path),
+        mime: mime.into(),
+        width: width as u32,
+        height: height as u32,
+        data_base64: editing::encode_base64(bytes),
+    })
 }
 
 fn decode_image_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
@@ -9938,6 +9923,58 @@ mod tests {
     }
 
     #[test]
+    fn raster_metadata_original_size_and_reports_use_pixels_from_old_xmcd() {
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAQMAAADO7O3JAAAABlBMVEXwChQUHsh/7wZOAAAAAnRSTlMAgJsrThgAAAAKSURBVHicY3AAAABCAEEpN/TvAAAAAElFTkSuQmCC";
+        let image = editing::ImageSpec {
+            name: "Old image".into(),
+            mime: "image/jpeg".into(),
+            width: 320,
+            height: 220,
+            data_base64: data.into(),
+        };
+        let (xml, id) =
+            editing::insert_region(list_rs::BLANK, 25., 35., editing::NewRegion::Image(&image))
+                .unwrap();
+        let xml = editing::resize_region(&xml, &id, 200., 160.).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.document = Worksheet::load(&xml, "Old image".into(), None).unwrap();
+        let image = &app.document.images[&0];
+        assert_eq!(
+            (image.mime.as_str(), image.width, image.height),
+            ("image/png", 2, 1)
+        );
+        let html = app.document.build_report_range(None, false);
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("width:200.00px;max-width:100%;height:auto"));
+        let rtf = app.document.build_report_range(None, true);
+        assert!(rtf.contains(r"\pngblip\picw2\pich1\picwgoal3000\pichgoal1500"));
+        app.restore_image_size(0);
+        assert_eq!(app.document.rects[0].size(), vec2(2., 1.));
+        let saved = app.document.export().unwrap();
+        assert!(saved.contains(data));
+        assert!(saved.contains(r#"mime="image/jpeg" width="320" height="220""#));
+        let reopened = Worksheet::load(&saved, "Recovered size".into(), None).unwrap();
+        assert_eq!(reopened.rects[0].size(), vec2(2., 1.));
+        app.undo();
+        assert_eq!(app.document.rects[0].size(), vec2(200., 160.));
+    }
+
+    #[test]
+    fn raster_metadata_file_insert_rejects_bad_bytes_and_detects_renamed_png() {
+        let png = editing::decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAQMAAADO7O3JAAAABlBMVEXwChQUHsh/7wZOAAAAAnRSTlMAgJsrThgAAAAKSURBVHicY3AAAABCAEEpN/TvAAAAAElFTkSuQmCC").unwrap();
+        assert!(image_spec_from_file_bytes(b"not an image", Path::new("x.png")).is_err());
+        assert!(image_spec_from_file_bytes(&png[..54], Path::new("truncated.png")).is_err());
+        assert!(image_spec_from_file_bytes(b"BM", Path::new("truncated.bmp")).is_err());
+        let image = image_spec_from_file_bytes(&png, Path::new("renamed.jpg")).unwrap();
+        assert_eq!(
+            (image.mime.as_str(), image.width, image.height),
+            ("image/png", 2, 1)
+        );
+        assert_eq!(editing::decode_base64(&image.data_base64).unwrap(), png);
+    }
+
+    #[test]
     fn raster_layout_transparent_palette_png_preserves_pixels_and_report_size() {
         let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAQMAAADO7O3JAAAABlBMVEXwChQUHsh/7wZOAAAAAnRSTlMAgJsrThgAAAAKSURBVHicY3AAAABCAEEpN/TvAAAAAElFTkSuQmCC";
         let bytes = editing::decode_base64(data).unwrap();
@@ -9985,9 +10022,10 @@ mod tests {
         JpegEncoder::new_with_quality(&mut bytes, 95)
             .encode(&[240, 20, 10].repeat(6), 3, 2, ExtendedColorType::Rgb8)
             .unwrap();
+        let spec = image_spec_from_file_bytes(&bytes, Path::new("renamed.bin")).unwrap();
         assert_eq!(
-            detect_image_meta(&bytes, Path::new("renamed.bin")),
-            ("image/jpeg".into(), 3, 2)
+            (spec.mime.as_str(), spec.width, spec.height),
+            ("image/jpeg", 3, 2)
         );
         let (width, height, rgba) = decode_image_rgba(&bytes).unwrap();
         assert_eq!((width, height), (3, 2));
