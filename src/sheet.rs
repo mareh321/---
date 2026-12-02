@@ -125,6 +125,7 @@ pub struct SnapshotReport {
 pub struct Sheet {
     pub regions: Vec<Region>,
     pub result_format: ResultFormat,
+    native_result_decimal_places: Option<usize>,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
@@ -559,6 +560,24 @@ impl Sheet {
             ctol: read_tolerance("constraint-tolerance")?,
         };
         let size = ordered.len();
+        let created_in_list = elements(root)
+            .find(|&node| named(node, WS, "metadata"))
+            .and_then(|metadata| elements(metadata).find(|&node| named(node, WS, "generator")))
+            .and_then(|generator| generator.text())
+            .is_some_and(|generator| generator.trim() == "List-rs");
+        let worksheet_results = if created_in_list {
+            // The blank template carries Mathcad defaults for interchange.
+            None
+        } else {
+            ["settings", "presentation", "mathRendering", "results"]
+                .into_iter()
+                .try_fold(root, |parent, tag| {
+                    elements(parent).find(|&node| named(node, WS, tag))
+                })
+                .and_then(native_result_format)
+        };
+        let worksheet_attribute =
+            |extension, native| display_attribute(root, worksheet_results, extension, native);
         let mut sheet = Self {
             regions: (0..size)
                 .map(|_| Region {
@@ -596,12 +615,33 @@ impl Sheet {
                     display_unit: None,
                 })
                 .collect(),
-            result_format: result_format(root).unwrap_or_default(),
-            result_trailing_zeros: result_trailing_zeros(root),
-            result_exponent_threshold: result_exponent_threshold(root),
-            result_imaginary_unit: result_imaginary_unit(root),
-            result_zero_threshold: result_threshold(root, RESULT_ZERO_THRESHOLD_ATTRIBUTE),
-            result_complex_threshold: result_threshold(root, RESULT_COMPLEX_THRESHOLD_ATTRIBUTE),
+            result_format: result_format(root, worksheet_results).unwrap_or_default(),
+            native_result_decimal_places: native_decimal_places(worksheet_results),
+            result_trailing_zeros: worksheet_attribute(
+                RESULT_ZEROS_ATTRIBUTE,
+                "show-trailing-zeros",
+            )
+            .and_then(|value| value.parse().ok()),
+            result_exponent_threshold: worksheet_attribute(
+                RESULT_EXPONENT_ATTRIBUTE,
+                "exponential-threshold",
+            )
+            .and_then(parse_exponent_threshold),
+            result_imaginary_unit: worksheet_attribute(
+                RESULT_IMAGINARY_ATTRIBUTE,
+                "imaginary-value",
+            )
+            .and_then(parse_imaginary_unit),
+            result_zero_threshold: worksheet_attribute(
+                RESULT_ZERO_THRESHOLD_ATTRIBUTE,
+                "zero-threshold",
+            )
+            .and_then(parse_result_threshold),
+            result_complex_threshold: worksheet_attribute(
+                RESULT_COMPLEX_THRESHOLD_ATTRIBUTE,
+                "complex-threshold",
+            )
+            .and_then(parse_result_threshold),
             cache: vec![None; size],
             defaults,
             overrides: vec![None; size],
@@ -672,22 +712,16 @@ impl Sheet {
         let content = elements(node).find(|child| !named(*child, WS, "rendering"));
         let native_format = content
             .filter(|&child| named(child, WS, "math"))
-            .and_then(native_region_result_format);
-        let display_attribute = |extension, native| {
-            node.attribute((WORKSHEET_EXTENSION_NS, extension))
-                .or_else(|| native_format.and_then(|(_, format)| format.attribute(native)))
-        };
+            .and_then(|math| elements(math).find(|&node| named(node, WS, "resultFormat")))
+            .and_then(native_result_format);
+        let region_attribute =
+            |extension, native| display_attribute(node, native_format, extension, native);
         let mut region = Region {
             source_id: node.attribute("region-id").unwrap_or("?").into(),
             label: String::new(),
             text: None,
             imported: false,
-            result_format: if node.has_attribute((WORKSHEET_EXTENSION_NS, RESULT_FORMAT_ATTRIBUTE))
-            {
-                result_format(node)
-            } else {
-                native_format.map(|(mode, _)| mode)
-            },
+            result_format: result_format(node, native_format),
             result_precision: node
                 .attribute((WORKSHEET_EXTENSION_NS, RESULT_PRECISION_ATTRIBUTE))
                 .and_then(|value| value.parse::<usize>().ok())
@@ -697,26 +731,23 @@ impl Sheet {
             {
                 None
             } else {
-                native_format
-                    .and_then(|(_, format)| format.attribute("precision"))
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .filter(|&value| value <= 15)
+                native_decimal_places(native_format)
             },
-            result_trailing_zeros: display_attribute(RESULT_ZEROS_ATTRIBUTE, "show-trailing-zeros")
+            result_trailing_zeros: region_attribute(RESULT_ZEROS_ATTRIBUTE, "show-trailing-zeros")
                 .and_then(|value| value.parse().ok()),
-            result_exponent_threshold: display_attribute(
+            result_exponent_threshold: region_attribute(
                 RESULT_EXPONENT_ATTRIBUTE,
                 "exponential-threshold",
             )
             .and_then(parse_exponent_threshold),
-            result_imaginary_unit: display_attribute(RESULT_IMAGINARY_ATTRIBUTE, "imaginary-value")
+            result_imaginary_unit: region_attribute(RESULT_IMAGINARY_ATTRIBUTE, "imaginary-value")
                 .and_then(parse_imaginary_unit),
-            result_zero_threshold: display_attribute(
+            result_zero_threshold: region_attribute(
                 RESULT_ZERO_THRESHOLD_ATTRIBUTE,
                 "zero-threshold",
             )
             .and_then(parse_result_threshold),
-            result_complex_threshold: display_attribute(
+            result_complex_threshold: region_attribute(
                 RESULT_COMPLEX_THRESHOLD_ATTRIBUTE,
                 "complex-threshold",
             )
@@ -2052,7 +2083,13 @@ impl Sheet {
         NumberDisplay {
             mode: region.result_format.unwrap_or(self.result_format),
             digits: region.result_precision.or(precision).unwrap_or(12),
-            native_decimal_places: region.native_result_decimal_places,
+            native_decimal_places: region.native_result_decimal_places.or_else(|| {
+                if region.result_precision.or(precision).is_none() {
+                    self.native_result_decimal_places
+                } else {
+                    None
+                }
+            }),
             trailing_zeros: region.result_trailing_zeros.or(self.result_trailing_zeros),
             exponent_threshold: region
                 .result_exponent_threshold
@@ -2098,20 +2135,38 @@ pub(crate) const RESULT_ZERO_THRESHOLD_ATTRIBUTE: &str = "result-zero-threshold"
 pub(crate) const RESULT_COMPLEX_THRESHOLD_ATTRIBUTE: &str = "result-complex-threshold";
 pub(crate) const WORKSHEET_EXTENSION_NS: &str = "urn:list-rs:worksheet";
 
-fn result_format(node: Xml<'_, '_>) -> Option<ResultFormat> {
-    node.attribute((WORKSHEET_EXTENSION_NS, RESULT_FORMAT_ATTRIBUTE))
-        .and_then(ResultFormat::from_key)
+type NativeResultFormat<'a, 'input> = (ResultFormat, Xml<'a, 'input>);
+
+fn result_format(
+    node: Xml<'_, '_>,
+    native: Option<NativeResultFormat<'_, '_>>,
+) -> Option<ResultFormat> {
+    match node.attribute((WORKSHEET_EXTENSION_NS, RESULT_FORMAT_ATTRIBUTE)) {
+        Some(value) => ResultFormat::from_key(value),
+        None => native.map(|(mode, _)| mode),
+    }
 }
 
-fn result_trailing_zeros(node: Xml<'_, '_>) -> Option<bool> {
-    node.attribute((WORKSHEET_EXTENSION_NS, RESULT_ZEROS_ATTRIBUTE))
-        .and_then(|value| value.parse().ok())
+fn display_attribute<'a, 'input>(
+    node: Xml<'a, 'input>,
+    native: Option<NativeResultFormat<'a, 'input>>,
+    extension_key: &str,
+    native_key: &str,
+) -> Option<&'a str> {
+    node.attribute((WORKSHEET_EXTENSION_NS, extension_key))
+        .or_else(|| native.and_then(|(_, format)| format.attribute(native_key)))
 }
 
-fn native_region_result_format<'a, 'input>(
-    math: Xml<'a, 'input>,
-) -> Option<(ResultFormat, Xml<'a, 'input>)> {
-    let container = elements(math).find(|&node| named(node, WS, "resultFormat"))?;
+fn native_decimal_places(native: Option<NativeResultFormat<'_, '_>>) -> Option<usize> {
+    native
+        .and_then(|(_, format)| format.attribute("precision"))
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&value| value <= 15)
+}
+
+fn native_result_format<'a, 'input>(
+    container: Xml<'a, 'input>,
+) -> Option<NativeResultFormat<'a, 'input>> {
     elements(container).find_map(|node| {
         if !matches!(node.attribute("radix"), None | Some("dec")) {
             return None;
@@ -2127,18 +2182,8 @@ fn native_region_result_format<'a, 'input>(
     })
 }
 
-fn result_exponent_threshold(node: Xml<'_, '_>) -> Option<u8> {
-    node.attribute((WORKSHEET_EXTENSION_NS, RESULT_EXPONENT_ATTRIBUTE))
-        .and_then(parse_exponent_threshold)
-}
-
 fn parse_exponent_threshold(value: &str) -> Option<u8> {
     value.parse().ok().filter(|&value| value <= 15)
-}
-
-fn result_imaginary_unit(node: Xml<'_, '_>) -> Option<char> {
-    node.attribute((WORKSHEET_EXTENSION_NS, RESULT_IMAGINARY_ATTRIBUTE))
-        .and_then(parse_imaginary_unit)
 }
 
 fn parse_imaginary_unit(value: &str) -> Option<char> {
@@ -2149,16 +2194,11 @@ fn parse_imaginary_unit(value: &str) -> Option<char> {
     }
 }
 
-fn result_threshold(node: Xml<'_, '_>, attribute: &str) -> Option<ResultThreshold> {
-    node.attribute((WORKSHEET_EXTENSION_NS, attribute))
-        .and_then(parse_result_threshold)
-}
-
 fn parse_result_threshold(value: &str) -> Option<ResultThreshold> {
     match value {
         "off" => Some(ResultThreshold::Off),
         value => value
-            .parse::<u8>()
+            .parse::<u16>()
             .ok()
             .filter(|&value| value <= ResultThreshold::MAX_EXPONENT)
             .map(ResultThreshold::Exponent),
@@ -2572,6 +2612,27 @@ mod tests {
     }
 
     #[test]
+    fn native_worksheet_result_format_uses_fixture_defaults_without_rounding_values() {
+        let xml = include_str!("../fixtures/mathcad15-minerr-find-error.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let index = sheet
+            .regions
+            .iter()
+            .position(|region| region.source_id == "36")
+            .unwrap();
+        assert_eq!(sheet.display(index).unwrap(), "2.121e-3");
+        assert_eq!(
+            sheet.display_with_precision(index, Some(12)).unwrap(),
+            "2.12132034356e-3"
+        );
+        assert_eq!(
+            sheet.export_csv(index, ',', None).unwrap().trim(),
+            "0.00212132034356"
+        );
+    }
+
+    #[test]
     fn native_minerr_updates_err_and_recalculates_its_dependents() {
         let xml = include_str!("../fixtures/mathcad15-minerr.xmcd");
         let mut sheet = Sheet::import(xml).unwrap();
@@ -2582,7 +2643,15 @@ mod tests {
         assert!(sheet.set_input(0, Some(5.), None).unwrap());
         assert_eq!(sheet.incremental(), 4);
         let solution: f64 = sheet.display(6).unwrap().parse().unwrap();
-        let error: f64 = sheet.display(7).unwrap().parse().unwrap();
+        let error = sheet.cache[7]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .datum
+            .scalar()
+            .unwrap()
+            .number;
         assert!((solution - 3.).abs() < 1e-8);
         assert!((error - 8_f64.sqrt()).abs() < 1e-8);
         assert_eq!(sheet.display(37).unwrap(), "50");
@@ -2600,7 +2669,15 @@ mod tests {
                 .position(|region| region.source_id == id)
                 .unwrap()
         };
-        let error: f64 = sheet.display(region("36")).unwrap().parse().unwrap();
+        let error = sheet.cache[region("36")]
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .datum
+            .scalar()
+            .unwrap()
+            .number;
         assert!((error - 0.0021213203435595661).abs() < 1e-10);
         let failed = region("42");
         assert!(sheet.display(failed).unwrap_err().contains("CTOL"));

@@ -129,11 +129,11 @@ impl ResultFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultThreshold {
     Off,
-    Exponent(u8),
+    Exponent(u16),
 }
 
 impl ResultThreshold {
-    pub const MAX_EXPONENT: u8 = 15;
+    pub const MAX_EXPONENT: u16 = 307;
 
     fn cutoff(self) -> Option<f64> {
         match self {
@@ -746,6 +746,22 @@ mod tests {
         assert_eq!(result(-0.009, -1.), "-1i");
         assert_eq!(result(0.001, -0.001), "0.001 - 0.001i");
         assert_eq!(display.number(0.0009), "0");
+    }
+
+    #[test]
+    fn imported_result_thresholds_handle_extreme_exponents() {
+        let mut display = NumberDisplay {
+            digits: 8,
+            zero_threshold: Some(ResultThreshold::Exponent(307)),
+            complex_threshold: Some(ResultThreshold::Exponent(250)),
+            ..NumberDisplay::default()
+        };
+        assert_eq!(display.number(9e-308), "0");
+        assert_eq!(display.number(1.1e-307), "1.1e-307");
+        let complex = Value::from_complex(Complex64::new(1., -1e-255), ZERO).unwrap();
+        assert_eq!(complex.format_result(display), "1");
+        display.complex_threshold = Some(ResultThreshold::Exponent(307));
+        assert_eq!(complex.format_result(display), "1 - 1e-255i");
     }
 
     #[test]

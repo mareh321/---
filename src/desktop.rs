@@ -6324,14 +6324,14 @@ impl Workbench {
             current.or(Some(ResultThreshold::Off))
         };
         ui.menu_button(label, |ui| {
+            let imported = current
+                .filter(|value| matches!(value, ResultThreshold::Exponent(power) if *power > 15));
             let options = has_parent
                 .then_some(None)
                 .into_iter()
                 .chain([Some(ResultThreshold::Off)])
-                .chain(
-                    (0..=ResultThreshold::MAX_EXPONENT)
-                        .map(|value| Some(ResultThreshold::Exponent(value))),
-                );
+                .chain((0..=15).map(|value| Some(ResultThreshold::Exponent(value))))
+                .chain(imported.map(Some));
             for value in options {
                 let label = match value {
                     None => "Как на листе".into(),
@@ -11507,6 +11507,76 @@ mod tests {
     }
 
     #[test]
+    fn native_worksheet_result_format_round_trips_with_region_and_sheet_overrides() {
+        use editing::ResultDisplayEdit::{ImaginaryUnit, RegionPrecision, ZeroThreshold};
+        use list_rs::ResultThreshold::Exponent;
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (i, formula) in ["12.3456 + 2*i =", "3.75 =", "1e-301 ="]
+            .into_iter()
+            .enumerate()
+        {
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 55. * i as f32),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+        }
+        let mut xml =
+            app.document
+                .export()
+                .unwrap()
+                .replacen("<generator>List-rs", "<generator>Mathcad", 1);
+        let format_start = xml.find("<general precision=").unwrap();
+        let format_end = format_start + xml[format_start..].find("/>").unwrap() + 2;
+        xml.replace_range(format_start..format_end,
+            r#"<decimal precision="2" show-trailing-zeros="true" imaginary-value="j" zero-threshold="300"/>"#,
+        );
+        let mut tags = xml.match_indices("</math>");
+        tags.next().unwrap();
+        let (second_end, _) = tags.next().unwrap();
+        xml.insert_str(
+            second_end,
+            r#"<resultFormat><decimal precision="0"/></resultFormat>"#,
+        );
+        app.document = Worksheet::load(&xml, "Native defaults".into(), None).unwrap();
+        app.document.sheet.full();
+        assert_eq!(app.document.sheet.display(0).unwrap(), "12.35 + 2.00j");
+        assert_eq!(app.document.sheet.display(1).unwrap(), "4");
+        assert_eq!(
+            app.document.sheet.result_zero_threshold,
+            Some(Exponent(300))
+        );
+        assert_eq!(app.document.sheet.display(2).unwrap(), "0.00");
+        app.apply_precision(Some(1));
+        app.apply_result_display(None, ImaginaryUnit(Some('i')));
+        app.apply_result_display(None, ZeroThreshold(Some(Exponent(307))));
+        assert_eq!(
+            app.document
+                .sheet
+                .display_with_precision(0, app.document.precision)
+                .unwrap(),
+            "12.3 + 2.0i"
+        );
+        assert_eq!(
+            app.document
+                .sheet
+                .display_with_precision(1, app.document.precision)
+                .unwrap(),
+            "4"
+        );
+        app.apply_result_display(Some(1), RegionPrecision(None));
+        let copy = app.document.export().unwrap();
+        let mut reopened = Worksheet::load(&copy, "Copy".into(), None).unwrap();
+        reopened.sheet.full();
+        assert!(copy.contains(r#"imaginary-value="j" zero-threshold="300""#));
+        assert_eq!(reopened.sheet.result_zero_threshold, Some(Exponent(307)));
+        assert!(reopened.build_html_report().contains("3.8"));
+        assert!(reopened.build_html_report().contains("12.3 + 2.0i"));
+    }
+
+    #[test]
     fn native_region_result_format_survives_xmcd_and_supports_list_overrides() {
         use editing::ResultDisplayEdit::{Format, ImaginaryUnit, RegionPrecision, TrailingZeros};
         let ctx = egui::Context::default();
@@ -11634,7 +11704,7 @@ mod tests {
         assert!(editing::result_display_edit(
             &app.document.xml,
             None,
-            &ZeroThreshold(Some(Exponent(16)))
+            &ZeroThreshold(Some(Exponent(308)))
         )
         .is_err());
     }
