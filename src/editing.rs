@@ -4001,16 +4001,7 @@ pub fn paste_regions(
 
 pub fn read_sheet_precision(xml: &str) -> Calc<Option<usize>> {
     let doc = document(xml)?;
-    let Some(point) = elements(doc.root_element()).find(|&n| named(n, WS, "pointReleaseData"))
-    else {
-        return Ok(None);
-    };
-    let precision = elements(point)
-        .find(|&n| named(n, LIST_NS, "format"))
-        .and_then(|n| n.attribute("precision"))
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|p| p.clamp(1, 15));
-    Ok(precision)
+    Ok(crate::sheet::stored_result_precision(doc.root_element()))
 }
 
 pub enum ResultDisplayEdit {

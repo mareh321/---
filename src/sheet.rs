@@ -17,6 +17,7 @@ pub struct Region {
     pub label: String,
     pub text: Option<String>,
     pub imported: bool,
+    linked_result_display: Option<NumberDisplay>,
     pub result_format: Option<ResultFormat>,
     pub result_radix: Option<ResultRadix>,
     pub result_precision: Option<usize>,
@@ -127,6 +128,7 @@ pub struct Sheet {
     pub regions: Vec<Region>,
     pub result_format: ResultFormat,
     pub result_radix: Option<ResultRadix>,
+    stored_result_precision: Option<usize>,
     native_result_decimal_places: Option<usize>,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
@@ -587,6 +589,7 @@ impl Sheet {
                     label: String::new(),
                     text: None,
                     imported: false,
+                    linked_result_display: None,
                     result_format: None,
                     result_radix: None,
                     result_precision: None,
@@ -621,6 +624,7 @@ impl Sheet {
             result_format: result_format(root, worksheet_results).unwrap_or_default(),
             result_radix: worksheet_attribute(RESULT_RADIX_ATTRIBUTE, "radix")
                 .and_then(ResultRadix::from_key),
+            stored_result_precision: stored_result_precision(root),
             native_result_decimal_places: native_decimal_places(worksheet_results),
             result_trailing_zeros: worksheet_attribute(
                 RESULT_ZEROS_ATTRIBUTE,
@@ -726,6 +730,7 @@ impl Sheet {
             label: String::new(),
             text: None,
             imported: false,
+            linked_result_display: None,
             result_format: result_format(node, native_format),
             result_radix: region_attribute(RESULT_RADIX_ATTRIBUTE, "radix")
                 .and_then(ResultRadix::from_key),
@@ -811,7 +816,9 @@ impl Sheet {
                 let offset = self.regions.len();
                 #[cfg(feature = "mcp")]
                 let source_path: std::sync::Arc<Path> = target_path.into();
-                for mut child_region in child.regions.drain(..) {
+                for mut child_region in std::mem::take(&mut child.regions) {
+                    child_region.linked_result_display =
+                        Some(child.effective_number_display(&child_region, None));
                     child_region.imported = true;
                     #[cfg(feature = "mcp")]
                     {
@@ -2087,15 +2094,26 @@ impl Sheet {
 
     fn region_number_display(&self, index: usize, precision: Option<usize>) -> NumberDisplay {
         let region = &self.regions[index];
+        self.effective_number_display(region, precision)
+    }
+
+    fn effective_number_display(&self, region: &Region, precision: Option<usize>) -> NumberDisplay {
+        if let Some(display) = region.linked_result_display {
+            return display;
+        }
+        let precision = region
+            .result_precision
+            .or(precision)
+            .or(self.stored_result_precision);
         NumberDisplay {
             mode: region.result_format.unwrap_or(self.result_format),
             radix: region
                 .result_radix
                 .or(self.result_radix)
                 .unwrap_or_default(),
-            digits: region.result_precision.or(precision).unwrap_or(12),
+            digits: precision.unwrap_or(12),
             native_decimal_places: region.native_result_decimal_places.or_else(|| {
-                if region.result_precision.or(precision).is_none() {
+                if precision.is_none() {
                     self.native_result_decimal_places
                 } else {
                     None
@@ -2146,6 +2164,15 @@ pub(crate) const RESULT_IMAGINARY_ATTRIBUTE: &str = "result-imaginary-unit";
 pub(crate) const RESULT_ZERO_THRESHOLD_ATTRIBUTE: &str = "result-zero-threshold";
 pub(crate) const RESULT_COMPLEX_THRESHOLD_ATTRIBUTE: &str = "result-complex-threshold";
 pub(crate) const WORKSHEET_EXTENSION_NS: &str = "urn:list-rs:worksheet";
+
+pub(crate) fn stored_result_precision(root: Xml<'_, '_>) -> Option<usize> {
+    let point = elements(root).find(|&node| named(node, WS, "pointReleaseData"))?;
+    elements(point)
+        .find(|&node| named(node, WORKSHEET_EXTENSION_NS, "format"))
+        .and_then(|node| node.attribute("precision"))
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|digits| digits.clamp(1, 15))
+}
 
 type NativeResultFormat<'a, 'input> = (ResultFormat, Xml<'a, 'input>);
 
@@ -2476,6 +2503,97 @@ mod tests {
         assert_eq!(sheet.incremental(), 2);
         assert_eq!(sheet.display(0).unwrap(), "10");
         assert_eq!(sheet.display(2).unwrap(), "20");
+    }
+
+    #[test]
+    fn result_display_stored_precision_applies_to_display_and_details_without_affecting_csv() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+            xmlns:m="http://schemas.mathsoft.com/math30" xmlns:ls="urn:list-rs:worksheet">
+            <pointReleaseData><ls:format precision="3"/></pointReleaseData>
+            <regions>
+              <region region-id="1" top="10"><math><m:eval><m:real>1.234567</m:real></m:eval></math></region>
+              <region region-id="2" top="20" ls:result-precision="2">
+                <math><m:eval><m:real>1.234567</m:real></m:eval></math>
+              </region>
+            </regions>
+        </worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display(0).unwrap(), "1.23");
+        assert_eq!(sheet.details(0).unwrap(), "1.23");
+        assert_eq!(sheet.display_with_precision(0, Some(5)).unwrap(), "1.2346");
+        assert_eq!(sheet.display_with_precision(1, Some(5)).unwrap(), "1.2");
+        assert_eq!(sheet.export_csv(0, ',', None).unwrap().trim(), "1.234567");
+    }
+
+    #[test]
+    fn result_display_linked_results_keep_their_source_sheet_format_across_two_references() {
+        let dir =
+            std::env::temp_dir().join(format!("list-rs-linked-format-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let leaf_path = dir.join("leaf.xmcd");
+        let intermediate_path = dir.join("intermediate.xmcd");
+        let parent_path = dir.join("parent.xmcd");
+        let wrap = |settings, body| {
+            format!(
+                r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30"
+                    xmlns:ls="urn:list-rs:worksheet" {settings}><regions>{body}</regions></worksheet>"#
+            )
+        };
+        std::fs::write(
+            &leaf_path,
+            wrap(
+                r#"ls:result-display="fixed" ls:result-radix="hex""#,
+                r#"<region region-id="10" top="10">
+                  <math><m:define><m:id>x</m:id><m:real>10</m:real></m:define></math>
+               </region>"#,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &intermediate_path,
+            wrap(
+                r#"ls:result-display="fixed" ls:result-radix="oct""#,
+                r#"<region region-id="20" top="10"><reference href="leaf.xmcd"/></region>
+               <region region-id="21" top="20">
+                  <math><m:define><m:id>y</m:id><m:real>10</m:real></m:define></math>
+               </region>"#,
+            ),
+        )
+        .unwrap();
+        std::fs::write(&parent_path, wrap(
+            r#"ls:result-display="fixed" ls:result-radix="bin""#,
+            r#"<region region-id="30" top="10"><reference href="intermediate.xmcd"/></region>
+               <region region-id="31" top="20">
+                  <math><m:eval><m:apply><m:plus/><m:id>x</m:id><m:id>y</m:id></m:apply></m:eval></math>
+               </region>"#,
+        )).unwrap();
+        let mut sheet = Sheet::import_from_path(&parent_path).unwrap();
+        sheet.full();
+        let find = |id| {
+            sheet
+                .regions
+                .iter()
+                .position(|region| region.source_id == id)
+                .unwrap()
+        };
+        assert_eq!(sheet.display(find("31")).unwrap(), "10100b");
+        assert_eq!(
+            sheet.details_with_precision(find("21"), Some(3)).unwrap(),
+            "12o"
+        );
+        assert_eq!(
+            sheet.details_with_precision(find("10"), Some(3)).unwrap(),
+            "0ah"
+        );
+        assert_eq!(
+            sheet.export_csv(find("10"), ',', None).unwrap().trim(),
+            "10"
+        );
+        for file in [leaf_path, intermediate_path, parent_path] {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
