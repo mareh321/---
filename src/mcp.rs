@@ -308,6 +308,9 @@ impl ActiveSheet {
             if let Some(spec) = specs.get(&region.source_id) {
                 let options = opts.get(&region.source_id).cloned().unwrap_or_default();
                 let curves = self.sheet.chart_curves(idx, spec);
+                let options = self
+                    .sheet
+                    .resolved_chart_options(idx, &options, spec.is_polar());
                 chart_data.push((idx, spec.title(), spec.is_polar(), options, curves));
             }
         }

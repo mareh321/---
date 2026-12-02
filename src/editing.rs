@@ -1435,6 +1435,7 @@ pub struct SecondaryAxis {
     pub grid_color: [u8; 3],
     pub show_markers: bool,
     pub marker_values: [Option<f64>; 2],
+    pub marker_expressions: [String; 2],
     pub marker_color: [u8; 3],
     pub numbers: bool,
     pub divisions: u8,
@@ -1451,6 +1452,7 @@ impl Default for SecondaryAxis {
             grid_color: Self::DEFAULT_GRID_COLOR,
             show_markers: false,
             marker_values: [None; 2],
+            marker_expressions: Default::default(),
             marker_color: Self::DEFAULT_MARKER_COLOR,
             numbers: true,
             divisions: 4,
@@ -1495,6 +1497,7 @@ pub struct ChartOptions {
     pub x_label: String,
     pub y_label: String,
     pub y2_enabled: bool,
+    pub axis_markers: [[Option<f64>; 2]; 3],
     /// Retained when the right-hand axis is hidden.
     pub y2: Option<SecondaryAxis>,
     pub appearance: ChartAppearance,
@@ -1515,6 +1518,7 @@ impl Default for ChartOptions {
             x_label: String::new(),
             y_label: String::new(),
             y2_enabled: false,
+            axis_markers: Default::default(),
             y2: None,
             appearance: ChartAppearance::default(),
         }
@@ -1522,6 +1526,35 @@ impl Default for ChartOptions {
 }
 
 impl ChartOptions {
+    pub fn radial_markers(
+        &self,
+        [[xmin, xmax], [ymin, ymax]]: [[f64; 2]; 2],
+    ) -> impl Iterator<Item = f64> + '_ {
+        let near = xmin.max(0.).max(-xmax).hypot(ymin.max(0.).max(-ymax));
+        let far = xmin.abs().max(xmax.abs()).hypot(ymin.abs().max(ymax.abs()));
+        self.axis_markers[2]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(move |&radius| radius > 0. && near <= radius && radius <= far)
+    }
+
+    pub fn marker_positions(
+        &self,
+        axis: usize,
+        [min, max]: [f64; 2],
+        logarithmic: bool,
+    ) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.axis_markers[axis]
+            .iter()
+            .flatten()
+            .filter_map(move |&value| {
+                let mapped = if logarithmic { value.log10() } else { value };
+                (mapped.is_finite() && min <= mapped && mapped <= max && max > min)
+                    .then(|| (value, (mapped - min) / (max - min)))
+            })
+    }
+
     pub fn secondary_axis(&self, is_polar: bool) -> Option<&SecondaryAxis> {
         self.y2.as_ref().filter(|_| self.y2_enabled && !is_polar)
     }
@@ -1630,6 +1663,13 @@ impl ChartOptions {
 
     fn xml_attrs(&self) -> String {
         let mut out = String::new();
+        for (axis, values) in ["x", "y", "radius"].into_iter().zip(&self.axis_markers) {
+            for (slot, value) in values.iter().enumerate() {
+                if let Some(value) = value {
+                    out.push_str(&format!(" {axis}-marker-{}=\"{value}\"", slot + 1));
+                }
+            }
+        }
         if self.log_x {
             out.push_str(" log-x=\"true\"");
         }
@@ -1693,6 +1733,15 @@ impl ChartOptions {
                     out.push_str(&format!(" y2-marker-{}=\"{value}\"", i + 1));
                 }
             }
+            for (slot, expression) in y2.marker_expressions.iter().enumerate() {
+                if !expression.is_empty() {
+                    out.push_str(&format!(
+                        " y2-marker-expr-{}=\"{}\"",
+                        slot + 1,
+                        escape(expression)
+                    ));
+                }
+            }
             if y2.marker_color != SecondaryAxis::DEFAULT_MARKER_COLOR {
                 let [r, g, b] = y2.marker_color;
                 out.push_str(&format!(" y2-marker-color=\"{r:02x}{g:02x}{b:02x}\""));
@@ -1739,6 +1788,12 @@ impl ChartOptions {
             x_label: node.attribute("x-label").unwrap_or_default().into(),
             y_label: node.attribute("y-label").unwrap_or_default().into(),
             y2_enabled,
+            axis_markers: [
+                ["x-marker-1", "x-marker-2"],
+                ["y-marker-1", "y-marker-2"],
+                ["radius-marker-1", "radius-marker-2"],
+            ]
+            .map(|axis| axis.map(opt_f64)),
             y2: matches!(node.attribute("y2"), Some("true" | "false")).then(|| SecondaryAxis {
                 min: opt_f64("y2-min"),
                 max: opt_f64("y2-max"),
@@ -1747,6 +1802,11 @@ impl ChartOptions {
                 grid_color: color("grid-y2-color", SecondaryAxis::DEFAULT_GRID_COLOR),
                 show_markers: node.attribute("show-markers-y2") == Some("true"),
                 marker_values: [opt_f64("y2-marker-1"), opt_f64("y2-marker-2")],
+                marker_expressions: [1, 2].map(|slot| {
+                    node.attribute(format!("y2-marker-expr-{slot}").as_str())
+                        .unwrap_or_default()
+                        .into()
+                }),
                 marker_color: color("y2-marker-color", SecondaryAxis::DEFAULT_MARKER_COLOR),
                 numbers: node.attribute("numbers-y2") != Some("false"),
                 divisions: node
@@ -4679,6 +4739,7 @@ mod tests {
             grid_color: [12, 84, 176],
             show_markers: true,
             marker_values: [Some(200.), Some(1500.)],
+            marker_expressions: Default::default(),
             marker_color: [174, 60, 5],
             numbers: false,
             divisions: 8,

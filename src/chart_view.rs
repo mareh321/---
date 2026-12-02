@@ -205,6 +205,7 @@ pub struct Draft {
     y2_min: String,
     y2_max: String,
     y2_marker_inputs: [String; 2],
+    axis_marker_inputs: [[String; 2]; 3],
     appearance: ChartAppearance,
     pub tab: ChartTab,
     pub save_defaults: bool,
@@ -239,6 +240,7 @@ impl Default for Draft {
             y2_min: String::new(),
             y2_max: String::new(),
             y2_marker_inputs: Default::default(),
+            axis_marker_inputs: Default::default(),
             appearance: Default::default(),
             tab: ChartTab::Data,
             save_defaults: false,
@@ -342,10 +344,18 @@ impl Draft {
         self.remember_applied_format(options);
         self.y2_min = self.y2.min.map(|v| v.to_string()).unwrap_or_default();
         self.y2_max = self.y2.max.map(|v| v.to_string()).unwrap_or_default();
-        self.y2_marker_inputs = self
-            .y2
-            .marker_values
-            .map(|value| value.map(|v| v.to_string()).unwrap_or_default());
+        self.y2_marker_inputs = std::array::from_fn(|i| {
+            if self.y2.marker_expressions[i].is_empty() {
+                self.y2.marker_values[i]
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            } else {
+                self.y2.marker_expressions[i].clone()
+            }
+        });
+        self.axis_marker_inputs = options
+            .axis_markers
+            .map(|markers| markers.map(|value| value.map(|v| v.to_string()).unwrap_or_default()));
     }
 
     pub fn remember_applied_format(&mut self, options: &ChartOptions) {
@@ -423,6 +433,19 @@ impl Draft {
                         });
                     });
                 }
+                for (axis, label) in ["Метки X", "Метки Y", "Метки радиуса"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if (axis == 2) == (self.mode == DraftMode::Polar) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(label);
+                            for (i, input) in self.axis_marker_inputs[axis].iter_mut().enumerate() {
+                                field(ui, if i == 0 { "1" } else { "2" }, input, 64.);
+                            }
+                        });
+                    }
+                }
                 if self.show_y2 && self.mode != DraftMode::Polar {
                     ui.group(|ui| {
                         ui.strong("Ось Y2");
@@ -488,84 +511,88 @@ impl Draft {
                             });
                     });
                 });
-                egui::Grid::new("chart_trace_styles")
-                    .striped(true)
+                egui::ScrollArea::horizontal()
+                    .id_salt("trace_tables")
                     .show(ui, |ui| {
-                        for heading in ["Кривая", "Подпись в легенде", "Линия", "Толщина", "Цвет"]
-                        {
-                            ui.strong(heading);
-                        }
-                        if show_y2 {
-                            ui.strong("Ось");
-                        }
-                        ui.end_row();
-                        for (i, trace) in self.appearance.traces.iter_mut().enumerate() {
-                            ui.label((i + 1).to_string());
-                            ui.add(
-                                egui::TextEdit::singleline(&mut trace.label)
-                                    .desired_width(118.)
-                                    .char_limit(120),
-                            );
-                            let name = ChartLine::ALL
-                                .iter()
-                                .find(|(style, _)| *style == trace.line)
-                                .map_or("", |(_, name)| *name);
-                            egui::ComboBox::from_id_salt(("trace_line", i))
-                                .selected_text(name)
-                                .show_ui(ui, |ui| {
-                                    for (style, name) in ChartLine::ALL {
-                                        ui.selectable_value(&mut trace.line, style, name);
-                                    }
-                                });
-                            ui.add_enabled(
-                                trace.line != ChartLine::Points,
-                                egui::DragValue::new(&mut trace.width)
-                                    .range(0..=8)
-                                    .custom_formatter(|value, _| {
-                                        if value == 0. {
-                                            "Авто".into()
-                                        } else {
-                                            format!("{value:.0}")
-                                        }
-                                    }),
-                            )
-                            .on_hover_text("Толщина линии в пунктах. 0 — стандартная.");
-                            ui.horizontal(|ui| {
-                                let [r, g, b, _] = COLORS[i].to_array();
-                                let mut rgb = trace.color.unwrap_or([r, g, b]);
-                                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                    trace.color = Some(rgb);
+                        egui::Grid::new("chart_trace_styles")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("Кривая");
+                                if show_y2 {
+                                    ui.strong("Ось");
                                 }
-                                if trace.color.is_some() && ui.small_button("Сброс").clicked()
+                                for heading in ["Подпись в легенде", "Линия", "Толщина", "Цвет"]
                                 {
-                                    trace.color = None;
+                                    ui.strong(heading);
+                                }
+                                ui.end_row();
+                                for (i, trace) in self.appearance.traces.iter_mut().enumerate() {
+                                    ui.label((i + 1).to_string());
+                                    if show_y2 {
+                                        ui.horizontal(|ui| {
+                                            ui.selectable_value(&mut trace.secondary_y, false, "Y");
+                                            ui.selectable_value(&mut trace.secondary_y, true, "Y2");
+                                        });
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut trace.label)
+                                            .desired_width(118.)
+                                            .char_limit(120),
+                                    );
+                                    let name = ChartLine::ALL
+                                        .iter()
+                                        .find(|(style, _)| *style == trace.line)
+                                        .map_or("", |(_, name)| *name);
+                                    egui::ComboBox::from_id_salt(("trace_line", i))
+                                        .selected_text(name)
+                                        .show_ui(ui, |ui| {
+                                            for (style, name) in ChartLine::ALL {
+                                                ui.selectable_value(&mut trace.line, style, name);
+                                            }
+                                        });
+                                    ui.add_enabled(
+                                        trace.line != ChartLine::Points,
+                                        egui::DragValue::new(&mut trace.width)
+                                            .range(0..=8)
+                                            .custom_formatter(|value, _| {
+                                                if value == 0. {
+                                                    "Авто".into()
+                                                } else {
+                                                    format!("{value:.0}")
+                                                }
+                                            }),
+                                    )
+                                    .on_hover_text("Толщина линии в пунктах. 0 — стандартная.");
+                                    ui.horizontal(|ui| {
+                                        let [r, g, b, _] = COLORS[i].to_array();
+                                        let mut rgb = trace.color.unwrap_or([r, g, b]);
+                                        if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                            trace.color = Some(rgb);
+                                        }
+                                        if trace.color.is_some()
+                                            && ui.small_button("Сброс").clicked()
+                                        {
+                                            trace.color = None;
+                                        }
+                                    });
+                                    ui.end_row();
                                 }
                             });
-                            if show_y2 {
-                                egui::ComboBox::from_id_salt(("trace_axis", i))
-                                    .width(44.)
-                                    .selected_text(if trace.secondary_y { "Y2" } else { "Y" })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut trace.secondary_y, false, "Y");
-                                        ui.selectable_value(&mut trace.secondary_y, true, "Y2");
-                                    });
-                            }
-                            ui.end_row();
-                        }
-                    });
-                ui.separator();
-                egui::Grid::new("chart_trace_markers")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for heading in ["Кривая", "Символ", "Размер", "Шаг"] {
-                            ui.strong(heading);
-                        }
-                        ui.end_row();
-                        for (i, trace) in self.appearance.traces.iter_mut().enumerate() {
-                            ui.label((i + 1).to_string());
-                            marker_fields(ui, i, trace);
-                            ui.end_row();
-                        }
+                        ui.separator();
+                        egui::Grid::new("chart_trace_markers")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for heading in ["Кривая", "Символ", "Размер", "Шаг"]
+                                {
+                                    ui.strong(heading);
+                                }
+                                ui.end_row();
+                                for (i, trace) in self.appearance.traces.iter_mut().enumerate() {
+                                    ui.label((i + 1).to_string());
+                                    marker_fields(ui, i, trace);
+                                    ui.end_row();
+                                }
+                            });
                     });
             }
             ChartTab::Numbers => {
@@ -742,7 +769,7 @@ impl Draft {
                         .committed_y2
                         .as_ref()
                         .and_then(|axis| axis.marker_values[i]),
-                    Err(error) => return Err(format!("Метка Y2 №{}: {error}", i + 1)),
+                    Err(_) => None,
                 };
             }
             if self.y2.logarithmic
@@ -755,6 +782,19 @@ impl Draft {
                 min,
                 max,
                 marker_values,
+                marker_expressions: std::array::from_fn(|i| {
+                    let text = self.y2_marker_inputs[i].trim();
+                    if opt(text).is_err() && self.y2.show_markers {
+                        text.into()
+                    } else if !self.y2.show_markers {
+                        self.committed_y2
+                            .as_ref()
+                            .map(|axis| axis.marker_expressions[i].clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                }),
                 label: self.y2.label.trim().into(),
                 ..self.y2.clone()
             })
@@ -767,7 +807,20 @@ impl Draft {
             Err(error) if self.show_y2 && self.mode != DraftMode::Polar => return Err(error),
             Err(_) => self.committed_y2.clone(),
         };
+        let mut axis_markers = [[None; 2]; 3];
+        for (axis, values) in self.axis_marker_inputs.iter().enumerate() {
+            for (slot, input) in values.iter().enumerate() {
+                let value = opt(input)?;
+                let positive = [self.log_x, self.log_y, true][axis];
+                let visible = (axis == 2) == (self.mode == DraftMode::Polar);
+                if visible && positive && value.is_some_and(|value| value <= 0.) {
+                    return Err("Метки радиуса и логарифмических осей должны быть > 0".into());
+                }
+                axis_markers[axis][slot] = value;
+            }
+        }
         Ok(ChartOptions {
+            axis_markers,
             log_x,
             log_y,
             equal_scale: self.equal_scale,
@@ -835,11 +888,11 @@ fn automatic_drag(value: &mut u16, range: RangeInclusive<u16>) -> egui::DragValu
 }
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(label);
         ui.add(
             egui::TextEdit::singleline(value)
-                .desired_width(width)
+                .desired_width(width.min(ui.available_width().max(48.)))
                 .char_limit(512),
         );
     });
@@ -1114,6 +1167,54 @@ pub fn draw(
                     ink,
                 );
             }
+        }
+    }
+    let marker_color = Color32::from_rgb(185, 54, 54);
+    if is_polar {
+        let canvas = painter.with_clip_rect(grid);
+        if let Some(center) = transform.project([0., 0.], false) {
+            for radius in options.radial_markers([bounds[0], bounds[1]]) {
+                if let Some(edge) = transform.project([radius, 0.], false) {
+                    canvas.circle_stroke(
+                        center,
+                        edge.x - center.x,
+                        Stroke::new(1_f32, marker_color),
+                    );
+                    canvas.text(
+                        Pos2::new(
+                            edge.x.clamp(grid.left(), grid.right()),
+                            center.y.clamp(grid.top(), grid.bottom()),
+                        ),
+                        Align2::RIGHT_BOTTOM,
+                        appearance.tick(radius),
+                        FontId::proportional(10.),
+                        marker_color,
+                    );
+                }
+            }
+        }
+    } else {
+        for (value, fraction) in options.marker_positions(0, bounds[0], log_x) {
+            let x = egui::lerp(grid.x_range(), fraction as f32);
+            painter.vline(x, grid.y_range(), Stroke::new(1_f32, marker_color));
+            painter.text(
+                Pos2::new(x, grid.top() + 3.),
+                Align2::CENTER_TOP,
+                appearance.tick(value),
+                FontId::proportional(10.),
+                marker_color,
+            );
+        }
+        for (value, fraction) in options.marker_positions(1, bounds[1], log_y) {
+            let y = egui::lerp(grid.y_range(), 1. - fraction as f32);
+            painter.hline(grid.x_range(), y, Stroke::new(1_f32, marker_color));
+            painter.text(
+                Pos2::new(grid.left() + 4., (y - 2.).max(grid.top() + 12.)),
+                Align2::LEFT_BOTTOM,
+                appearance.tick(value),
+                FontId::proportional(10.),
+                marker_color,
+            );
         }
     }
     if let Some(axis) = y2 {
@@ -1787,6 +1888,77 @@ mod tests {
         let reenabled = reopened.options().unwrap();
         assert_eq!(reenabled.secondary_axis(false), disabled.y2.as_ref());
         assert!(reenabled.appearance.traces[1].secondary_y);
+    }
+
+    #[test]
+    fn chart_axis_markers_narrow_trace_controls_switch_both_ways() {
+        let ctx = egui::Context::default();
+        let mut draft = Draft {
+            show_y2: true,
+            tab: ChartTab::Traces,
+            ..Default::default()
+        };
+        let draw = |draft: &mut Draft, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(365., 420.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(280.)
+                            .show(ui, |ui| draft.fields(ui, None, true));
+                    });
+                },
+            )
+        };
+        draw(&mut draft, vec![]);
+        let frame = draw(&mut draft, vec![]);
+        let control = |label| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(text)
+                        if text.galley.text() == label
+                            && s.clip_rect.contains(text.visual_bounding_rect().center()) =>
+                    {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for (label, secondary) in [("Y2", true), ("Y", false)] {
+            let pos = control(label);
+            draw(
+                &mut draft,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            draw(
+                &mut draft,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert_eq!(
+                draft.options().unwrap().appearance.traces[0].secondary_y,
+                secondary
+            );
+        }
     }
 
     #[test]

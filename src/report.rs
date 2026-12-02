@@ -437,6 +437,47 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
         }
         svg.push_str("</g>");
     }
+    if chart.is_polar {
+        if let Some((cx, cy)) = project([0., 0.], false) {
+            let _ = write!(
+                svg,
+                r#"<svg x="{left}" y="{top}" width="{gw}" height="{gh}" viewBox="{left} {top} {gw} {gh}" overflow="hidden">"#
+            );
+            for radius in options.radial_markers(bounds) {
+                if let Some((edge, _)) = project([radius, 0.], false) {
+                    let _ = write!(
+                        svg,
+                        r##"<g class="chart-radius-marker"><circle cx="{cx:.2}" cy="{cy:.2}" r="{:.2}" fill="none" stroke="#b93636"/><text x="{:.2}" y="{:.2}" text-anchor="end" font-size="10" fill="#b93636">{}</text></g>"##,
+                        edge - cx,
+                        edge.clamp(left + 10., right - 4.),
+                        (cy - 3.).clamp(top + 10., bottom),
+                        escape_html(&format.tick(radius))
+                    );
+                }
+            }
+            svg.push_str("</svg>");
+        }
+    } else {
+        for (value, fraction) in options.marker_positions(0, bounds[0], log_x) {
+            let x = left + fraction * gw;
+            let _ = write!(
+                svg,
+                r##"<g class="chart-x-marker"><line x1="{x:.2}" x2="{x:.2}" y1="{top}" y2="{bottom}" stroke="#b93636"/><text x="{x:.2}" y="{:.2}" text-anchor="middle" font-size="10" fill="#b93636">{}</text></g>"##,
+                top + 12.,
+                escape_html(&format.tick(value))
+            );
+        }
+        for (value, fraction) in options.marker_positions(1, bounds[1], log_y) {
+            let y = bottom - fraction * gh;
+            let _ = write!(
+                svg,
+                r##"<g class="chart-y-marker"><line x1="{left}" x2="{right}" y1="{y:.2}" y2="{y:.2}" stroke="#b93636"/><text x="{:.2}" y="{:.2}" font-size="10" fill="#b93636">{}</text></g>"##,
+                left + 4.,
+                (y - 3.).max(top + 10.),
+                escape_html(&format.tick(value))
+            );
+        }
+    }
     if !title.is_empty() {
         let y = if format.title_below { h - 6. } else { 15. };
         let _ = write!(svg, "<text x=\"{}\" y=\"{y}\" text-anchor=\"middle\" font-size=\"13\" fill=\"#2f4651\">{}</text>", w / 2., escape_html(title));

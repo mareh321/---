@@ -397,6 +397,7 @@ struct Worksheet {
 struct PlotRegion {
     spec: editing::ChartSpec,
     options: editing::ChartOptions,
+    render_options: editing::ChartOptions,
     curves: Calc<chart_view::Curves>,
     viewport: chart_view::Viewport,
 }
@@ -669,6 +670,11 @@ impl Worksheet {
                 Some((
                     index,
                     PlotRegion {
+                        render_options: sheet.resolved_chart_options(
+                            index,
+                            &options,
+                            spec.is_polar(),
+                        ),
                         spec,
                         options,
                         curves,
@@ -807,6 +813,9 @@ impl Worksheet {
                 self.plots_pending = true;
                 Err(CALCULATION_PENDING.into())
             } else {
+                graph.render_options =
+                    self.sheet
+                        .resolved_chart_options(index, &graph.options, graph.spec.is_polar());
                 self.sheet.chart_curves(index, &graph.spec)
             };
         }
@@ -1283,7 +1292,7 @@ impl Worksheet {
                     idx,
                     report::ChartReport {
                         curves: &p.curves,
-                        options: &p.options,
+                        options: &p.render_options,
                         is_polar: p.spec.is_polar(),
                         title: titles.get(&idx).map_or("", String::as_str),
                     },
@@ -4054,7 +4063,12 @@ impl Workbench {
             None
         };
         let response = egui::Modal::new(egui::Id::new("add_region")).show(ctx, |ui| {
-            ui.set_width(if chart_dialog { 535. } else { 435. });
+            let screen = ctx.content_rect().size();
+            ui.set_width(if chart_dialog {
+                535.0_f32.min((screen.x - 32.).max(200.))
+            } else {
+                435.
+            });
             match &mut insert.draft {
                 DraftRegion::Text {
                     body,
@@ -4266,7 +4280,9 @@ impl Workbench {
                     } else {
                         "Вставка графика"
                     });
-                    draft.fields(ui, defaults, editing_chart);
+                    egui::ScrollArea::vertical()
+                        .max_height((screen.y - 115.).max(96.))
+                        .show(ui, |ui| draft.fields(ui, defaults, editing_chart));
                 }
                 DraftRegion::Plot3d(draft) => {
                     ui.heading("3D-поверхность / Контурный график");
@@ -8011,7 +8027,7 @@ impl Workbench {
                     ui.painter(),
                     rect,
                     &plot.curves,
-                    &plot.options,
+                    &plot.render_options,
                     plot.spec.is_polar(),
                     chart_zoom
                         .as_ref()
@@ -13089,6 +13105,79 @@ mod tests {
         assert_eq!(app.document.sheet.display(1).unwrap(), "9");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn chart_axis_markers_recalculate_and_survive_xmcd_round_trip() {
+        let mut doc = Worksheet::blank().unwrap();
+        let input = doc
+            .insert(Pos2::new(16., 20.), editing::NewRegion::Formula("k := 2"))
+            .unwrap();
+        let chart = editing::ChartSpec::Function {
+            expression: "x;100*x".into(),
+            from: 1.,
+            to: 4.,
+        };
+        let mut options = editing::ChartOptions {
+            axis_markers: [[Some(2.), None], [Some(3.), None], [Some(1.), None]],
+            y2_enabled: true,
+            y2: Some(editing::SecondaryAxis {
+                logarithmic: true,
+                show_markers: true,
+                marker_expressions: ["100*k".into(), "later".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        options.appearance.traces[1].secondary_y = true;
+        let index = doc
+            .insert(
+                Pos2::new(16., 80.),
+                editing::NewRegion::ChartConfigured(&chart, &options),
+            )
+            .unwrap();
+        doc.insert(
+            Pos2::new(16., 450.),
+            editing::NewRegion::Formula("later := 220"),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.plots[&index]
+                .render_options
+                .y2
+                .as_ref()
+                .unwrap()
+                .marker_values,
+            [Some(200.), None]
+        );
+        doc.update_input(input, Some(3.)).unwrap();
+        assert_eq!(
+            doc.plots[&index]
+                .render_options
+                .y2
+                .as_ref()
+                .unwrap()
+                .marker_values,
+            [Some(300.), None]
+        );
+        let xml = doc.export().unwrap();
+        let reopened = Worksheet::load(&xml, "Chart".into(), None).unwrap();
+        assert_eq!(reopened.plots[&index].options, options);
+        let html = reopened.build_html_report();
+        for class in ["chart-x-marker", "chart-y-marker", "chart-y2-marker"] {
+            assert!(html.contains(class));
+        }
+        let polar = editing::ChartSpec::Polar {
+            expression: "2".into(),
+            from: 0.,
+            to: std::f64::consts::TAU,
+        };
+        doc.insert(
+            Pos2::new(16., 520.),
+            editing::NewRegion::ChartConfigured(&polar, &options),
+        )
+        .unwrap();
+        assert!(doc.build_html_report().contains("chart-radius-marker"));
     }
 
     #[test]

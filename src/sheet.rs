@@ -1489,19 +1489,7 @@ impl Sheet {
     }
 
     #[cfg(feature = "mcp")]
-    pub fn chart_curves(
-        &self,
-        before: usize,
-        chart: &crate::editing::ChartSpec,
-    ) -> Calc<Vec<(String, Vec<Option<[f64; 2]>>)>> {
-        use crate::editing::{ChartSpec, FormulaSource};
-        if self
-            .regions
-            .get(before)
-            .is_some_and(|region| region.visual.plot_calculation_disabled)
-        {
-            return Err(DISABLED_PLOT.into());
-        }
+    fn chart_names(&self, before: usize) -> Calc<HashMap<String, NameRef>> {
         let chart_rank = *self
             .eval_rank
             .get(before)
@@ -1516,6 +1504,69 @@ impl Sheet {
                 names.insert("ERR".into(), NameRef::SolverError(idx));
             }
         }
+        Ok(names)
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn resolved_chart_options(
+        &self,
+        before: usize,
+        options: &crate::editing::ChartOptions,
+        polar: bool,
+    ) -> crate::editing::ChartOptions {
+        let mut resolved = options.clone();
+        let Some(axis) = resolved.y2.as_mut().filter(|axis| {
+            options.y2_enabled
+                && !polar
+                && axis.show_markers
+                && axis.marker_expressions.iter().any(|text| !text.is_empty())
+        }) else {
+            return resolved;
+        };
+        let names = self.chart_names(before);
+        for (marker, expression) in axis.marker_values.iter_mut().zip(&axis.marker_expressions) {
+            if expression.is_empty() {
+                continue;
+            }
+            *marker = (|| {
+                let source = crate::editing::FormulaSource::default()
+                    .replacement("", expression)
+                    .ok()?;
+                let xml = Document::parse(&source).ok()?;
+                let statement = xml.root_element();
+                if !named(statement, ML, "eval") {
+                    return None;
+                }
+                let operand = elements(statement).next()?;
+                let expression = Compiler {
+                    names: names.as_ref().ok()?,
+                    deps: &mut Vec::new(),
+                    defaults: self.defaults,
+                }
+                .expression(operand)
+                .ok()?;
+                let value = expression.eval(&self.cache).ok()?.scalar().ok()?;
+                (value.imaginary == 0. && value.number.is_finite()).then_some(value.number)
+            })();
+        }
+        resolved
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn chart_curves(
+        &self,
+        before: usize,
+        chart: &crate::editing::ChartSpec,
+    ) -> Calc<Vec<(String, Vec<Option<[f64; 2]>>)>> {
+        use crate::editing::{ChartSpec, FormulaSource};
+        if self
+            .regions
+            .get(before)
+            .is_some_and(|region| region.visual.plot_calculation_disabled)
+        {
+            return Err(DISABLED_PLOT.into());
+        }
+        let names = self.chart_names(before)?;
         let series_values = |name: &str| -> Calc<Vec<Value>> {
             let trimmed = name.trim();
             let index = names
