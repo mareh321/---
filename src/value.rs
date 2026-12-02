@@ -248,8 +248,12 @@ impl NumberDisplay {
                 }
                 fixed_number(number, self.native_decimal_places.unwrap_or(digits))
             }
-            ResultFormat::Scientific => format!("{number:.digits$e}"),
+            ResultFormat::Scientific => {
+                let places = self.native_decimal_places.unwrap_or(digits);
+                format!("{number:.places$e}")
+            }
             ResultFormat::Engineering => {
+                let places = self.native_decimal_places.unwrap_or(digits);
                 // Redistribute the leading digits before rounding, without powers
                 // of ten that could underflow for subnormal numbers.
                 let scientific = format!("{number:.16e}");
@@ -257,10 +261,11 @@ impl NumberDisplay {
                 let exponent: i32 = exponent.parse().unwrap();
                 let mut engineering = exponent.div_euclid(3) * 3;
                 let scaled = mantissa.parse::<f64>().unwrap() * 10_f64.powi(exponent - engineering);
-                let mut rounded = format!("{scaled:.digits$}");
-                if rounded.trim_start_matches('-').starts_with("1000.") {
+                let mut rounded = format!("{scaled:.places$}");
+                let unsigned = rounded.trim_start_matches('-');
+                if unsigned == "1000" || unsigned.starts_with("1000.") {
                     engineering += 3;
-                    rounded = format!("{:.digits$}", scaled.signum());
+                    rounded = format!("{:.places$}", scaled.signum());
                 }
                 format!("{rounded}e{engineering}")
             }
@@ -614,7 +619,7 @@ impl Value {
                 if divisor == 0. {
                     return Err("деление на ноль".into());
                 }
-                Self::scalar(value - divisor * (value / divisor).floor())
+                Self::scalar(value % divisor)
             }
             _ => Err(format!("неподдерживаемая операция {op}")),
         }

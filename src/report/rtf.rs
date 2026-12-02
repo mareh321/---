@@ -497,7 +497,7 @@ mod tests {
         bmp[22..26].copy_from_slice(&2_i32.to_le_bytes());
         bmp[26..28].copy_from_slice(&1_u16.to_le_bytes());
         bmp[28..30].copy_from_slice(&32_u16.to_le_bytes());
-        bmp[54..].copy_from_slice(&[200, 30, 20, 255, 10, 20, 240, 128]);
+        bmp[54..].copy_from_slice(&[200, 30, 20, 128, 10, 20, 240, 0]);
 
         let mut image = ImageSpec {
             name: "Scheme".into(),
@@ -520,7 +520,7 @@ mod tests {
             .unwrap()
             .into_rgba8();
         assert_eq!(decoded.dimensions(), (1, 2));
-        assert_eq!(decoded.into_raw(), vec![240, 20, 10, 128, 20, 30, 200, 255]);
+        assert_eq!(decoded.into_raw(), vec![240, 20, 10, 255, 20, 30, 200, 255]);
         image.data_base64 = encode_base64(&bmp[..58]);
         assert!(!picture(&mut String::new(), &image, (400., 600.), None));
     }

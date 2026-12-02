@@ -125,7 +125,8 @@ pub fn decode_bmp_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
             rgba[d] = row[s + 2];
             rgba[d + 1] = row[s + 1];
             rgba[d + 2] = row[s];
-            rgba[d + 3] = if bytes_per_px == 4 { row[s + 3] } else { 255 };
+            // BI_RGB uses BGR or BGRX. Its unused fourth byte carries no alpha.
+            rgba[d + 3] = 255;
         }
     }
     Some((width, height, rgba))

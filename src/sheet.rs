@@ -2290,6 +2290,10 @@ fn native_result_format<'a, 'input>(
             ResultFormat::Fixed
         } else if named(node, WS, "general") {
             ResultFormat::General
+        } else if named(node, WS, "scientific") {
+            ResultFormat::Scientific
+        } else if named(node, WS, "engineering") {
+            ResultFormat::Engineering
         } else {
             return None;
         };
@@ -2836,6 +2840,96 @@ mod tests {
             sheet.export_csv(index, ',', None).unwrap().trim(),
             "0.00212132034356"
         );
+    }
+
+    #[test]
+    fn native_scientific_and_engineering_result_formats_survive_export() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+            xmlns:m="http://schemas.mathsoft.com/math30">
+            <settings><presentation><mathRendering><results>
+              <scientific precision="2" show-trailing-zeros="true" use-e-notation="true"/>
+            </results></mathRendering></presentation></settings>
+            <regions>
+              <region region-id="1" top="10"><math>
+                <m:eval><m:real>120000</m:real></m:eval>
+              </math></region>
+              <region region-id="2" top="20"><math>
+                <m:eval><m:real>999999.5</m:real></m:eval>
+                <resultFormat><engineering precision="0" use-e-notation="true"/></resultFormat>
+              </math></region>
+              <region region-id="3" top="30"><math>
+                <m:eval><m:real>12346</m:real></m:eval>
+                <resultFormat><engineering precision="2" show-trailing-zeros="true"/></resultFormat>
+              </math></region>
+              <region region-id="4" top="40"><math>
+                <m:eval><m:real>9.9</m:real></m:eval>
+                <resultFormat><scientific precision="0"/></resultFormat>
+              </math></region>
+            </regions>
+        </worksheet>"#;
+        let check = |xml| {
+            let mut sheet = Sheet::import(xml).unwrap();
+            sheet.full();
+            for (index, expected) in ["1.20e5", "1e6", "12.35e3", "1e1"].into_iter().enumerate() {
+                assert_eq!(sheet.display(index).unwrap(), expected);
+            }
+            assert_eq!(
+                sheet.display_with_precision(0, Some(4)).unwrap(),
+                "1.2000e5"
+            );
+            assert_eq!(sheet.export_csv(2, ',', None).unwrap().trim(), "12346");
+        };
+        check(xml);
+        #[cfg(feature = "mcp")]
+        check(&crate::editing::export_xml(xml, true).unwrap());
+    }
+
+    #[test]
+    fn native_mod_and_interval_root_match_saved_mathcad_values() {
+        let mut sheet = Sheet::import(include_str!("../fixtures/mathcad15-mod-root.xmcd")).unwrap();
+        sheet.full();
+        let report = sheet.verify_snapshots_report();
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.matched, 13);
+    }
+
+    #[test]
+    fn native_interval_root_observes_tol_and_recalculates_its_own_calls() {
+        let xml = include_str!("../fixtures/mathcad15-root-tol-cases.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        let index = |id: &str| {
+            sheet
+                .regions
+                .iter()
+                .position(|region| region.source_id == id)
+                .unwrap()
+        };
+        let [zero_divisor, tol, square, fifth, strict_square, no_root] =
+            ["8", "9", "10", "11", "22", "28"].map(index);
+        sheet.full();
+        let number = |sheet: &Sheet, at: usize| {
+            sheet.cache[at]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .datum
+                .scalar()
+                .unwrap()
+                .number
+        };
+        assert!(sheet.display(zero_divisor).unwrap_err().contains("ноль"));
+        assert!(sheet.display(no_root).unwrap_err().contains("знаки"));
+        let approximate = number(&sheet, square);
+        assert!((approximate - 1.4142137901131409).abs() <= 1e-5);
+        assert!((number(&sheet, fifth) - 1.1486983549948722).abs() <= 1e-5);
+        let strict = number(&sheet, strict_square);
+        assert!((strict - 2_f64.sqrt()).abs() < 1e-12);
+        assert!(sheet.set_input(tol, Some(1e-12), None).unwrap());
+        assert_eq!(sheet.incremental(), 3);
+        assert_ne!(number(&sheet, square), approximate);
+        assert!((number(&sheet, square) - strict).abs() < 1e-12);
+        assert_eq!(number(&sheet, strict_square), strict);
     }
 
     #[test]

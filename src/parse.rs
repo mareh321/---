@@ -1,6 +1,6 @@
 use crate::eval::{
-    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Matrix, NameRef, Stmt,
-    MAX_CELLS,
+    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Matrix, NameRef,
+    RootIntervalExpr, Stmt, MAX_CELLS,
 };
 use crate::value::{Calc, Value};
 use roxmltree::Node;
@@ -758,6 +758,25 @@ impl Compiler<'_> {
                 } else {
                     kind(operator).into()
                 };
+                if is_call && name == "root" && !self.names.contains_key("root") {
+                    if let [body, variable, a, b] = args.as_slice() {
+                        let variable = identifier(*variable)?;
+                        let bounds = [
+                            self.compile(*a, params, locals, depth + 1)?,
+                            self.compile(*b, params, locals, depth + 1)?,
+                        ];
+                        let tolerance = self.resolve_name("TOL".into(), params, locals)?;
+                        let mut root_locals = locals.clone();
+                        root_locals.push(variable.clone());
+                        let body = self.compile(*body, params, &mut root_locals, depth + 1)?;
+                        return Ok(Expr::RootInterval(Box::new(RootIntervalExpr {
+                            variable,
+                            body,
+                            bounds,
+                            tolerance,
+                        })));
+                    }
+                }
                 let args = args
                     .into_iter()
                     .map(|n| self.compile(n, params, locals, depth + 1))

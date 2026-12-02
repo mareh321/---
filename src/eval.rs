@@ -650,8 +650,17 @@ pub enum Expr {
     Assign(Box<IndexedAssignment>),
     Program(Vec<Stmt>),
     Calculus(Box<CalculusExpr>),
+    RootInterval(Box<RootIntervalExpr>),
     Symbolic(Box<crate::symbolic::SymbolicProgram>, Vec<(String, usize)>),
     SolveBlock(Box<SolveBlockExpr>),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct RootIntervalExpr {
+    pub variable: String,
+    pub body: Expr,
+    pub bounds: [Expr; 2],
+    pub tolerance: Expr,
 }
 
 #[derive(Debug, PartialEq)]
@@ -901,6 +910,13 @@ impl Expr {
                     }
                 }
             }
+            Self::RootInterval(root) => {
+                root.body.shift_refs(offset);
+                for bound in &mut root.bounds {
+                    bound.shift_refs(offset);
+                }
+                root.tolerance.shift_refs(offset);
+            }
             Self::Symbolic(_, bindings) => {
                 for (_, idx) in bindings {
                     *idx += offset;
@@ -1062,6 +1078,30 @@ impl Expr {
                 Ok(Datum::Symbolic(Arc::new(result)))
             }
             Self::Calculus(calc) => Ok(calc.evaluate(ctx)?.into()),
+            Self::RootInterval(root) => {
+                let [a, b] = &root.bounds;
+                let tolerance = root.tolerance.evaluate(ctx)?.scalar()?.real_scalar()?;
+                if tolerance <= 0. {
+                    return Err("root: TOL должен быть положительным числом".into());
+                }
+                let mut locals = ctx.locals.to_vec();
+                let result = solve_root_bracket(
+                    a.evaluate(ctx)?.scalar()?,
+                    b.evaluate(ctx)?.scalar()?,
+                    Some(tolerance.min(1e-5)),
+                    ctx,
+                    |sample| {
+                        set_local(&mut locals, &root.variable, sample.into());
+                        root.body
+                            .evaluate(&Context {
+                                locals: &locals,
+                                ..*ctx
+                            })?
+                            .scalar()
+                    },
+                )?;
+                Ok(result.into())
+            }
             Self::SolveBlock(sb) => eval_solve_block(sb, ctx).map(|entry| entry.datum),
         }
     }
@@ -1265,7 +1305,13 @@ fn solve_root_guess(function: &Function, guess: Value, ctx: &Context<'_>) -> Cal
     }
 }
 
-fn solve_root_bracket(function: &Function, a: Value, b: Value, ctx: &Context<'_>) -> Calc<Value> {
+fn solve_root_bracket(
+    a: Value,
+    b: Value,
+    tolerance: Option<f64>,
+    ctx: &Context<'_>,
+    mut evaluate: impl FnMut(Value) -> Calc<Value>,
+) -> Calc<Value> {
     if a.imaginary != 0. || b.imaginary != 0. || !a.compatible(b) {
         return Err(
             "root: границы интервала должны быть действительными величинами одной размерности"
@@ -1274,17 +1320,18 @@ fn solve_root_bracket(function: &Function, a: Value, b: Value, ctx: &Context<'_>
     }
     let mut left = a.number;
     let mut right = b.number;
-    let mut fl = call_unary(function, a, ctx)?;
-    let fr = call_unary(function, b, ctx)?;
+    let mut fl = evaluate(a)?;
+    let fr = evaluate(b)?;
     if fl.imaginary != 0. || fr.imaginary != 0. || !fl.compatible(fr) {
         return Err(
             "root: функция на границах должна быть действительной одной размерности".into(),
         );
     }
-    if fl.number.abs() <= 1e-12 {
+    let residual_tolerance = if tolerance.is_some() { 0. } else { 1e-12 };
+    if fl.number.abs() <= residual_tolerance {
         return Ok(a);
     }
-    if fr.number.abs() <= 1e-12 {
+    if fr.number.abs() <= residual_tolerance {
         return Ok(b);
     }
     if fl.number.signum() == fr.number.signum() {
@@ -1292,13 +1339,18 @@ fn solve_root_bracket(function: &Function, a: Value, b: Value, ctx: &Context<'_>
     }
     for _ in 0..100 {
         ctx.spend(2)?;
-        let mid = 0.5 * (left + right);
-        let fm = call_unary(function, a.with_number(mid)?, ctx)?;
-        if fm.imaginary != 0. {
-            return Err("root: функция вернула комплексное значение".into());
+        let mid = left.midpoint(right);
+        let fm = evaluate(a.with_number(mid)?)?;
+        if fm.imaginary != 0. || !fm.compatible(fl) {
+            return Err(
+                "root: функция должна возвращать действительные величины одной размерности".into(),
+            );
         }
-        if fm.number.abs() <= 1e-12
-            || (right - left).abs() <= 1e-12 * (1. + left.abs() + right.abs())
+        let max_width = tolerance.unwrap_or_else(|| 1e-12 * (1. + left.abs() + right.abs()));
+        if fm.number.abs() <= residual_tolerance
+            || (right - left).abs() <= max_width
+            || mid == left
+            || mid == right
         {
             return a.with_number(mid);
         }
@@ -1309,7 +1361,10 @@ fn solve_root_bracket(function: &Function, a: Value, b: Value, ctx: &Context<'_>
             right = mid;
         }
     }
-    a.with_number(0.5 * (left + right))
+    if tolerance.is_some() {
+        return Err("root: заданный допуск не достигнут за 100 итераций".into());
+    }
+    a.with_number(left.midpoint(right))
 }
 
 fn solve_polyroots(matrix: &Matrix) -> Calc<Datum> {
@@ -2718,7 +2773,7 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             Ok(solve_root_guess(f, *guess, ctx)?.into())
         }
         ("root", [Datum::Function(f), Datum::Scalar(a), Datum::Scalar(b)]) => {
-            Ok(solve_root_bracket(f, *a, *b, ctx)?.into())
+            Ok(solve_root_bracket(*a, *b, None, ctx, |x| call_unary(f, x, ctx))?.into())
         }
         ("polyroots", [Datum::Matrix(v)]) => solve_polyroots(v),
         ("nsolve" | "find", [Datum::Function(f), guess]) => {
