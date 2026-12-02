@@ -1,5 +1,8 @@
-use super::{RichText, RunFormat, TextAlignment, TextFormat, TextScript};
+use super::{
+    RichText, RunFormat, TextAlignment, TextFont, TextFormat, TextScript, TextStyle, WebLink,
+};
 use crate::value::Calc;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -26,6 +29,11 @@ struct Group {
     fallback_count: usize,
     hidden: bool,
     invisible_text: bool,
+    destination: Destination,
+    heading: TextStyle,
+    font: Option<i32>,
+    field: Option<usize>,
+    link: Option<usize>,
 }
 
 impl Default for Group {
@@ -36,8 +44,37 @@ impl Default for Group {
             fallback_count: 1,
             hidden: false,
             invisible_text: false,
+            destination: Destination::Body,
+            heading: TextStyle::Normal,
+            font: None,
+            field: None,
+            link: None,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Body,
+    FontTable,
+    FieldInstruction,
+}
+
+fn web_field(instruction: &str) -> Option<WebLink> {
+    let (command, argument) = instruction.trim().split_once(char::is_whitespace)?;
+    if !command.eq_ignore_ascii_case("HYPERLINK") {
+        return None;
+    }
+    let argument = argument.trim();
+    let address = if let Some(quoted) = argument.strip_prefix('"') {
+        quoted.strip_suffix('"')?
+    } else {
+        argument
+    };
+    if address.contains('"') {
+        return None;
+    }
+    WebLink::parse(address)
 }
 
 enum Token<'a> {
@@ -130,6 +167,11 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
     let mut rich = RichText::plain("", group.format);
     let mut fallback: usize = 0;
     let mut high_surrogate = None;
+    let mut fonts = HashMap::new();
+    let mut font_name = String::new();
+    let mut default_font = None;
+    let mut fields = Vec::<Option<WebLink>>::new();
+    let mut instruction = String::new();
     while !input.is_empty() {
         let current = token(&mut input)?;
         let unit = match current {
@@ -142,7 +184,15 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
                 continue;
             }
             Token::Close => {
-                group = stack.pop().ok_or(INVALID)?;
+                let parent = stack.pop().ok_or(INVALID)?;
+                if group.destination == Destination::FieldInstruction
+                    && parent.destination != Destination::FieldInstruction
+                {
+                    if let Some(index) = group.field {
+                        fields[index] = web_field(&instruction);
+                    }
+                }
+                group = parent;
                 fallback = 0;
                 if stack.is_empty() {
                     break;
@@ -163,12 +213,59 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
                 fallback -= 1;
                 continue;
             }
+            Token::Symbol(b'*') if input.starts_with(b"\\fldinst") && group.field.is_some() => {
+                continue;
+            }
+            Token::Word(b"fonttbl", _) => {
+                group.destination = Destination::FontTable;
+                continue;
+            }
+            Token::Word(b"fldinst", _) if group.field.is_some() => {
+                group.destination = Destination::FieldInstruction;
+                instruction.clear();
+                continue;
+            }
+            current if group.destination != Destination::Body => {
+                match (group.destination, current) {
+                    (Destination::FontTable, Token::Word(b"f", number)) => {
+                        group.font = number;
+                        font_name.clear();
+                    }
+                    (Destination::FontTable, Token::Byte(b';')) => {
+                        if let (Some(index), Some(font)) =
+                            (group.font, TextFont::from_name(font_name.trim()))
+                        {
+                            fonts.insert(index, font);
+                        }
+                        font_name.clear();
+                    }
+                    (Destination::FontTable, Token::Byte(byte))
+                        if byte.is_ascii() && font_name.len() < 128 =>
+                    {
+                        font_name.push(char::from(byte));
+                    }
+                    (Destination::FieldInstruction, Token::Byte(byte))
+                        if byte.is_ascii() && instruction.len() < 4096 =>
+                    {
+                        instruction.push(char::from(byte));
+                    }
+                    (Destination::FieldInstruction, Token::Word(..) | Token::Symbol(_)) => {
+                        // A field switch or other unsupported control makes the instruction ineligible.
+                        instruction.push('\0');
+                    }
+                    (Destination::FieldInstruction, Token::Byte(_)) => {
+                        instruction.push('\0');
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             Token::Symbol(b'*')
             | Token::Word(
-                b"fonttbl" | b"colortbl" | b"stylesheet" | b"info" | b"filetbl" | b"pict"
-                | b"object" | b"objdata" | b"fldinst" | b"listtable" | b"listoverridetable"
-                | b"header" | b"headerl" | b"headerr" | b"headerf" | b"footer" | b"footerl"
-                | b"footerr" | b"footerf" | b"footnote" | b"annotation" | b"pntext" | b"listtext"
+                b"colortbl" | b"stylesheet" | b"info" | b"filetbl" | b"pict" | b"object"
+                | b"objdata" | b"fldinst" | b"listtable" | b"listoverridetable" | b"header"
+                | b"headerl" | b"headerr" | b"headerf" | b"footer" | b"footerl" | b"footerr"
+                | b"footerf" | b"footnote" | b"annotation" | b"pntext" | b"listtext"
                 | b"nonshppict" | b"shppict" | b"shp" | b"shptxt" | b"datastore",
                 _,
             ) => {
@@ -207,6 +304,24 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
                     b"mac" => group.code_page = 10000,
                     b"pc" => group.code_page = 437,
                     b"pca" => group.code_page = 850,
+                    b"deff" => default_font = number,
+                    b"f" => group.font = number,
+                    b"field" => {
+                        group.field = Some(fields.len());
+                        group.link = None;
+                        fields.push(None);
+                    }
+                    b"fldrslt" => group.link = group.field,
+                    b"outlinelevel" => {
+                        group.heading = match number {
+                            Some(0) => TextStyle::Heading1,
+                            Some(1) => TextStyle::Heading2,
+                            _ => TextStyle::Normal,
+                        };
+                        if !group.invisible_text {
+                            rich.paragraphs.last_mut().unwrap().style = group.heading;
+                        }
+                    }
                     b"b" => group.format.bold = number != Some(0),
                     b"i" => group.format.italic = number != Some(0),
                     b"ul" => group.format.underline = number != Some(0),
@@ -222,6 +337,12 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
                         }
                     }
                     b"ql" | b"qc" | b"qr" | b"qj" | b"pard" => {
+                        if word == b"pard" {
+                            group.heading = TextStyle::Normal;
+                            if !group.invisible_text {
+                                rich.paragraphs.last_mut().unwrap().style = group.heading;
+                            }
+                        }
                         group.format.alignment = match word {
                             b"qc" => TextAlignment::Center,
                             b"qr" => TextAlignment::Right,
@@ -233,6 +354,7 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
                     }
                     b"plain" => {
                         group.invisible_text = false;
+                        group.font = None;
                         group.format = TextFormat {
                             alignment: group.format.alignment,
                             ..TextFormat::for_heading(0)
@@ -270,14 +392,22 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
         rich.push(
             character.encode_utf8(&mut [0; 4]),
             &RunFormat {
-                text: group.format,
-                link: None,
+                text: TextFormat {
+                    font: group
+                        .font
+                        .or(default_font)
+                        .and_then(|id| fonts.get(&id).copied())
+                        .unwrap_or(TextFont::Arial),
+                    ..group.format
+                },
+                link: group.link.and_then(|index| fields[index].clone()),
             },
         );
         if character == '\n' {
             rich.paragraphs.push(super::ParagraphFormat {
                 alignment: group.format.alignment,
-                ..rich.paragraphs[0]
+                style: group.heading,
+                list: super::ParagraphList::None,
             });
         }
     }
@@ -293,6 +423,70 @@ fn parse(mut input: &[u8]) -> Result<RichText, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_rtf_heading_font_and_link_in_separate_runs() {
+        let rich = parse(br#"{\rtf1\deff2{\fonttbl{\f2 Calibri;}{\f7 Missing;}}
+            {\pard\outlinelevel0 {\field{\*\fldinst HYPERLINK "https://example.com/"}{\fldrslt A{\f7 B}}}\par}
+            {\pard\outlinelevel1 C\par}
+            {\pard D\par}}"#).unwrap();
+        let pos = |c| rich.body.find(c).unwrap();
+        assert_eq!(
+            rich.paragraph_format_at(pos('A')).style,
+            TextStyle::Heading1
+        );
+        assert_eq!(
+            rich.paragraph_format_at(pos('C')).style,
+            TextStyle::Heading2
+        );
+        assert_eq!(rich.paragraph_format_at(pos('D')).style, TextStyle::Normal);
+        assert_eq!(rich.format_at(pos('A')).font, TextFont::Calibri);
+        assert_eq!(rich.format_at(pos('B')).font, TextFont::Arial);
+        assert_eq!(rich.format_at(pos('C')).font, TextFont::Calibri);
+        assert_eq!(
+            rich.link_at(pos('A')).unwrap().as_str(),
+            "https://example.com/"
+        );
+        assert_eq!(rich.link_at(pos('A')), rich.link_at(pos('B')));
+        assert!(rich.link_at(pos('C')).is_none());
+        assert!(web_field("HYPERLINK relative").is_none());
+    }
+
+    #[test]
+    fn imports_rtf_report_navigation_into_xmcd() {
+        use crate::editing::{insert_region, replace_rich_text_region, NewRegion, PageSettings};
+        use crate::report::render_rtf_report;
+        use crate::sheet::Sheet;
+
+        let (xml, id) = insert_region(crate::BLANK, 20., 25., NewRegion::Text("Start")).unwrap();
+        let mut original =
+            RichText::with_style("Web link", TextStyle::Heading2, TextFormat::for_heading(2));
+        original.apply(4..8, |format| format.font = TextFont::Consolas);
+        original.set_link(0..8, WebLink::parse("https://example.com/"));
+        let xml = replace_rich_text_region(&xml, &id, &original, TextStyle::Heading2).unwrap();
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let rtf = render_rtf_report(
+            "Round trip",
+            &sheet,
+            &HashMap::new(),
+            &PageSettings::default(),
+            None,
+            None,
+        );
+        let imported = parse(rtf.as_bytes()).unwrap();
+        let start = imported.body.find("Web link").unwrap();
+        let xml = replace_rich_text_region(&xml, &id, &imported, TextStyle::Normal).unwrap();
+        let copy = crate::editing::export_xml(&xml, true).unwrap();
+        let reopened = Sheet::import(&copy).unwrap();
+        let text = reopened.regions[0].visual.rich_text.as_ref().unwrap();
+        assert_eq!(text.paragraph_format_at(start).style, TextStyle::Heading2);
+        assert_eq!(text.format_at(start + 4).font, TextFont::Consolas);
+        assert_eq!(
+            text.link_at(start + 4).unwrap().as_str(),
+            "https://example.com/"
+        );
+    }
 
     #[test]
     fn rejects_bad_headers_truncated_groups_and_binary() {
