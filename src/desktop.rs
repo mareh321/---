@@ -4590,7 +4590,7 @@ impl Workbench {
 
     fn import_csv_from_picker(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Таблица CSV", &["csv", "txt", "tsv"])
+            .add_filter("Таблица CSV, TSV или PRN", &["csv", "txt", "tsv", "prn"])
             .pick_file()
         else {
             return;
@@ -4709,7 +4709,7 @@ impl Workbench {
             ui.horizontal(|ui| {
                 ui.heading("Таблица данных");
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Загрузить CSV…").clicked() {
+                    if ui.button("Загрузить таблицу…").clicked() {
                         load_csv = true;
                     }
                 });
@@ -4791,7 +4791,7 @@ impl Workbench {
         });
         if load_csv {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Таблица CSV", &["csv", "txt", "tsv"])
+                .add_filter("Таблица CSV, TSV или PRN", &["csv", "txt", "tsv", "prn"])
                 .pick_file()
             {
                 match data_io::read_csv_file(&path) {
@@ -5556,7 +5556,7 @@ impl Workbench {
             ("Формула", InsertCommand::Formula),
             ("Текстовый регион", InsertCommand::Text),
             ("Таблица данных…", InsertCommand::Tool(ToolAction::Table)),
-            ("Ввод из файла CSV…", InsertCommand::Csv),
+            ("Ввод таблицы из файла…", InsertCommand::Csv),
             ("Подключить лист XMCD…", InsertCommand::Reference),
             ("Сворачиваемая область…", InsertCommand::Area),
             ("Разрыв страницы", InsertCommand::PageBreak),
@@ -5689,7 +5689,7 @@ impl Workbench {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Импорт таблицы CSV…").clicked() {
+                        if ui.button("Импорт таблицы…").clicked() {
                             self.import_csv_from_picker();
                             ui.close();
                         }

@@ -53,26 +53,8 @@ fn decode_xml(reader: impl Read) -> Calc<String> {
     if bytes.len() as u64 > LIMIT {
         return Err("размер XMCD превышает 32 МиБ".into());
     }
-    if let Some(xml) = bytes
-        .strip_prefix(&[0xff, 0xfe])
-        .or_else(|| bytes.strip_prefix(&[0xfe, 0xff]))
-    {
-        let little_endian = bytes[0] == 0xff;
-        let words = xml.chunks_exact(2);
-        if !words.remainder().is_empty() {
-            return Err("неполный символ UTF-16".into());
-        }
-        let words: Vec<_> = words
-            .map(|pair| {
-                let pair = [pair[0], pair[1]];
-                if little_endian {
-                    u16::from_le_bytes(pair)
-                } else {
-                    u16::from_be_bytes(pair)
-                }
-            })
-            .collect();
-        return String::from_utf16(&words).map_err(|error| error.to_string());
+    if let Some(text) = decode_utf16_bom(&bytes) {
+        return text;
     }
     let start = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         3
@@ -81,6 +63,28 @@ fn decode_xml(reader: impl Read) -> Calc<String> {
     };
     String::from_utf8(bytes.split_off(start))
         .map_err(|_| "ожидается XMCD в кодировке UTF-8 или UTF-16 с BOM".into())
+}
+
+pub(crate) fn decode_utf16_bom(bytes: &[u8]) -> Option<Calc<String>> {
+    let payload = bytes
+        .strip_prefix(&[0xff, 0xfe])
+        .or_else(|| bytes.strip_prefix(&[0xfe, 0xff]))?;
+    let little_endian = bytes[0] == 0xff;
+    let words = payload.chunks_exact(2);
+    if !words.remainder().is_empty() {
+        return Some(Err("неполный символ UTF-16".into()));
+    }
+    let words: Vec<_> = words
+        .map(|pair| {
+            let pair = [pair[0], pair[1]];
+            if little_endian {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            }
+        })
+        .collect();
+    Some(String::from_utf16(&words).map_err(|error| error.to_string()))
 }
 
 pub fn number(token: &str) -> Calc<f64> {

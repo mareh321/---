@@ -1483,10 +1483,10 @@ fn tools_schema() -> Json {
         ),
         tool_def(
             "import_csv",
-            "Импортировать числовую таблицу CSV (из файла или строки) как матрицу на текущий лист.",
+            "Импортировать числовую таблицу CSV или TSV из строки, либо CSV, TSV или PRN из файла, как матрицу на текущий лист.",
             vec![
                 ("name", prop("string", "Имя переменной матрицы (например Data)")),
-                ("path", prop("string", "Путь к CSV-файлу")),
+                ("path", prop("string", "Путь к файлу CSV, TSV или PRN")),
                 ("csv_text", prop("string", "Содержимое CSV строкой (если не задан path)")),
                 ("left", prop("number", "Координата X")),
                 ("top", prop("number", "Координата Y")),

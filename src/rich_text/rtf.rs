@@ -145,11 +145,10 @@ fn token<'a>(input: &mut &'a [u8]) -> Result<Token<'a>, &'static str> {
 }
 
 fn ansi(byte: u8, code_page: i32) -> Result<char, &'static str> {
-    const CYRILLIC: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—�™љ›њќћџ ЎўЈ¤Ґ¦§Ё©Є«¬­®Ї°±Ііґµ¶·ё№є»јЅѕїАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюя";
     const WESTERN: &str = "€�‚ƒ„…†‡ˆ‰Š‹Œ�Ž��‘’“”•–—˜™š›œ�žŸ";
     let decoded = match (byte, code_page) {
         (0..=127, _) | (160..=255, 1252) => Some(char::from(byte)),
-        (128..=255, 1251) => CYRILLIC.chars().nth(usize::from(byte - 128)),
+        (128..=255, 1251) => crate::data_io::windows_1251(byte),
         (128..=159, 1252) => WESTERN.chars().nth(usize::from(byte - 128)),
         _ => return Err("Для 8-битного текста RTF поддерживаются Windows-1251 и Windows-1252"),
     };

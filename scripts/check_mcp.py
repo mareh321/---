@@ -87,6 +87,19 @@ def check(binary, directory, include_pdf):
             assert tool("import_csv", name="M", csv_text="1,2\n3,4")["rows"] == 2
             table = next(r for r in tool("list_regions")["regions"] if r["label"] == "M")
             assert "1,2" in tool("export_csv", region_id=table["region_id"])["csv"]
+            (directory / "matrix.prn").write_text("1.25   -2e1\n3.5\t4\n", encoding="utf-8")
+            imported = tool("import_csv", name="PRNData", path="matrix.prn")
+            prn_id = imported["region"]["region_id"]
+            assert (imported["rows"], imported["cols"]) == (2, 2)
+            assert tool("export_csv", region_id=prn_id)["csv"].splitlines() == ["1.25,-20", "3.5,4"]
+            quoted = '"Ось, мм";"Канал\nдва"\n"1,5";2\n3;4\n'
+            for name, encoding in (("EncodedCyrillic", "cp1251"), ("EncodedWide", "utf-16")):
+                filename = name + ".csv"
+                (directory / filename).write_bytes(quoted.encode(encoding))
+                imported = tool("import_csv", name=name, path=filename)
+                assert imported["headers"] == ["Ось, мм", "Канал\nдва"]
+                assert (imported["rows"], imported["cols"]) == (2, 2)
+            assert tool("eval_expr", expression="PRNData[1, 0] =", use_current_sheet=True)["value"] == "3.5"
             assert tool("verify_snapshots")["failed"] == 0
             tool("export_report", path="report.html")
             assert "<html" in (directory / "report.html").read_text(encoding="utf-8")
@@ -103,6 +116,7 @@ def check(binary, directory, include_pdf):
             tool("export_xmcd", path=path.name, overwrite=True)
             assert tool("open_sheet", path=path.name)["summary"]["errors"] == 0
             assert tool("get_region", index=6)["value"] == "1200 kPa"
+            assert tool("export_csv", region_id=prn_id)["csv"].splitlines() == ["1.25,-20", "3.5,4"]
             tool("set_input", index=2, value=80)
             external = path.read_bytes() + b"\n"
             path.write_bytes(external)
