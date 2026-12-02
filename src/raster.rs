@@ -7,13 +7,33 @@ fn jpeg_reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
     if !bytes.starts_with(b"\xff\xd8") {
         return None;
     }
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
+    Some(bounded_reader(bytes, ImageFormat::Jpeg))
+}
+
+fn bounded_reader(bytes: &[u8], format: ImageFormat) -> ImageReader<Cursor<&[u8]>> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    Some(reader)
+    reader
+}
+
+pub fn decode_png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let image = bounded_reader(bytes, ImageFormat::Png)
+        .decode()
+        .ok()?
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    Some((width as usize, height as usize, image.into_raw()))
+}
+
+pub fn fit_image_size((width, height): (u32, u32), bounds: (f32, f32)) -> (f32, f32) {
+    let width = width.max(1) as f32;
+    let height = height.max(1) as f32;
+    let scale = (bounds.0 / width).min(bounds.1 / height).max(0.);
+    (width * scale, height * scale)
 }
 
 pub fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {

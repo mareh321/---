@@ -3073,9 +3073,15 @@ pub fn insert_region(
                     format!("<pointReleaseData xmlns=\"{WS}\">{data}</pointReleaseData>\n  "),
                 ));
             }
-            let w = (img.width as usize).clamp(80, 520);
-            let h = (img.height as usize).clamp(60, 420);
-            ("<image/>".into(), w, h)
+            let width = img.width.max(1) as f32;
+            let height = img.height.max(1) as f32;
+            let target = (width.max(80.).min(520.), height.max(60.).min(420.));
+            let (w, h) = crate::raster::fit_image_size((img.width, img.height), target);
+            (
+                "<image/>".into(),
+                w.round().max(1.) as usize,
+                h.round().max(1.) as usize,
+            )
         }
     };
     let align = top + 10.;

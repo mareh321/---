@@ -947,9 +947,13 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
                 continue;
             }
             if let Some(img) = images.get(&idx) {
+                let (width, _) = crate::raster::fit_image_size(
+                    (img.width, img.height),
+                    (region.visual.width, region.visual.height),
+                );
                 let _ = write!(
                     html,
-                    "<div class=\"chart-wrap\"><img src=\"data:{};base64,{}\" alt=\"{}\" style=\"max-width:100%;height:auto;border:1px solid #dae4e8;border-radius:5px;\"/></div>",
+                    "<div class=\"chart-wrap\"><img src=\"data:{};base64,{}\" alt=\"{}\" style=\"width:{width:.2}px;max-width:100%;height:auto;border:1px solid #dae4e8;border-radius:5px;\"/></div>",
                     escape_html(&img.mime),
                     img.data_base64,
                     escape_html(&img.name)

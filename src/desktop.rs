@@ -3506,7 +3506,7 @@ impl Workbench {
         ctx: &egui::Context,
         region_id: &str,
         spec: &editing::ImageSpec,
-    ) -> Option<egui::TextureId> {
+    ) -> Option<(egui::TextureId, [usize; 2])> {
         if !self.textures.contains_key(region_id) {
             let handle = editing::decode_base64(&spec.data_base64)
                 .and_then(|bytes| decode_image_rgba(&bytes))
@@ -3523,7 +3523,7 @@ impl Workbench {
         self.textures
             .get(region_id)
             .and_then(|opt| opt.as_ref())
-            .map(egui::TextureHandle::id)
+            .map(|texture| (texture.id(), texture.size()))
     }
 
     fn open_animation(&mut self, input_index: usize) {
@@ -8114,7 +8114,9 @@ impl Workbench {
                     StrokeKind::Inside,
                 );
                 let rid = self.document.sheet.regions[index].source_id.clone();
-                if let Some(tex_id) = self.ensure_image_texture(ui.ctx(), &rid, &img_spec) {
+                if let Some((tex_id, [pixel_width, pixel_height])) =
+                    self.ensure_image_texture(ui.ctx(), &rid, &img_spec)
+                {
                     let original_size =
                         original.size() == vec2(img_spec.width as f32, img_spec.height as f32);
                     let margin = if original_size {
@@ -8122,9 +8124,14 @@ impl Workbench {
                     } else {
                         3_f32.min(rect.width().min(rect.height()) / 4.)
                     };
+                    let bounds = rect.shrink(margin);
+                    let (width, height) = list_rs::raster::fit_image_size(
+                        (pixel_width as u32, pixel_height as u32),
+                        (bounds.width(), bounds.height()),
+                    );
                     ui.painter().image(
                         tex_id,
-                        rect.shrink(margin),
+                        Rect::from_center_size(bounds.center(), vec2(width, height)),
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                         Color32::WHITE,
                     );
@@ -9109,120 +9116,12 @@ fn detect_image_meta(bytes: &[u8], path: &Path) -> (String, u32, u32) {
 
 fn decode_image_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        return decode_png_rgba(bytes);
+        return list_rs::raster::decode_png_rgba(bytes);
     }
     if bytes.starts_with(b"BM") {
         return list_rs::raster::decode_bmp_rgba(bytes);
     }
     list_rs::raster::decode_jpeg_rgba(bytes)
-}
-
-fn decode_png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
-    use std::io::Read;
-    let mut pos = 8usize;
-    let mut width = 0usize;
-    let mut height = 0usize;
-    let mut bit_depth = 0u8;
-    let mut color_type = 0u8;
-    let mut interlace = 0u8;
-    let mut idat = Vec::new();
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let kind = &bytes[pos + 4..pos + 8];
-        let data_start = pos + 8;
-        let data_end = data_start.checked_add(len)?;
-        if data_end + 4 > bytes.len() {
-            break;
-        }
-        let chunk = &bytes[data_start..data_end];
-        match kind {
-            b"IHDR" if chunk.len() >= 13 => {
-                width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-                height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
-                bit_depth = chunk[8];
-                color_type = chunk[9];
-                interlace = chunk[12];
-            }
-            b"IDAT" => idat.extend_from_slice(chunk),
-            b"IEND" => break,
-            _ => {}
-        }
-        pos = data_end + 4;
-    }
-    if width == 0
-        || height == 0
-        || width > 4096
-        || height > 4096
-        || bit_depth != 8
-        || interlace != 0
-    {
-        return None;
-    }
-    let bpp: usize = match color_type {
-        0 => 1, // Grayscale
-        2 => 3, // RGB
-        4 => 2, // Grayscale + Alpha
-        6 => 4, // RGBA
-        _ => return None,
-    };
-    let stride = width * bpp;
-    let expected = (stride + 1) * height;
-    let mut raw = Vec::with_capacity(expected);
-    flate2::read::ZlibDecoder::new(idat.as_slice())
-        .take((expected + 1024) as u64)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() < expected {
-        return None;
-    }
-    let paeth = |a: u8, b: u8, c: u8| -> u8 {
-        let (a, b, c) = (i32::from(a), i32::from(b), i32::from(c));
-        let p = a + b - c;
-        let pa = (p - a).abs();
-        let pb = (p - b).abs();
-        let pc = (p - c).abs();
-        if pa <= pb && pa <= pc {
-            a as u8
-        } else if pb <= pc {
-            b as u8
-        } else {
-            c as u8
-        }
-    };
-    let mut prev = vec![0u8; stride];
-    let mut cur = vec![0u8; stride];
-    let mut rgba = Vec::with_capacity(width * height * 4);
-    for y in 0..height {
-        let row_in = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
-        let filter = row_in[0];
-        for i in 0..stride {
-            let x = row_in[i + 1];
-            let a = if i >= bpp { cur[i - bpp] } else { 0 };
-            let b = prev[i];
-            let c = if i >= bpp { prev[i - bpp] } else { 0 };
-            cur[i] = match filter {
-                0 => x,
-                1 => x.wrapping_add(a),
-                2 => x.wrapping_add(b),
-                3 => x.wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
-                4 => x.wrapping_add(paeth(a, b, c)),
-                _ => return None,
-            };
-        }
-        for x in 0..width {
-            let p = x * bpp;
-            match color_type {
-                0 => rgba.extend_from_slice(&[cur[p], cur[p], cur[p], 255]),
-                2 => rgba.extend_from_slice(&[cur[p], cur[p + 1], cur[p + 2], 255]),
-                4 => rgba.extend_from_slice(&[cur[p], cur[p], cur[p], cur[p + 1]]),
-                6 => rgba.extend_from_slice(&[cur[p], cur[p + 1], cur[p + 2], cur[p + 3]]),
-                _ => unreachable!(),
-            }
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    Some((width, height, rgba))
 }
 
 fn clipboard_image_spec(data: arboard::ImageData<'_>) -> Calc<editing::ImageSpec> {
@@ -10036,6 +9935,47 @@ mod tests {
         assert!(report.contains(r"\u1042?\u1099?\u1095?"));
         assert!(report.contains("MissingData"));
         assert!(!report.contains(r"\pngblip"));
+    }
+
+    #[test]
+    fn raster_layout_transparent_palette_png_preserves_pixels_and_report_size() {
+        let data = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAQMAAADO7O3JAAAABlBMVEXwChQUHsh/7wZOAAAAAnRSTlMAgJsrThgAAAAKSURBVHicY3AAAABCAEEpN/TvAAAAAElFTkSuQmCC";
+        let bytes = editing::decode_base64(data).unwrap();
+        let pixels = decode_image_rgba(&bytes).unwrap();
+        assert_eq!(pixels, (2, 1, vec![240, 10, 20, 0, 20, 30, 200, 128]));
+        assert!(decode_image_rgba(&bytes[..54]).is_none());
+
+        let spec = editing::ImageSpec {
+            name: "Palette".into(),
+            mime: "image/png".into(),
+            width: 2,
+            height: 1,
+            data_base64: data.into(),
+        };
+        let mut doc = Worksheet::blank().unwrap();
+        let index = doc
+            .insert(Pos2::new(25., 35.), editing::NewRegion::Image(&spec))
+            .unwrap();
+        let region = &doc.sheet.regions[index];
+        assert_eq!((region.visual.width, region.visual.height), (80., 40.));
+        let xml = editing::resize_region(&doc.xml, &region.source_id, 200., 160.).unwrap();
+        doc = Worksheet::load(&xml, "Palette copy".into(), None).unwrap();
+        let saved = doc.export().unwrap();
+        doc = Worksheet::load(&saved, "Palette reopened".into(), None).unwrap();
+        assert_eq!(doc.images[&index], spec);
+        let html = doc.build_report_range(None, false);
+        assert!(html.contains(data));
+        assert!(html.contains("width:200.00px;max-width:100%;height:auto"));
+        let rtf = doc.build_report_range(None, true);
+        assert!(rtf.contains(r"\pngblip\picw2\pich1\picwgoal3000\pichgoal1500"));
+    }
+
+    #[test]
+    fn raster_layout_fit_preserves_wide_and_tall_proportions() {
+        use list_rs::raster::fit_image_size;
+        assert_eq!(fit_image_size((400, 100), (160., 160.)), (160., 40.));
+        assert_eq!(fit_image_size((100, 400), (160., 160.)), (40., 160.));
+        assert_eq!(fit_image_size((100, 400), (200., 800.)), (200., 800.));
     }
 
     #[test]
@@ -11338,7 +11278,7 @@ mod tests {
         let image = &reopened.images[&2];
         assert_eq!((image.width, image.height), (2, 1));
         let png = editing::decode_base64(&image.data_base64).unwrap();
-        assert_eq!(decode_png_rgba(&png), Some((2, 1, pixels)));
+        assert_eq!(list_rs::raster::decode_png_rgba(&png), Some((2, 1, pixels)));
     }
 
     #[test]

@@ -74,7 +74,12 @@ pub fn render_rtf_report_with_charts(
         for &index in &page.region_indices {
             let region = &sheet.regions[index];
             if let Some(image) = images.get(&index) {
-                if !picture(&mut rtf, image, content_width, content_height) {
+                if !picture(
+                    &mut rtf,
+                    image,
+                    (content_width, content_height),
+                    Some((region.visual.width, region.visual.height)),
+                ) {
                     paragraph(&mut rtf, &format!("Изображение · {}", image.name), r"\i");
                 }
             } else if region.visual.graphical {
@@ -233,7 +238,12 @@ fn escape(rtf: &mut String, text: &str) {
     }
 }
 
-fn picture(rtf: &mut String, image: &ImageSpec, content_width: f32, content_height: f32) -> bool {
+fn picture(
+    rtf: &mut String,
+    image: &ImageSpec,
+    content: (f32, f32),
+    region_size: Option<(f32, f32)>,
+) -> bool {
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
     let Some(mut bytes) = decode_base64(&image.data_base64) else {
         return false;
@@ -264,13 +274,17 @@ fn picture(rtf: &mut String, image: &ImageSpec, content_width: f32, content_heig
         }
         _ => return false,
     };
+    let points_per_pixel = region_size.map_or(0.75, |bounds| {
+        let (fitted_width, _) = crate::raster::fit_image_size((width, height), bounds);
+        0.75 * fitted_width / width as f32
+    });
     append_picture(
         rtf,
         kind,
         &bytes,
         (width, height),
-        (content_width, content_height),
-        0.75,
+        content,
+        points_per_pixel,
     );
     true
 }
@@ -358,7 +372,7 @@ mod tests {
             data_base64: encode_base64(&bmp),
         };
         let mut rtf = String::new();
-        assert!(picture(&mut rtf, &image, 400., 600.));
+        assert!(picture(&mut rtf, &image, (400., 600.), None));
         let (_, payload) = rtf
             .split_once(r"\pngblip\picw1\pich2\picwgoal15\pichgoal30 ")
             .unwrap();
@@ -373,6 +387,6 @@ mod tests {
         assert_eq!(decoded.dimensions(), (1, 2));
         assert_eq!(decoded.into_raw(), vec![240, 20, 10, 128, 20, 30, 200, 255]);
         image.data_base64 = encode_base64(&bmp[..58]);
-        assert!(!picture(&mut String::new(), &image, 400., 600.));
+        assert!(!picture(&mut String::new(), &image, (400., 600.), None));
     }
 }
