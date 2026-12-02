@@ -168,6 +168,21 @@ fn page_fields(template: &str, title: &str, number: usize, total: usize) -> Stri
     rendered
 }
 
+fn report_anchors(
+    sheet: &Sheet,
+    indices: impl IntoIterator<Item = usize>,
+) -> HashMap<&str, Option<usize>> {
+    let mut anchors = HashMap::new();
+    for idx in indices {
+        let id = sheet.regions[idx].source_id.as_str();
+        anchors
+            .entry(id)
+            .and_modify(|index| *index = None)
+            .or_insert(Some(idx));
+    }
+    anchors
+}
+
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -817,14 +832,12 @@ pub fn render_html_report_range(
     let print_width = paper_width - paper.left - paper.right;
     // Leave room for Chromium's rounding of the selected paper size.
     let print_height = paper_height - paper.top - paper.bottom - 0.6;
-    let mut anchors = HashMap::new();
-    for &idx in pages.iter().flat_map(|page| &page.region_indices) {
-        let id = sheet.regions[idx].source_id.as_str();
-        anchors
-            .entry(id)
-            .and_modify(|index| *index = None)
-            .or_insert(Some(idx));
-    }
+    let anchors = report_anchors(
+        sheet,
+        pages
+            .iter()
+            .flat_map(|page| page.region_indices.iter().copied()),
+    );
     let mut html = String::with_capacity(8192);
     let _ = write!(
         html,

@@ -1,5 +1,6 @@
 use super::{
-    compute_pages, page_labels, render_chart_svg, render_plot3d_svg, ChartReport, Plot3dReport,
+    compute_pages, page_labels, render_chart_svg, render_plot3d_svg, report_anchors, ChartReport,
+    Plot3dReport,
 };
 use crate::editing::{
     decode_base64, ImageSpec, PageSettings, TextAlignment, TextFormat, TextScript,
@@ -40,6 +41,15 @@ pub fn render_rtf_report_with_charts(
 ) -> String {
     let svg_options = OnceCell::new();
     let pages = compute_pages(sheet, settings.pagination_height());
+    let selected_pages = pages
+        .iter()
+        .filter(|page| range.as_ref().is_none_or(|r| r.contains(&page.number)));
+    let anchors = report_anchors(
+        sheet,
+        selected_pages
+            .clone()
+            .flat_map(|page| page.region_indices.iter().copied()),
+    );
     let paper = settings.paper.unwrap_or_default();
     let (width, height) = paper.dimensions_mm();
     let (content_width, content_height) = paper.content_points();
@@ -61,11 +71,7 @@ pub fn render_rtf_report_with_charts(
         if paper.landscape { r"\landscape" } else { "" },
     );
     let total = pages.len();
-    for (position, page) in pages
-        .iter()
-        .filter(|page| range.as_ref().is_none_or(|r| r.contains(&page.number)))
-        .enumerate()
-    {
+    for (position, page) in selected_pages.enumerate() {
         if position > 0 {
             rtf.push_str("\\page\n");
         }
@@ -73,6 +79,28 @@ pub fn render_rtf_report_with_charts(
         paragraph(&mut rtf, &labels.header, r"\b\fs26");
         for &index in &page.region_indices {
             let region = &sheet.regions[index];
+            if anchors.get(region.source_id.as_str()) == Some(&Some(index)) {
+                let _ = write!(
+                    rtf,
+                    r"{{\*\bkmkstart region{index}}}{{\*\bkmkend region{index}}}"
+                );
+            }
+            if let Some(target) = anchors
+                .get(region.visual.properties.link.as_str())
+                .copied()
+                .flatten()
+            {
+                rtf.push_str(r"{\pard\sa100 ");
+                let _ = write!(
+                    rtf,
+                    r#"{{\field{{\*\fldinst HYPERLINK \\l "region{target}"}}{{\fldrslt "#
+                );
+                escape(
+                    &mut rtf,
+                    &format!("Перейти к региону #{}", region.visual.properties.link),
+                );
+                rtf.push_str("}}\\par}\n");
+            }
             if let Some(image) = images.get(&index) {
                 if !picture(
                     &mut rtf,
@@ -141,12 +169,11 @@ pub fn render_rtf_report_with_charts(
                 }
             } else if let Some(rich) = sheet.rendered_rich_text(index, precision) {
                 for part in rich.paragraphs() {
-                    let alignment = match part.format.alignment {
-                        TextAlignment::Left => r"\ql",
-                        TextAlignment::Center => r"\qc",
-                        TextAlignment::Right => r"\qr",
-                    };
-                    let _ = write!(rtf, r"{{\pard{alignment}\sa100 ");
+                    start_text_paragraph(
+                        &mut rtf,
+                        part.format.alignment,
+                        part.format.style.heading_level(),
+                    );
                     match part.format.list {
                         ParagraphList::None => {}
                         ParagraphList::Bulleted => rtf.push_str(r"\bullet\tab "),
@@ -154,8 +181,24 @@ pub fn render_rtf_report_with_charts(
                             let _ = write!(rtf, r"{}.\tab ", part.number);
                         }
                     }
+                    let mut active_link = None;
                     for run in part.runs {
+                        if active_link != run.link {
+                            if active_link.is_some() {
+                                rtf.push_str("}}");
+                            }
+                            if let Some(link) = run.link {
+                                rtf.push_str(r#"{\field{\*\fldinst HYPERLINK ""#);
+                                // Quotes delimit the field argument, even after RTF unescaping.
+                                escape(&mut rtf, &link.as_str().replace('"', "%22"));
+                                rtf.push_str(r#""}{\fldrslt "#);
+                            }
+                            active_link = run.link;
+                        }
                         styled_run(&mut rtf, run.text, run.format);
+                    }
+                    if active_link.is_some() {
+                        rtf.push_str("}}");
                     }
                     rtf.push_str("\\par}\n");
                 }
@@ -164,7 +207,7 @@ pub fn render_rtf_report_with_charts(
                     .visual
                     .text_format
                     .unwrap_or_else(|| TextFormat::for_heading(region.visual.heading));
-                rtf.push_str(r"{\pard\sa100 ");
+                start_text_paragraph(&mut rtf, format.alignment, region.visual.heading);
                 styled_run(&mut rtf, text, format);
                 rtf.push_str("\\par}\n");
             } else {
@@ -190,6 +233,20 @@ pub fn render_rtf_report_with_charts(
     }
     rtf.push('}');
     rtf
+}
+
+fn start_text_paragraph(rtf: &mut String, alignment: TextAlignment, heading: u8) {
+    let alignment = match alignment {
+        TextAlignment::Left => r"\ql",
+        TextAlignment::Center => r"\qc",
+        TextAlignment::Right => r"\qr",
+    };
+    let heading = match heading {
+        1 => r"\outlinelevel0\keepn",
+        2 => r"\outlinelevel1\keepn",
+        _ => "",
+    };
+    let _ = write!(rtf, r"{{\pard{alignment}\sa100{heading} ");
 }
 
 fn paragraph(rtf: &mut String, text: &str, controls: &str) {
@@ -350,6 +407,84 @@ fn append_picture(
 mod tests {
     use super::*;
     use crate::editing::encode_base64;
+
+    #[test]
+    fn rtf_navigation_preserves_heading_levels_and_grouped_web_links() {
+        use crate::editing::{insert_region, replace_rich_text_region, NewRegion, TextStyle};
+        use crate::rich_text::{RichText, WebLink};
+        let (xml, id) = insert_region(
+            crate::BLANK,
+            20.,
+            25.,
+            NewRegion::StyledText("Web link", TextStyle::Heading1),
+        )
+        .unwrap();
+        let mut rich =
+            RichText::with_style("Web link", TextStyle::Heading1, TextFormat::for_heading(1));
+        rich.set_link(0..8, WebLink::parse("https://example.com/a?q=a&b=c"));
+        rich.apply(4..8, |format| format.italic = true);
+        let xml = replace_rich_text_region(&xml, &id, &rich, TextStyle::Heading1).unwrap();
+        let (xml, _) = insert_region(
+            &xml,
+            20.,
+            80.,
+            NewRegion::StyledText("Details", TextStyle::Heading2),
+        )
+        .unwrap();
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let rtf = render_rtf_report(
+            "Report",
+            &sheet,
+            &HashMap::new(),
+            &PageSettings::default(),
+            None,
+            None,
+        );
+        assert!(rtf.contains(r"\outlinelevel0\keepn"));
+        assert!(rtf.contains(r"\outlinelevel1\keepn"));
+        assert_eq!(rtf.matches("HYPERLINK").count(), 1);
+        assert!(rtf.contains(r#"\fldinst HYPERLINK "https://example.com/a?q=a&b=c""#));
+        assert!(rtf.contains(r"\i link"));
+    }
+
+    #[test]
+    fn rtf_navigation_emits_internal_links_only_for_included_unique_targets() {
+        use crate::editing::{insert_region, set_region_properties, NewRegion};
+        let (xml, source) =
+            insert_region(crate::BLANK, 20., 25., NewRegion::Text("Start")).unwrap();
+        let (xml, _) = insert_region(&xml, 20., 85., NewRegion::PageBreak).unwrap();
+        let (xml, target) = insert_region(&xml, 20., 115., NewRegion::Text("Target")).unwrap();
+        let xml = set_region_properties(
+            &xml,
+            &source,
+            &crate::presentation::RegionProperties {
+                link: target.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let render = |xml: &str, range| {
+            let mut sheet = Sheet::import(xml).unwrap();
+            sheet.full();
+            render_rtf_report(
+                "Report",
+                &sheet,
+                &HashMap::new(),
+                &PageSettings::default(),
+                None,
+                range,
+            )
+        };
+        let full = render(&xml, None);
+        assert!(full.contains(r#"HYPERLINK \\l "region2""#));
+        assert!(full.contains(r"\bkmkstart region2"));
+        let partial = render(&xml, Some(1..=1));
+        assert!(!partial.contains("HYPERLINK"));
+        assert!(!partial.contains(r"\bkmkstart region2"));
+        let duplicates = xml.replacen("</regions>", &format!(r#"<region region-id="{target}" top="145"><text><p>Duplicate</p></text></region></regions>"#), 1);
+        assert!(!render(&duplicates, None).contains("HYPERLINK"));
+    }
 
     #[test]
     fn raster_compat_bmp_embeds_real_png_pixels_in_rtf() {
