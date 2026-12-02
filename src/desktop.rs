@@ -11498,6 +11498,70 @@ mod tests {
     }
 
     #[test]
+    fn native_region_result_format_survives_xmcd_and_supports_list_overrides() {
+        use editing::ResultDisplayEdit::{Format, ImaginaryUnit, RegionPrecision, TrailingZeros};
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for (i, formula) in [
+            "x := 12.3456",
+            "x =",
+            "x + 2*i =",
+            "x*10 =",
+            "[0.0009, 1 + 0.009*i] =",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            app.document
+                .insert(
+                    Pos2::new(25., 35. + 55. * i as f32),
+                    editing::NewRegion::Formula(formula),
+                )
+                .unwrap();
+        }
+        let xml = app.document.export().unwrap();
+        let mut formats = [
+            "",
+            r#"<resultFormat><decimal precision="2" show-trailing-zeros="true" radix="dec"/></resultFormat>"#,
+            r#"<resultFormat><general precision="4" imaginary-value="j" exponential-threshold="1" radix="dec"/></resultFormat>"#,
+            r#"<resultFormat><decimal precision="2" radix="hex"/></resultFormat>"#,
+            r#"<resultFormat><general zero-threshold="3" complex-threshold="2"/></resultFormat>"#,
+        ].into_iter();
+        let xml = xml
+            .split_inclusive("</math>")
+            .map(|part| {
+                if let Some(math) = part.strip_suffix("</math>") {
+                    format!("{math}{}</math>", formats.next().unwrap())
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect::<String>();
+        app.document = Worksheet::load(&xml, "Native formats".into(), None).unwrap();
+        app.document.sheet.full();
+        assert_eq!(app.document.sheet.display(1).unwrap(), "12.35");
+        assert_eq!(app.document.sheet.display(2).unwrap(), "1.23456e1 + 2j");
+        assert_eq!(app.document.sheet.display(3).unwrap(), "123.456");
+        assert_eq!(
+            app.document.sheet.details_with_precision(4, None).unwrap(),
+            "0\t1"
+        );
+        let csv = app.document.sheet.export_csv(1, ',', None).unwrap();
+        app.apply_result_display(Some(1), Format(None));
+        app.apply_result_display(Some(1), RegionPrecision(None));
+        app.apply_result_display(Some(1), TrailingZeros(Some(false)));
+        app.apply_result_display(Some(2), ImaginaryUnit(None));
+        let copy = app.document.export().unwrap();
+        assert!(copy.contains(r#"<decimal precision="2" show-trailing-zeros="true" radix="dec"/>"#));
+        let mut reopened = Worksheet::load(&copy, "Copy".into(), None).unwrap();
+        reopened.sheet.full();
+        assert_eq!(reopened.sheet.display(1).unwrap(), "12.3456");
+        assert_eq!(reopened.sheet.display(2).unwrap(), "1.23456e1 + 2i");
+        assert_eq!(reopened.sheet.export_csv(1, ',', None).unwrap(), csv);
+        assert!(reopened.build_html_report().contains("1.23456e1 + 2i"));
+    }
+
+    #[test]
     fn result_small_values_round_trip_without_changing_dependents_or_csv() {
         use editing::ResultDisplayEdit::{ComplexThreshold, ZeroThreshold};
         use list_rs::ResultThreshold::{Exponent, Off};

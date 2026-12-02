@@ -667,21 +667,60 @@ impl Sheet {
         visiting: &mut Vec<PathBuf>,
         pending_solve: &mut Option<Vec<PendingConstraint<'a, 'input>>>,
     ) -> Calc<()> {
+        let content = elements(node).find(|child| !named(*child, WS, "rendering"));
+        let native_format = content
+            .filter(|&child| named(child, WS, "math"))
+            .and_then(native_region_result_format);
+        let display_attribute = |extension, native| {
+            node.attribute((WORKSHEET_EXTENSION_NS, extension))
+                .or_else(|| native_format.and_then(|(_, format)| format.attribute(native?)))
+        };
         let mut region = Region {
             source_id: node.attribute("region-id").unwrap_or("?").into(),
             label: String::new(),
             text: None,
             imported: false,
-            result_format: result_format(node),
-            result_precision: node
-                .attribute((WORKSHEET_EXTENSION_NS, RESULT_PRECISION_ATTRIBUTE))
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|value| (1..=15).contains(value)),
-            result_trailing_zeros: result_trailing_zeros(node),
-            result_exponent_threshold: result_exponent_threshold(node),
-            result_imaginary_unit: result_imaginary_unit(node),
-            result_zero_threshold: result_threshold(node, RESULT_ZERO_THRESHOLD_ATTRIBUTE),
-            result_complex_threshold: result_threshold(node, RESULT_COMPLEX_THRESHOLD_ATTRIBUTE),
+            result_format: if node.has_attribute((WORKSHEET_EXTENSION_NS, RESULT_FORMAT_ATTRIBUTE))
+            {
+                result_format(node)
+            } else {
+                native_format.map(|(mode, _)| mode)
+            },
+            result_precision: display_attribute(
+                RESULT_PRECISION_ATTRIBUTE,
+                if native_format.is_some_and(|(mode, _)| mode == ResultFormat::Fixed) {
+                    Some("precision")
+                } else {
+                    None
+                },
+            )
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| (1..=15).contains(value)),
+            result_trailing_zeros: display_attribute(
+                RESULT_ZEROS_ATTRIBUTE,
+                Some("show-trailing-zeros"),
+            )
+            .and_then(|value| value.parse().ok()),
+            result_exponent_threshold: display_attribute(
+                RESULT_EXPONENT_ATTRIBUTE,
+                Some("exponential-threshold"),
+            )
+            .and_then(parse_exponent_threshold),
+            result_imaginary_unit: display_attribute(
+                RESULT_IMAGINARY_ATTRIBUTE,
+                Some("imaginary-value"),
+            )
+            .and_then(parse_imaginary_unit),
+            result_zero_threshold: display_attribute(
+                RESULT_ZERO_THRESHOLD_ATTRIBUTE,
+                Some("zero-threshold"),
+            )
+            .and_then(parse_result_threshold),
+            result_complex_threshold: display_attribute(
+                RESULT_COMPLEX_THRESHOLD_ATTRIBUTE,
+                Some("complex-threshold"),
+            )
+            .and_then(parse_result_threshold),
             #[cfg(feature = "mcp")]
             reference_region: None,
             #[cfg(feature = "mcp")]
@@ -705,7 +744,6 @@ impl Sheet {
         };
         let mut deps = Vec::new();
         let mut sets_solver_error = false;
-        let content = elements(node).find(|child| !named(*child, WS, "rendering"));
         match content.map(kind) {
             Some("reference" | "include") => {
                 let ref_node = content.ok_or("нет ссылки")?;
@@ -2069,23 +2107,54 @@ fn result_trailing_zeros(node: Xml<'_, '_>) -> Option<bool> {
         .and_then(|value| value.parse().ok())
 }
 
+fn native_region_result_format<'a, 'input>(
+    math: Xml<'a, 'input>,
+) -> Option<(ResultFormat, Xml<'a, 'input>)> {
+    let container = elements(math).find(|&node| named(node, WS, "resultFormat"))?;
+    elements(container).find_map(|node| {
+        if !matches!(node.attribute("radix"), None | Some("dec")) {
+            return None;
+        }
+        let mode = if named(node, WS, "decimal") {
+            ResultFormat::Fixed
+        } else if named(node, WS, "general") {
+            ResultFormat::General
+        } else {
+            return None;
+        };
+        Some((mode, node))
+    })
+}
+
 fn result_exponent_threshold(node: Xml<'_, '_>) -> Option<u8> {
     node.attribute((WORKSHEET_EXTENSION_NS, RESULT_EXPONENT_ATTRIBUTE))
-        .and_then(|value| value.parse().ok())
-        .filter(|value| (1..=15).contains(value))
+        .and_then(parse_exponent_threshold)
+}
+
+fn parse_exponent_threshold(value: &str) -> Option<u8> {
+    value.parse().ok().filter(|value| (1..=15).contains(value))
 }
 
 fn result_imaginary_unit(node: Xml<'_, '_>) -> Option<char> {
     node.attribute((WORKSHEET_EXTENSION_NS, RESULT_IMAGINARY_ATTRIBUTE))
-        .and_then(|value| match value {
-            "i" => Some('i'),
-            "j" => Some('j'),
-            _ => None,
-        })
+        .and_then(parse_imaginary_unit)
+}
+
+fn parse_imaginary_unit(value: &str) -> Option<char> {
+    match value {
+        "i" => Some('i'),
+        "j" => Some('j'),
+        _ => None,
+    }
 }
 
 fn result_threshold(node: Xml<'_, '_>, attribute: &str) -> Option<ResultThreshold> {
-    match node.attribute((WORKSHEET_EXTENSION_NS, attribute))? {
+    node.attribute((WORKSHEET_EXTENSION_NS, attribute))
+        .and_then(parse_result_threshold)
+}
+
+fn parse_result_threshold(value: &str) -> Option<ResultThreshold> {
+    match value {
         "off" => Some(ResultThreshold::Off),
         value => value
             .parse::<u8>()
