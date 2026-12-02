@@ -19,6 +19,7 @@ pub struct Region {
     pub imported: bool,
     pub result_format: Option<ResultFormat>,
     pub result_precision: Option<usize>,
+    pub native_result_decimal_places: Option<usize>,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
@@ -567,6 +568,7 @@ impl Sheet {
                     imported: false,
                     result_format: None,
                     result_precision: None,
+                    native_result_decimal_places: None,
                     result_trailing_zeros: None,
                     result_exponent_threshold: None,
                     result_imaginary_unit: None,
@@ -673,7 +675,7 @@ impl Sheet {
             .and_then(native_region_result_format);
         let display_attribute = |extension, native| {
             node.attribute((WORKSHEET_EXTENSION_NS, extension))
-                .or_else(|| native_format.and_then(|(_, format)| format.attribute(native?)))
+                .or_else(|| native_format.and_then(|(_, format)| format.attribute(native)))
         };
         let mut region = Region {
             source_id: node.attribute("region-id").unwrap_or("?").into(),
@@ -686,39 +688,37 @@ impl Sheet {
             } else {
                 native_format.map(|(mode, _)| mode)
             },
-            result_precision: display_attribute(
-                RESULT_PRECISION_ATTRIBUTE,
-                if native_format.is_some_and(|(mode, _)| mode == ResultFormat::Fixed) {
-                    Some("precision")
-                } else {
-                    None
-                },
-            )
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|value| (1..=15).contains(value)),
-            result_trailing_zeros: display_attribute(
-                RESULT_ZEROS_ATTRIBUTE,
-                Some("show-trailing-zeros"),
-            )
-            .and_then(|value| value.parse().ok()),
+            result_precision: node
+                .attribute((WORKSHEET_EXTENSION_NS, RESULT_PRECISION_ATTRIBUTE))
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| (1..=15).contains(value)),
+            native_result_decimal_places: if node
+                .has_attribute((WORKSHEET_EXTENSION_NS, RESULT_PRECISION_ATTRIBUTE))
+            {
+                None
+            } else {
+                native_format
+                    .and_then(|(_, format)| format.attribute("precision"))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|&value| value <= 15)
+            },
+            result_trailing_zeros: display_attribute(RESULT_ZEROS_ATTRIBUTE, "show-trailing-zeros")
+                .and_then(|value| value.parse().ok()),
             result_exponent_threshold: display_attribute(
                 RESULT_EXPONENT_ATTRIBUTE,
-                Some("exponential-threshold"),
+                "exponential-threshold",
             )
             .and_then(parse_exponent_threshold),
-            result_imaginary_unit: display_attribute(
-                RESULT_IMAGINARY_ATTRIBUTE,
-                Some("imaginary-value"),
-            )
-            .and_then(parse_imaginary_unit),
+            result_imaginary_unit: display_attribute(RESULT_IMAGINARY_ATTRIBUTE, "imaginary-value")
+                .and_then(parse_imaginary_unit),
             result_zero_threshold: display_attribute(
                 RESULT_ZERO_THRESHOLD_ATTRIBUTE,
-                Some("zero-threshold"),
+                "zero-threshold",
             )
             .and_then(parse_result_threshold),
             result_complex_threshold: display_attribute(
                 RESULT_COMPLEX_THRESHOLD_ATTRIBUTE,
-                Some("complex-threshold"),
+                "complex-threshold",
             )
             .and_then(parse_result_threshold),
             #[cfg(feature = "mcp")]
@@ -2052,6 +2052,7 @@ impl Sheet {
         NumberDisplay {
             mode: region.result_format.unwrap_or(self.result_format),
             digits: region.result_precision.or(precision).unwrap_or(12),
+            native_decimal_places: region.native_result_decimal_places,
             trailing_zeros: region.result_trailing_zeros.or(self.result_trailing_zeros),
             exponent_threshold: region
                 .result_exponent_threshold
@@ -2132,7 +2133,7 @@ fn result_exponent_threshold(node: Xml<'_, '_>) -> Option<u8> {
 }
 
 fn parse_exponent_threshold(value: &str) -> Option<u8> {
-    value.parse().ok().filter(|value| (1..=15).contains(value))
+    value.parse().ok().filter(|&value| value <= 15)
 }
 
 fn result_imaginary_unit(node: Xml<'_, '_>) -> Option<char> {

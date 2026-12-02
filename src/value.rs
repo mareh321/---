@@ -25,11 +25,7 @@ fn general_number(number: f64, digits: usize, keep_zeros: bool, threshold: Optio
         .split_once('e')
         .expect("формат e содержит показатель степени");
     let exponent: i32 = exponent.parse().expect("показатель степени — целое число");
-    let decimal_exponents = threshold.map_or(-4..(digits as i32).max(4), |limit| {
-        let limit = i32::from(limit);
-        (1 - limit)..limit
-    });
-    if decimal_exponents.contains(&exponent) {
+    if number == 0. || decimal_exponents(digits, threshold).contains(&exponent) {
         if exponent > frac as i32 {
             // The rounded mantissa already contains all significant digits.
             let mut decimal = mantissa.replace('.', "");
@@ -51,6 +47,41 @@ fn general_number(number: f64, digits: usize, keep_zeros: bool, threshold: Optio
             trim_decimal_zeros(mantissa)
         }
     )
+}
+
+fn decimal_exponents(digits: usize, threshold: Option<u8>) -> std::ops::Range<i32> {
+    threshold.map_or(-4..(digits as i32).max(4), |limit| {
+        let limit = i32::from(limit);
+        (1 - limit)..limit
+    })
+}
+
+fn native_general_number(number: f64, places: usize, keep_zeros: bool, threshold: u8) -> String {
+    let limit = i32::from(threshold);
+    let decimal_magnitudes = (1. / 10_f64.powi(limit - 1))..10_f64.powi(limit);
+    if number == 0. || decimal_magnitudes.contains(&number.abs()) {
+        let fixed = fixed_number(number, places);
+        return if keep_zeros {
+            fixed
+        } else {
+            trim_decimal_zeros(&fixed).to_owned()
+        };
+    }
+    let scientific = format!("{number:.places$e}");
+    if keep_zeros {
+        scientific
+    } else {
+        let (mantissa, exponent) = scientific.split_once('e').unwrap();
+        format!("{}e{exponent}", trim_decimal_zeros(mantissa))
+    }
+}
+
+fn fixed_number(number: f64, digits: usize) -> String {
+    let result = format!("{number:.digits$}");
+    match result.strip_prefix('-') {
+        Some(unsigned) if unsigned.bytes().all(|c| matches!(c, b'0' | b'.')) => unsigned.to_owned(),
+        _ => result,
+    }
 }
 
 fn trim_decimal_zeros(mantissa: &str) -> &str {
@@ -116,6 +147,7 @@ impl ResultThreshold {
 pub(crate) struct NumberDisplay {
     pub mode: ResultFormat,
     pub digits: usize,
+    pub native_decimal_places: Option<usize>,
     pub trailing_zeros: Option<bool>,
     pub exponent_threshold: Option<u8>,
     pub imaginary_unit: Option<char>,
@@ -143,6 +175,14 @@ impl NumberDisplay {
         let number = if number == 0. { 0. } else { number };
         let formatted = match self.mode {
             ResultFormat::General => {
+                if let Some(places) = self.native_decimal_places {
+                    return native_general_number(
+                        number,
+                        places,
+                        self.trailing_zeros == Some(true),
+                        self.exponent_threshold.unwrap_or(3),
+                    );
+                }
                 return general_number(
                     number,
                     digits,
@@ -151,13 +191,7 @@ impl NumberDisplay {
                 );
             }
             ResultFormat::Fixed => {
-                let result = format!("{number:.digits$}");
-                match result.strip_prefix('-') {
-                    Some(unsigned) if unsigned.bytes().all(|c| matches!(c, b'0' | b'.')) => {
-                        unsigned.to_owned()
-                    }
-                    _ => result,
-                }
+                fixed_number(number, self.native_decimal_places.unwrap_or(digits))
             }
             ResultFormat::Scientific => format!("{number:.digits$e}"),
             ResultFormat::Engineering => {
@@ -712,6 +746,27 @@ mod tests {
         assert_eq!(result(-0.009, -1.), "-1i");
         assert_eq!(result(0.001, -0.001), "0.001 - 0.001i");
         assert_eq!(display.number(0.0009), "0");
+    }
+
+    #[test]
+    fn native_result_precision_counts_decimal_places_and_allows_zero() {
+        let mut display = NumberDisplay {
+            native_decimal_places: Some(3),
+            trailing_zeros: Some(true),
+            ..NumberDisplay::default()
+        };
+        assert_eq!(display.number(27.5), "27.500");
+        assert_eq!(display.number(999.99), "999.990");
+        assert_eq!(display.number(1000.), "1.000e3");
+        assert_eq!(display.number(-0.001), "-1.000e-3");
+        display.exponent_threshold = Some(0);
+        display.trailing_zeros = Some(false);
+        assert_eq!(display.number(2.5), "2.5e0");
+        assert_eq!(display.number(0.), "0");
+        display.mode = ResultFormat::Fixed;
+        display.native_decimal_places = Some(0);
+        assert_eq!(display.number(27.6), "28");
+        assert_eq!(display.number(-0.3), "0");
     }
 
     #[test]

@@ -4061,8 +4061,8 @@ pub fn result_display_edit(
             zeros.map_or_else(|| "inherit".into(), |value| value.to_string()),
         ),
         ResultDisplayEdit::ExponentThreshold(threshold) => {
-            if threshold.is_some_and(|value| !(1..=15).contains(&value)) {
-                return Err("Укажите порог от 1 до 15".into());
+            if threshold.is_some_and(|value| value > 15) {
+                return Err("Укажите порог от 0 до 15".into());
             }
             (
                 RESULT_EXPONENT_ATTRIBUTE,

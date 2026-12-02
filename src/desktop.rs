@@ -5189,7 +5189,8 @@ impl Workbench {
             match change {
                 ResultDisplayEdit::Format(format) => region.result_format = format,
                 ResultDisplayEdit::RegionPrecision(precision) => {
-                    region.result_precision = precision
+                    region.result_precision = precision;
+                    region.native_result_decimal_places = None;
                 }
                 ResultDisplayEdit::TrailingZeros(zeros) => region.result_trailing_zeros = zeros,
                 ResultDisplayEdit::ExponentThreshold(threshold) => {
@@ -6191,13 +6192,20 @@ impl Workbench {
         }
         ui.separator();
         if let Some(index) = index {
-            let precision = self.document.sheet.regions[index].result_precision;
-            ui.menu_button("Разрядность региона", |ui| {
+            let region = &self.document.sheet.regions[index];
+            let precision = region.result_precision;
+            let native_places = region.native_result_decimal_places;
+            let menu_label = native_places.map_or_else(
+                || "Разрядность региона".to_owned(),
+                |digits| format!("Разрядность региона (Mathcad, {digits})"),
+            );
+            ui.menu_button(menu_label, |ui| {
                 for value in std::iter::once(None).chain((1..=15).map(Some)) {
                     let label =
                         value.map_or_else(|| "Как на листе".into(), |digits| digits.to_string());
-                    if ui.selectable_label(value == precision, label).clicked() {
-                        if value != precision {
+                    let already_selected = value == precision && native_places.is_none();
+                    if ui.selectable_label(already_selected, label).clicked() {
+                        if !already_selected {
                             self.apply_result_display(
                                 Some(index),
                                 ResultDisplayEdit::RegionPrecision(value),
@@ -6238,8 +6246,9 @@ impl Workbench {
             self.document.sheet.regions[index].result_exponent_threshold
         });
         ui.menu_button("Порог показателя (Общий)", |ui| {
-            for value in std::iter::once(None).chain((1..=15).map(Some)) {
+            for value in std::iter::once(None).chain((0..=15).map(Some)) {
                 let label = match value {
+                    Some(0) => "Научная запись для ненулевых".into(),
                     Some(limit) => format!("|показатель| ≥ {limit}"),
                     None if index.is_some() => "Как на листе".into(),
                     None => "Авто".into(),
@@ -11540,7 +11549,7 @@ mod tests {
         app.document = Worksheet::load(&xml, "Native formats".into(), None).unwrap();
         app.document.sheet.full();
         assert_eq!(app.document.sheet.display(1).unwrap(), "12.35");
-        assert_eq!(app.document.sheet.display(2).unwrap(), "1.23456e1 + 2j");
+        assert_eq!(app.document.sheet.display(2).unwrap(), "1.2346e1 + 2j");
         assert_eq!(app.document.sheet.display(3).unwrap(), "123.456");
         assert_eq!(
             app.document.sheet.details_with_precision(4, None).unwrap(),
@@ -11551,6 +11560,10 @@ mod tests {
         app.apply_result_display(Some(1), RegionPrecision(None));
         app.apply_result_display(Some(1), TrailingZeros(Some(false)));
         app.apply_result_display(Some(2), ImaginaryUnit(None));
+        app.apply_result_display(Some(2), RegionPrecision(Some(3)));
+        assert_eq!(app.document.sheet.display(2).unwrap(), "1.23e1 + 2i");
+        app.apply_result_display(Some(2), RegionPrecision(None));
+        assert_eq!(app.document.sheet.display(2).unwrap(), "1.23456e1 + 2i");
         let copy = app.document.export().unwrap();
         assert!(copy.contains(r#"<decimal precision="2" show-trailing-zeros="true" radix="dec"/>"#));
         let mut reopened = Worksheet::load(&copy, "Copy".into(), None).unwrap();
@@ -11659,7 +11672,7 @@ mod tests {
         assert!(editing::result_display_edit(
             &app.document.xml,
             Some(matrix_id),
-            &ExponentThreshold(Some(0)),
+            &ExponentThreshold(Some(16)),
         )
         .is_err());
         assert!(
