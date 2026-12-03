@@ -1,6 +1,6 @@
 use crate::eval::{
-    CachedValue, ConstraintKind, Datum, Expr, Function, NameRef, OdeBlock, SolveBlockExpr,
-    SolveMode,
+    CachedValue, ConstraintKind, Datum, Expr, Function, NameRef, OdeBlock, OdeMethod,
+    SolveBlockExpr, SolveMode,
 };
 use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
@@ -502,9 +502,10 @@ fn compile_ode_block<'a, 'i>(
     if optional_steps.len() > 1 {
         return Err("Odesolve: неверное число аргументов".into());
     }
-    let tolerance = match op.attribute("method").unwrap_or("adams/bdf (auto)") {
-        "adaptive" => Some(compiler.expression_tolerance()?),
-        "fixed" => None,
+    let method = match op.attribute("method").unwrap_or("adams/bdf (auto)") {
+        "adaptive" => OdeMethod::Adaptive(compiler.expression_tolerance()?),
+        "radau" => OdeMethod::Radau(compiler.expression_tolerance()?),
+        "fixed" => OdeMethod::Fixed,
         method => return Err(format!("Odesolve: метод «{method}» пока не поддерживается")),
     };
     let mut equations = HashMap::new();
@@ -627,7 +628,7 @@ fn compile_ode_block<'a, 'i>(
         result_slots,
         end: compiler.expression(end)?,
         intervals,
-        tolerance,
+        method,
     })))
 }
 
@@ -3200,6 +3201,9 @@ mod tests {
         let mut sheet = Sheet::import(xml).unwrap();
         sheet.full();
         assert_eq!(sheet.display_with_precision(4, Some(8)).unwrap(), "2.5");
+        let mut radau = Sheet::import(&xml.replace("fixed", "radau")).unwrap();
+        radau.full();
+        assert_eq!(radau.display_with_precision(4, Some(8)).unwrap(), "2.5");
         let mut unsupported = Sheet::import(&xml.replace("fixed", "adams/bdf (auto)")).unwrap();
         unsupported.full();
         assert!(unsupported.display(3).unwrap_err().contains("adams/bdf"));
@@ -3334,6 +3338,86 @@ mod tests {
             .display(6)
             .unwrap_err()
             .contains("нет начального условия для x порядка 1"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn radau_resolves_a_stiff_transient_and_preserves_output_grid() {
+        let formulas = [
+            "D(t,Y) := [-10000*(Y[0]-cos(t))-sin(t); -2*Y[1]]",
+            "slow := Radau([0; 1], 0, 1, 5, D, 0.00000001)",
+            "grid := slow[1, 0]",
+            "fast := slow[1, 1]",
+            "y := slow[5, 1]",
+            "z := slow[5, 2]",
+            "d(t,Y) := Y[0]",
+            "trial := Radau(1, 0, 1, 5, d)",
+            "value := trial[5, 1]",
+            "bad := Radau(1, 0, 1, 5, d, 0)",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let value = |index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        assert_eq!(value(2), 0.2);
+        assert!((value(3) - 0.2_f64.cos()).abs() < 1e-8);
+        assert!((value(4) - 1_f64.cos()).abs() < 1e-8);
+        assert!((value(5) - (-2_f64).exp()).abs() < 1e-7);
+        assert!((value(8) - std::f64::consts::E).abs() < 1e-6);
+        assert!(sheet.display(9).unwrap_err().contains("допуск"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn radau_keeps_units_when_integrating_backwards() {
+        let formulas = [
+            "D(t,Y) := [Y[1]; -9.81*m/s^2]",
+            "reverse := Radau([1*m; 0*m/s], 2*s, 0*s, 4, D)",
+            "t0 := reverse[4, 0]",
+            "position := reverse[4, 1]",
+            "velocity := reverse[4, 2]",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let metre = Value::constant("m").unwrap();
+        let second = Value::constant("s").unwrap();
+        for (index, expected, unit) in [
+            (2, 0., second),
+            (3, -18.62, metre),
+            (4, 19.62, metre.binary("div", second).unwrap()),
+        ] {
+            let actual = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+            assert!(actual.compatible(unit));
+            assert!((actual.number - expected).abs() < 1e-7, "{index}: {actual}");
+        }
     }
 
     #[test]

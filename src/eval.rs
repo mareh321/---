@@ -711,7 +711,14 @@ pub struct OdeBlock {
     pub result_slots: Vec<usize>,
     pub end: Expr,
     pub intervals: Expr,
-    pub tolerance: Option<Expr>,
+    pub method: OdeMethod<Expr>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OdeMethod<T> {
+    Fixed,
+    Adaptive(T),
+    Radau(T),
 }
 
 #[derive(Debug, PartialEq)]
@@ -1049,8 +1056,9 @@ impl Expr {
                 }
                 block.end.shift_refs(offset);
                 block.intervals.shift_refs(offset);
-                if let Some(tol) = &mut block.tolerance {
-                    tol.shift_refs(offset);
+                match &mut block.method {
+                    OdeMethod::Fixed => {}
+                    OdeMethod::Adaptive(tol) | OdeMethod::Radau(tol) => tol.shift_refs(offset),
                 }
             }
             Self::Symbolic(_, bindings) => {
@@ -2431,7 +2439,7 @@ fn ode_rk4_step(
 enum OdeOutput {
     Final,
     Table,
-    MathcadTable { tolerance: Option<f64> },
+    MathcadTable(OdeMethod<f64>),
 }
 
 fn ode_components(y: &Datum) -> Calc<&[Value]> {
@@ -2499,6 +2507,202 @@ fn advance_adaptive_ode(
     Ok(y)
 }
 
+const RADAU_SQRT_6: f64 = 2.449_489_742_783_178;
+const RADAU_NODES: [f64; 3] = [(4. - RADAU_SQRT_6) / 10., (4. + RADAU_SQRT_6) / 10., 1.];
+const RADAU_TABLE: [[f64; 3]; 3] = [
+    [
+        (88. - 7. * RADAU_SQRT_6) / 360.,
+        (296. - 169. * RADAU_SQRT_6) / 1800.,
+        (-2. + 3. * RADAU_SQRT_6) / 225.,
+    ],
+    [
+        (296. + 169. * RADAU_SQRT_6) / 1800.,
+        (88. + 7. * RADAU_SQRT_6) / 360.,
+        (-2. - 3. * RADAU_SQRT_6) / 225.,
+    ],
+    [
+        (16. - RADAU_SQRT_6) / 36.,
+        (16. + RADAU_SQRT_6) / 36.,
+        1. / 9.,
+    ],
+];
+
+fn radau_column(base: &[Value], scale: &[f64], increment: &[f64]) -> Calc<Datum> {
+    let values = base
+        .iter()
+        .zip(scale)
+        .zip(increment)
+        .map(|((&value, &scale), &delta)| value.with_number(value.number + scale * delta))
+        .collect::<Calc<Vec<_>>>()?;
+    Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+        base.len(),
+        1,
+        values,
+    )?)))
+}
+
+fn radau_step(
+    sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
+    x: Value,
+    y: &Datum,
+    h: Value,
+    tolerance: f64,
+    ctx: &Context<'_>,
+) -> Calc<Option<(Datum, f64)>> {
+    let base = ode_components(y)?;
+    if base.iter().any(|value| value.imaginary != 0.) || base.len() > 32 {
+        return Err("Radau: требуется от 1 до 32 действительных компонент состояния".into());
+    }
+    let count = base.len();
+    let scale: Vec<_> = base
+        .iter()
+        .map(|value| value.number.abs().max(1.))
+        .collect();
+    // Work in dimensionless increments relative to each component, while
+    // callbacks receive and return the original physical quantities.
+    let mut rates = |at, change: &[f64]| -> Calc<Vec<f64>> {
+        let state = radau_column(base, &scale, change)?;
+        let derivative = sample(at, &state)?;
+        let values = ode_components(&derivative)?;
+        if values.len() != count {
+            return Err(
+                "Radau: число производных не совпадает с числом компонент состояния".into(),
+            );
+        }
+        values.iter().zip(base).zip(&scale).map(|((&value, &template), &scale)| {
+            let increment = value.binary("mult", h)?;
+            if increment.imaginary != 0. || !increment.compatible(template) {
+                return Err("Radau: производная должна быть действительной и иметь согласованную размерность".into());
+            }
+            Ok(increment.number / scale)
+        }).collect()
+    };
+    let zero = vec![0.; count];
+    let start_rates = rates(x, &zero)?;
+    let times = RADAU_NODES.map(|node| x.binary("plus", h.multiply_number(node)?));
+    let [t0, t1, t2] = times;
+    let times = [t0?, t1?, t2?];
+    let mut stages = [zero.clone(), zero.clone(), zero];
+    let mut jacobian = None;
+    let convergence = (tolerance * 0.02).clamp(64. * f64::EPSILON, 1e-8);
+    for _ in 0..8 {
+        let slopes = [
+            rates(times[0], &stages[0])?,
+            rates(times[1], &stages[1])?,
+            rates(times[2], &stages[2])?,
+        ];
+        let residual: Vec<_> = (0..3)
+            .flat_map(|stage| {
+                let slopes = &slopes;
+                let guess = &stages[stage];
+                (0..count).map(move |component| {
+                    (0..3)
+                        .map(|other| RADAU_TABLE[stage][other] * slopes[other][component])
+                        .sum::<f64>()
+                        - guess[component]
+                })
+            })
+            .collect();
+        if residual.iter().all(|value| value.abs() <= convergence) {
+            // Embedded rule of order three. Add the starting rate with
+            // weight 0.1 and subtract its Lagrange representation at zero.
+            let at_start = RADAU_NODES.map(|node| {
+                RADAU_NODES
+                    .into_iter()
+                    .filter(|&other| other != node)
+                    .map(|other| -other / (node - other))
+                    .product::<f64>()
+            });
+            let error = (0..count)
+                .map(|component| {
+                    let extrapolated = (0..3)
+                        .map(|stage| at_start[stage] * slopes[stage][component])
+                        .sum::<f64>();
+                    0.1 * (start_rates[component] - extrapolated).abs()
+                })
+                .fold(0., f64::max);
+            return Ok(Some((radau_column(base, &scale, &stages[2])?, error)));
+        }
+        if jacobian.is_none() {
+            let mut j = vec![vec![0.; count]; count];
+            let mut perturbation = vec![0.; count];
+            const EPS: f64 = 1e-7;
+            for column in 0..count {
+                perturbation[column] = EPS;
+                let shifted = rates(x, &perturbation)?;
+                perturbation[column] = 0.;
+                for row in 0..count {
+                    j[row][column] = (shifted[row] - start_rates[row]) / EPS;
+                }
+            }
+            // The simplified Newton matrix is I minus the Kronecker
+            // product of the Radau tableau and the scaled RHS Jacobian.
+            let size = 3 * count;
+            let matrix = (0..size)
+                .map(|row| {
+                    (0..size)
+                        .map(|col| {
+                            let identity = if row == col { 1. } else { 0. };
+                            identity
+                                - RADAU_TABLE[row / count][col / count]
+                                    * j[row % count][col % count]
+                        })
+                        .collect()
+                })
+                .collect::<Vec<Vec<f64>>>();
+            jacobian = Some(matrix);
+        }
+        ctx.spend((3 * count).pow(3) / 128)?;
+        let Some(update) = solve_linear_f64(jacobian.as_ref().unwrap().clone(), residual) else {
+            return Ok(None);
+        };
+        for (stage, delta) in stages.iter_mut().zip(update.chunks_exact(count)) {
+            for (value, delta) in stage.iter_mut().zip(delta) {
+                *value += delta;
+                if !value.is_finite() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn advance_radau(
+    sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
+    mut x: Value,
+    target: Value,
+    mut y: Datum,
+    next_step: &mut f64,
+    tolerance: f64,
+    ctx: &Context<'_>,
+) -> Calc<Datum> {
+    while x.number != target.number {
+        let remaining = target.number - x.number;
+        let distance = next_step.min(remaining.abs());
+        let next = if distance == remaining.abs() {
+            target
+        } else {
+            x.with_number(x.number + distance.copysign(remaining))?
+        };
+        let h = next.binary("minus", x)?;
+        if h.number == 0. {
+            return Err("Radau: невозможно уменьшить шаг до требуемого допуска".into());
+        }
+        if let Some((estimate, error)) = radau_step(sample, x, &y, h, tolerance, ctx)? {
+            let factor = (0.9 * (tolerance / error).powf(0.25)).clamp(0.2, 4.);
+            *next_step = h.number.abs() * factor;
+            if error <= tolerance {
+                x = next;
+                y = estimate;
+            }
+        } else {
+            *next_step = h.number.abs() * 0.25;
+        }
+    }
+    Ok(y)
+}
+
 fn solve_ode(
     function: &Function,
     x0: Value,
@@ -2514,10 +2718,10 @@ fn solve_ode(
     if steps == 0 || steps > 20_000 {
         return Err("решатель ОДУ: число интервалов должно быть от 1 до 20000".into());
     }
-    let mathcad = matches!(output, OdeOutput::MathcadTable { .. });
-    let tolerance = match output {
-        OdeOutput::MathcadTable { tolerance } => tolerance,
-        _ => None,
+    let mathcad = matches!(output, OdeOutput::MathcadTable(_));
+    let method = match output {
+        OdeOutput::MathcadTable(method) => method,
+        _ => OdeMethod::Fixed,
     };
     let mut sample = |x: Value, y: &Datum| {
         ctx.spend(1)?;
@@ -2557,10 +2761,14 @@ fn solve_ode(
         } else {
             x0.with_number(x0.number + index as f64 * step)?
         };
-        y = if let Some(tol) = tolerance {
-            advance_adaptive_ode(&mut sample, x, next, y, &mut next_step, tol)?
-        } else {
-            ode_rk4_step(&mut sample, x, &y, next.binary("minus", x)?)?
+        y = match method {
+            OdeMethod::Fixed => ode_rk4_step(&mut sample, x, &y, next.binary("minus", x)?)?,
+            OdeMethod::Adaptive(tol) => {
+                advance_adaptive_ode(&mut sample, x, next, y, &mut next_step, tol)?
+            }
+            OdeMethod::Radau(tol) => {
+                advance_radau(&mut sample, x, next, y, &mut next_step, tol, ctx)?
+            }
         };
         x = next;
         if cols != 0 {
@@ -2593,24 +2801,25 @@ impl OdeBlock {
         }
         let count = initial_values.len();
         let init = Datum::Matrix(Arc::new(Matrix::from_values(count, 1, initial_values)?));
-        let tolerance = self
-            .tolerance
-            .as_ref()
-            .map(|value| -> Calc<f64> {
-                let tol = scalar(value)?.real_scalar()?;
-                if tol <= 0. {
-                    return Err("Odesolve: TOL должен быть положительным числом".into());
-                }
-                Ok(tol)
-            })
-            .transpose()?;
+        let tolerance = |value: &Expr| -> Calc<f64> {
+            let tol = scalar(value)?.real_scalar()?;
+            if tol <= 0. {
+                return Err("Odesolve: TOL должен быть положительным числом".into());
+            }
+            Ok(tol)
+        };
+        let method = match &self.method {
+            OdeMethod::Fixed => OdeMethod::Fixed,
+            OdeMethod::Adaptive(tol) => OdeMethod::Adaptive(tolerance(tol)?),
+            OdeMethod::Radau(tol) => OdeMethod::Radau(tolerance(tol)?),
+        };
         let Datum::Matrix(table) = solve_ode(
             &self.rhs,
             x0,
             &init,
             scalar(&self.end)?,
             index(scalar(&self.intervals)?, 0.)?,
-            OdeOutput::MathcadTable { tolerance },
+            OdeOutput::MathcadTable(method),
             ctx,
         )?
         else {
@@ -3511,7 +3720,7 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             y0,
             *x1,
             index(*n, 0.)?,
-            OdeOutput::MathcadTable { tolerance: None },
+            OdeOutput::MathcadTable(OdeMethod::Fixed),
             ctx,
         ),
         (
@@ -3530,9 +3739,29 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
                 y0,
                 *x1,
                 index(*n, 0.)?,
-                OdeOutput::MathcadTable {
-                    tolerance: Some(tolerance),
-                },
+                OdeOutput::MathcadTable(OdeMethod::Adaptive(tolerance)),
+                ctx,
+            )
+        }
+        (
+            "Radau" | "radau",
+            [y0, Datum::Scalar(x0), Datum::Scalar(x1), Datum::Scalar(n), Datum::Function(f), tail @ ..],
+        ) if tail.len() <= 1 => {
+            let tolerance = match tail {
+                [] => 1e-5,
+                [tol] => tol.scalar()?.real_scalar()?,
+                _ => unreachable!(),
+            };
+            if tolerance <= 0. {
+                return Err("Radau: допуск должен быть положительным числом".into());
+            }
+            solve_ode(
+                f,
+                *x0,
+                y0,
+                *x1,
+                index(*n, 0.)?,
+                OdeOutput::MathcadTable(OdeMethod::Radau(tolerance)),
                 ctx,
             )
         }
