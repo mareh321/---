@@ -2688,6 +2688,115 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mathcad_ode_tables_follow_tol_and_accept_scalar_initial_value() {
+        let formulas = [
+            "TOL := 0.1",
+            "D(t, Y) := Y[0]",
+            "fixed := rkfixed(1, 0, 1, 20, D)",
+            "adaptive := Rkadapt(1, 0, 1, 1, D)",
+            "reverse := Rkadapt(1, 1, 0, 4, D)",
+            "f := fixed[20, 1]",
+            "a := adaptive[1, 1]",
+            "r := reverse[4, 1]",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let value = |sheet: &Sheet, index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        let expected = std::f64::consts::E;
+        let loose_error = (value(&sheet, 6) - expected).abs();
+        assert!((value(&sheet, 5) - expected).abs() < 1e-6);
+        sheet.set(0, Some(1e-10), None).unwrap();
+        assert_eq!(sheet.incremental(), 5);
+        let strict_error = (value(&sheet, 6) - expected).abs();
+        assert!(
+            strict_error < 1e-8 && strict_error < loose_error,
+            "{loose_error} -> {strict_error}"
+        );
+        assert!((value(&sheet, 7) - 1. / expected).abs() < 1e-9);
+        sheet.set(0, Some(0.), None).unwrap();
+        sheet.incremental();
+        assert!(sheet.display(3).unwrap_err().contains("TOL"));
+        assert!((value(&sheet, 5) - expected).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn ode_steps_preserve_time_and_state_units() {
+        let formulas = [
+            "D(t, Y) := [Y[1]; -9.81*m/s^2 + t*0*m/s^3]",
+            "motion := Rkadapt([10*m; 1*m/s], 0*s, 2*s, 4, D)",
+            "clock := motion[4, 0]",
+            "position := motion[4, 1]",
+            "velocity := motion[4, 2]",
+            "speed(t, y) := 2*m/s",
+            "distance := odesolve(speed, 0*s, 1*m, 3*s, 10)",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let metre = Value::constant("m").unwrap();
+        let second = Value::constant("s").unwrap();
+        for (index, value, unit) in [
+            (2, 2., second),
+            (3, -7.62, metre),
+            (4, -18.62, metre.binary("div", second).unwrap()),
+            (6, 7., metre),
+        ] {
+            let actual = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+            assert!(actual.compatible(unit));
+            assert!((actual.number - value).abs() < 1e-9, "{index}: {actual}");
+        }
+    }
+
+    #[test]
+    fn mathcad_ode_native_row_and_column_respect_array_origin() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:define><m:id>ORIGIN</m:id><m:real>1</m:real></m:define></math></region>
+            <region top="2"><math><m:define><m:id>A</m:id>
+              <m:matrix rows="2" cols="2"><m:real>1</m:real><m:real>2</m:real>
+                <m:real>3</m:real><m:real>4</m:real></m:matrix>
+            </m:define></math></region>
+            <region top="3"><math><m:eval><m:apply><m:matcol/><m:id>A</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+            <region top="4"><math><m:eval><m:apply><m:matrow/><m:id>A</m:id><m:real>2</m:real></m:apply></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.export_csv(2, ',', None).unwrap(), "1\n3\n");
+        assert_eq!(sheet.export_csv(3, ',', None).unwrap(), "3,4\n");
+    }
+
     #[test]
     fn sorts_aligned_regions_and_keeps_prior_bindings() {
         let mut sheet = Sheet::import(r#"

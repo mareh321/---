@@ -886,7 +886,7 @@ impl Compiler<'_> {
                         })));
                     }
                 }
-                let args = args
+                let mut args = args
                     .into_iter()
                     .map(|n| self.compile(n, params, locals, depth + 1))
                     .collect::<Calc<Vec<_>>>()?;
@@ -894,6 +894,11 @@ impl Compiler<'_> {
                     if let Some(index) = self.reference(&name) {
                         return Ok(Expr::Call(index, args));
                     }
+                    if matches!(name.as_str(), "Rkadapt" | "rkadapt") && args.len() == 5 {
+                        args.push(self.resolve_name("TOL".into(), params, locals)?);
+                    }
+                } else if matches!(name.as_str(), "matcol" | "matrow") && args.len() == 2 {
+                    args.push(self.origin());
                 }
                 if name == "if" {
                     let [test, yes, no] =

@@ -2310,50 +2310,118 @@ fn call_binary(function: &Function, x: Datum, y: Datum, ctx: &Context<'_>) -> Ca
     })
 }
 
-fn ode_add_scaled(y: &Datum, k: &Datum, scale: f64) -> Calc<Datum> {
+fn ode_add_scaled(y: &Datum, k: &Datum, scale: Value) -> Calc<Datum> {
+    let combine = |yv: Value, kv: Value| yv.binary("plus", kv.binary("mult", scale)?);
     match (y, k) {
-        (Datum::Scalar(yv), Datum::Scalar(kv)) => {
-            Ok(yv.binary("plus", kv.multiply_number(scale)?)?.into())
-        }
-        (Datum::Matrix(ym), Datum::Matrix(km)) => {
-            if ym.rows != km.rows || ym.cols != km.cols {
-                return Err("odesolve: размерность f(x, y) должна совпадать с y".into());
-            }
+        (Datum::Scalar(yv), Datum::Scalar(kv)) => Ok(combine(*yv, *kv)?.into()),
+        (Datum::Matrix(ym), Datum::Matrix(km)) if ym.rows == km.rows && ym.cols == km.cols => {
             let values = ym
                 .values
                 .iter()
                 .zip(&km.values)
-                .map(|(&yv, &kv)| yv.binary("plus", kv.multiply_number(scale)?))
+                .map(|(&yv, &kv)| combine(yv, kv))
                 .collect::<Calc<_>>()?;
             Ok(Datum::Matrix(Arc::new(Matrix::from_values(
                 ym.rows, ym.cols, values,
             )?)))
         }
-        _ => Err("odesolve: тип f(x, y) должен совпадать с типом начального значения y0".into()),
+        _ => Err("решатель ОДУ: тип и форма производной должны совпадать с состоянием".into()),
     }
 }
 
 fn ode_rk4_step(
-    function: &Function,
+    sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
     x: Value,
     y: &Datum,
-    h: f64,
-    ctx: &Context<'_>,
+    h: Value,
 ) -> Calc<Datum> {
-    let k1 = call_binary(function, x.into(), y.clone(), ctx)?;
-    let x_mid = x.with_number(x.number + 0.5 * h)?;
-    let y2 = ode_add_scaled(y, &k1, 0.5 * h)?;
-    let k2 = call_binary(function, x_mid.into(), y2, ctx)?;
-    let y3 = ode_add_scaled(y, &k2, 0.5 * h)?;
-    let k3 = call_binary(function, x_mid.into(), y3, ctx)?;
-    let x_end = x.with_number(x.number + h)?;
+    let k1 = sample(x, y)?;
+    let half = h.multiply_number(0.5)?;
+    let x_mid = x.binary("plus", half)?;
+    let y2 = ode_add_scaled(y, &k1, half)?;
+    let k2 = sample(x_mid, &y2)?;
+    let y3 = ode_add_scaled(y, &k2, half)?;
+    let k3 = sample(x_mid, &y3)?;
+    let x_end = x.binary("plus", h)?;
     let y4 = ode_add_scaled(y, &k3, h)?;
-    let k4 = call_binary(function, x_end.into(), y4, ctx)?;
+    let k4 = sample(x_end, &y4)?;
 
-    let combined = ode_add_scaled(&k1, &k2, 2.0)?;
-    let combined = ode_add_scaled(&combined, &k3, 2.0)?;
-    let combined = ode_add_scaled(&combined, &k4, 1.0)?;
-    ode_add_scaled(y, &combined, h / 6.0)
+    let two = Value::scalar(2.)?;
+    let combined = ode_add_scaled(&k1, &k2, two)?;
+    let combined = ode_add_scaled(&combined, &k3, two)?;
+    let combined = ode_add_scaled(&combined, &k4, Value::scalar(1.)?)?;
+    ode_add_scaled(y, &combined, h.multiply_number(1. / 6.)?)
+}
+
+enum OdeOutput {
+    Final,
+    Table,
+    MathcadTable { tolerance: Option<f64> },
+}
+
+fn ode_components(y: &Datum) -> Calc<&[Value]> {
+    match y {
+        Datum::Scalar(value) => Ok(std::slice::from_ref(value)),
+        Datum::Matrix(m) if m.rows == 1 || m.cols == 1 => Ok(&m.values),
+        _ => Err("таблица решения ОДУ требует скаляр или вектор состояния".into()),
+    }
+}
+
+fn ode_column(y: Datum) -> Calc<Datum> {
+    if matches!(&y, Datum::Matrix(matrix) if matrix.cols == 1) {
+        return Ok(y);
+    }
+    let values = ode_components(&y)?.to_vec();
+    Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+        values.len(),
+        1,
+        values,
+    )?)))
+}
+
+fn advance_adaptive_ode(
+    sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
+    mut x: Value,
+    target: Value,
+    mut y: Datum,
+    next_step: &mut f64,
+    tolerance: f64,
+) -> Calc<Datum> {
+    while x.number != target.number {
+        let remaining = target.number - x.number;
+        let distance = next_step.min(remaining.abs());
+        let next = if distance == remaining.abs() {
+            target
+        } else {
+            x.with_number(x.number + distance.copysign(remaining))?
+        };
+        let h = next.binary("minus", x)?;
+        let mid = x.binary("plus", h.multiply_number(0.5)?)?;
+        if mid.number == x.number || mid.number == next.number {
+            return Err("Rkadapt: невозможно уменьшить шаг до требуемого TOL".into());
+        }
+
+        // Two half steps estimate the error of one full RK4 step.
+        let coarse = ode_rk4_step(sample, x, &y, h)?;
+        let first = ode_rk4_step(sample, x, &y, mid.binary("minus", x)?)?;
+        let fine = ode_rk4_step(sample, mid, &first, next.binary("minus", mid)?)?;
+        let delta = ode_add_scaled(&fine, &coarse, Value::scalar(-1.)?)?;
+        let error = ode_components(&delta)?
+            .iter()
+            .zip(ode_components(&fine)?)
+            .map(|(difference, state)| {
+                let magnitude = |v: &Value| v.number.abs().max(v.imaginary.abs());
+                magnitude(difference) / magnitude(state).max(1.) / 15.
+            })
+            .fold(0., f64::max);
+        let factor = (0.9 * (tolerance / error).powf(0.2)).clamp(0.2, 4.);
+        *next_step = h.number.abs() * factor;
+        if error <= tolerance {
+            y = ode_add_scaled(&fine, &delta, Value::scalar(1. / 15.)?)?;
+            x = next;
+        }
+    }
+    Ok(y)
 }
 
 fn solve_ode(
@@ -2362,60 +2430,76 @@ fn solve_ode(
     y0: &Datum,
     x1: Value,
     steps: usize,
-    return_table: bool,
+    output: OdeOutput,
     ctx: &Context<'_>,
 ) -> Calc<Datum> {
     if x0.imaginary != 0. || x1.imaginary != 0. || !x0.compatible(x1) {
-        return Err(
-            "odesolve: границы x0 и x1 должны быть действительными одной размерности".into(),
-        );
+        return Err("решатель ОДУ: границы должны быть действительными одной размерности".into());
     }
     if steps == 0 || steps > 20_000 {
-        return Err("odesolve: число шагов должно быть от 1 до 20000".into());
+        return Err("решатель ОДУ: число интервалов должно быть от 1 до 20000".into());
     }
-    let h = (x1.number - x0.number) / steps as f64;
-    let mut y = y0.clone();
-
-    if !return_table {
-        for step in 0..steps {
-            ctx.spend(4)?;
-            let x = x0.with_number(x0.number + step as f64 * h)?;
-            y = ode_rk4_step(function, x, &y, h, ctx)?;
-        }
-        return Ok(y);
-    }
-
-    let y_cols = match &y {
-        Datum::Scalar(_) => 1,
-        Datum::Matrix(m) if m.rows == 1 || m.cols == 1 => m.values.len(),
-        _ => return Err("odesolve_table требует скалярное или векторное y0".into()),
+    let mathcad = matches!(output, OdeOutput::MathcadTable { .. });
+    let tolerance = match output {
+        OdeOutput::MathcadTable { tolerance } => tolerance,
+        _ => None,
     };
-    let cols = 1 + y_cols;
+    let mut sample = |x: Value, y: &Datum| {
+        ctx.spend(1)?;
+        let derivative = call_binary(function, x.into(), y.clone(), ctx)?;
+        if mathcad {
+            ode_column(derivative)
+        } else {
+            Ok(derivative)
+        }
+    };
+    let mut y = if mathcad {
+        ode_column(y0.clone())?
+    } else {
+        y0.clone()
+    };
+    let step = (x1.number - x0.number) / steps as f64;
+    let mut next_step = step.abs();
+    let mut table = Vec::new();
     let rows = steps + 1;
-    if rows.checked_mul(cols).is_none_or(|n| n > MAX_CELLS) {
-        return Err("odesolve_table: слишком большая результирующая таблица".into());
-    }
-    let mut table = Vec::with_capacity(rows * cols);
-    let push_row = |table: &mut Vec<Value>, xv: Value, yv: &Datum| -> Calc<()> {
-        table.push(xv);
-        match yv {
-            Datum::Scalar(v) => table.push(*v),
-            Datum::Matrix(m) => table.extend_from_slice(&m.values),
-            _ => return Err("odesolve_table: некорректное значение состояния".into()),
-        }
-        Ok(())
+    let cols = if matches!(output, OdeOutput::Final) {
+        0
+    } else {
+        ode_components(&y)?.len() + 1
     };
-    push_row(&mut table, x0, &y)?;
-    for step in 0..steps {
-        ctx.spend(4)?;
-        let x = x0.with_number(x0.number + step as f64 * h)?;
-        y = ode_rk4_step(function, x, &y, h, ctx)?;
-        let x_next = x0.with_number(x0.number + (step + 1) as f64 * h)?;
-        push_row(&mut table, x_next, &y)?;
+    if rows.checked_mul(cols).is_none_or(|n| n > MAX_CELLS) {
+        return Err("решатель ОДУ: слишком большая результирующая таблица".into());
     }
-    Ok(Datum::Matrix(Arc::new(Matrix::from_values(
-        rows, cols, table,
-    )?)))
+    if cols != 0 {
+        table.reserve_exact(rows * cols);
+        table.push(x0);
+        table.extend_from_slice(ode_components(&y)?);
+    }
+    let mut x = x0;
+    for index in 1..=steps {
+        let next = if index == steps {
+            x1
+        } else {
+            x0.with_number(x0.number + index as f64 * step)?
+        };
+        y = if let Some(tol) = tolerance {
+            advance_adaptive_ode(&mut sample, x, next, y, &mut next_step, tol)?
+        } else {
+            ode_rk4_step(&mut sample, x, &y, next.binary("minus", x)?)?
+        };
+        x = next;
+        if cols != 0 {
+            table.push(x);
+            table.extend_from_slice(ode_components(&y)?);
+        }
+    }
+    if cols == 0 {
+        Ok(y)
+    } else {
+        Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+            rows, cols, table,
+        )?)))
+    }
 }
 
 fn solve_linear_f64(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
@@ -3185,6 +3269,12 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
         ("linterp", [Datum::Matrix(vx), Datum::Matrix(vy), Datum::Scalar(x)]) => {
             Ok(linear_interp(&vx.values, &vy.values, *x)?.into())
         }
+        ("matcol", [Datum::Matrix(m), Datum::Scalar(j), Datum::Scalar(origin)]) => Ok(
+            Datum::Matrix(Arc::new(m.column(index(*j, origin.real_scalar()?)?)?)),
+        ),
+        ("matrow", [Datum::Matrix(m), Datum::Scalar(i), Datum::Scalar(origin)]) => Ok(
+            Datum::Matrix(Arc::new(m.row_vec(index(*i, origin.real_scalar()?)?)?)),
+        ),
         ("col", [Datum::Matrix(m), Datum::Scalar(j)]) => {
             let col_idx = index(*j, 0.)?;
             Ok(Datum::Matrix(Arc::new(m.column(col_idx)?)))
@@ -3235,25 +3325,59 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
         ("maximize", [Datum::Function(f), guess, lo, hi]) => {
             optimize_builtin(f, guess, Some((lo, hi)), true, ctx)
         }
+        (
+            "rkfixed",
+            [y0, Datum::Scalar(x0), Datum::Scalar(x1), Datum::Scalar(n), Datum::Function(f)],
+        ) => solve_ode(
+            f,
+            *x0,
+            y0,
+            *x1,
+            index(*n, 0.)?,
+            OdeOutput::MathcadTable { tolerance: None },
+            ctx,
+        ),
+        (
+            "Rkadapt" | "rkadapt",
+            [y0, Datum::Scalar(x0), Datum::Scalar(x1), Datum::Scalar(n), Datum::Function(f), Datum::Scalar(tol)],
+        ) => {
+            let tolerance = tol
+                .real_scalar()
+                .map_err(|_| "Rkadapt: TOL должен быть действительным безразмерным числом")?;
+            if tolerance <= 0. {
+                return Err("Rkadapt: TOL должен быть положительным числом".into());
+            }
+            solve_ode(
+                f,
+                *x0,
+                y0,
+                *x1,
+                index(*n, 0.)?,
+                OdeOutput::MathcadTable {
+                    tolerance: Some(tolerance),
+                },
+                ctx,
+            )
+        }
         ("odesolve", [Datum::Function(f), Datum::Scalar(x0), y0, Datum::Scalar(x1)]) => {
-            solve_ode(f, *x0, y0, *x1, 256, false, ctx)
+            solve_ode(f, *x0, y0, *x1, 256, OdeOutput::Final, ctx)
         }
         (
             "odesolve",
             [Datum::Function(f), Datum::Scalar(x0), y0, Datum::Scalar(x1), Datum::Scalar(n)],
         ) => {
             let steps = index(*n, 0.)?;
-            solve_ode(f, *x0, y0, *x1, steps, false, ctx)
+            solve_ode(f, *x0, y0, *x1, steps, OdeOutput::Final, ctx)
         }
         ("odesolve_table", [Datum::Function(f), Datum::Scalar(x0), y0, Datum::Scalar(x1)]) => {
-            solve_ode(f, *x0, y0, *x1, 100, true, ctx)
+            solve_ode(f, *x0, y0, *x1, 100, OdeOutput::Table, ctx)
         }
         (
             "odesolve_table",
             [Datum::Function(f), Datum::Scalar(x0), y0, Datum::Scalar(x1), Datum::Scalar(n)],
         ) => {
             let steps = index(*n, 0.)?;
-            solve_ode(f, *x0, y0, *x1, steps, true, ctx)
+            solve_ode(f, *x0, y0, *x1, steps, OdeOutput::Table, ctx)
         }
         ("identity", [Datum::Scalar(n)]) => {
             let n = index(*n, 0.)?;
