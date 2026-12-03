@@ -9,6 +9,7 @@ pub type Cache = [Option<Calc<CachedValue>>];
 pub struct CachedValue {
     pub datum: Datum,
     solver_error: Option<Value>,
+    outputs: Vec<Datum>,
 }
 
 impl From<Datum> for CachedValue {
@@ -16,6 +17,7 @@ impl From<Datum> for CachedValue {
         Self {
             datum,
             solver_error: None,
+            outputs: Vec::new(),
         }
     }
 }
@@ -23,19 +25,21 @@ impl From<Datum> for CachedValue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NameRef {
     Value(usize),
+    Projected(usize, usize),
     SolverError(usize),
 }
 
 impl NameRef {
     pub fn index(self) -> usize {
         match self {
-            Self::Value(index) | Self::SolverError(index) => index,
+            Self::Value(index) | Self::Projected(index, _) | Self::SolverError(index) => index,
         }
     }
 
     pub fn shifted(self, offset: usize) -> Self {
         match self {
             Self::Value(index) => Self::Value(index + offset),
+            Self::Projected(index, slot) => Self::Projected(index + offset, slot),
             Self::SolverError(index) => Self::SolverError(index + offset),
         }
     }
@@ -43,6 +47,20 @@ impl NameRef {
     pub fn read(self, value: &CachedValue) -> Calc<Datum> {
         match self {
             Self::Value(_) => Ok(value.datum.clone()),
+            Self::Projected(_, slot) => {
+                if let Some(output) = value.outputs.get(slot) {
+                    return Ok(output.clone());
+                }
+                let Datum::Matrix(matrix) = &value.datum else {
+                    return Err("нет компонента результата присваивания".into());
+                };
+                matrix
+                    .values
+                    .get(slot)
+                    .copied()
+                    .map(Datum::from)
+                    .ok_or_else(|| "нет компонента результата присваивания".into())
+            }
             Self::SolverError(_) => value
                 .solver_error
                 .map(Datum::from)
@@ -662,13 +680,14 @@ impl Stmt {
 pub enum Expr {
     Literal(Value),
     Ref(usize),
+    Projected(usize, usize),
     SolverError(usize),
     Param(usize),
     Local(String),
     Builtin(String, Vec<Expr>),
     Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
     Function(Arc<Function>),
-    Call(usize, Vec<Expr>),
+    Call(NameRef, Vec<Expr>),
     Matrix(usize, usize, Vec<Expr>),
     Range(Vec<Expr>),
     Index(Box<Expr>, Vec<Expr>, Box<Expr>),
@@ -679,6 +698,19 @@ pub enum Expr {
     IntegralCall(Box<IntegralCall>),
     Symbolic(Box<crate::symbolic::SymbolicProgram>, Vec<(String, usize)>),
     SolveBlock(Box<SolveBlockExpr>),
+    Unpack(Box<Expr>, usize),
+    OdeBlock(Box<OdeBlock>),
+    OdeSample(Arc<Matrix>, usize),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct OdeBlock {
+    pub variable: String,
+    pub rhs: Function,
+    pub initials: Vec<(Expr, Expr)>,
+    pub end: Expr,
+    pub intervals: Expr,
+    pub tolerance: Option<Expr>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -948,8 +980,8 @@ impl Expr {
                     inner.body.shift_refs(offset);
                 }
             }
-            Self::Call(idx, args) => {
-                *idx += offset;
+            Self::Call(reference, args) => {
+                *reference = reference.shifted(offset);
                 for arg in args {
                     arg.shift_refs(offset);
                 }
@@ -1005,6 +1037,21 @@ impl Expr {
                 }
                 root.tolerance.shift_refs(offset);
             }
+            Self::OdeSample(..) => {}
+            Self::Projected(index, _) => *index += offset,
+            Self::Unpack(value, _) => value.shift_refs(offset),
+            Self::OdeBlock(block) => {
+                block.rhs.body.shift_refs(offset);
+                for (x, y) in &mut block.initials {
+                    x.shift_refs(offset);
+                    y.shift_refs(offset);
+                }
+                block.end.shift_refs(offset);
+                block.intervals.shift_refs(offset);
+                if let Some(tol) = &mut block.tolerance {
+                    tol.shift_refs(offset);
+                }
+            }
             Self::Symbolic(_, bindings) => {
                 for (_, idx) in bindings {
                     *idx += offset;
@@ -1044,6 +1091,9 @@ impl Expr {
             context.spend(1)?;
             return eval_solve_block(block, &context);
         }
+        if let Self::OdeBlock(block) = self {
+            return block.evaluate(&context);
+        }
         self.evaluate(&context).map(CachedValue::from)
     }
 
@@ -1052,6 +1102,26 @@ impl Expr {
         match self {
             Self::Literal(value) => Ok((*value).into()),
             Self::Ref(index) => ctx.get(*index),
+            Self::Projected(index, slot) => {
+                NameRef::Projected(*index, *slot).read(ctx.entry(*index)?)
+            }
+            Self::Unpack(body, count) => {
+                let value = body.evaluate(ctx)?;
+                if !matches!(&value, Datum::Matrix(m) if (m.rows == 1 || m.cols == 1) && m.values.len() == *count)
+                {
+                    return Err(format!("присваивание требует вектор из {count} элементов"));
+                }
+                Ok(value)
+            }
+            Self::OdeBlock(block) => Ok(block.evaluate(ctx)?.datum),
+            Self::OdeSample(table, slot) => {
+                let at = ctx
+                    .params
+                    .first()
+                    .ok_or("Odesolve: нет аргумента функции")?
+                    .scalar()?;
+                interpolate_ode(table, *slot, at).map(Datum::from)
+            }
             Self::SolverError(index) => NameRef::SolverError(*index).read(ctx.entry(*index)?),
             Self::Param(index) => ctx
                 .params
@@ -1066,8 +1136,12 @@ impl Expr {
                 .map(|(_, v)| v.clone())
                 .ok_or_else(|| format!("локальная переменная {name} ещё не задана")),
             Self::Function(function) => Ok(Datum::Function(function.clone())),
-            Self::Call(index, args) => {
-                let Datum::Function(function) = ctx.get(*index)? else {
+            Self::Call(reference, args) => {
+                let value = match reference {
+                    NameRef::Value(index) => ctx.get(*index)?,
+                    other => other.read(ctx.entry(other.index())?)?,
+                };
+                let Datum::Function(function) = value else {
                     return Err("имя не является функцией".into());
                 };
                 if args.len() != function.params.len() || ctx.call_depth >= 32 {
@@ -2502,6 +2576,97 @@ fn solve_ode(
     }
 }
 
+impl OdeBlock {
+    fn evaluate(&self, ctx: &Context<'_>) -> Calc<CachedValue> {
+        let scalar = |expr: &Expr| expr.evaluate(ctx)?.scalar();
+        let x0 = scalar(&self.initials[0].0)?;
+        let mut initial_values = Vec::with_capacity(self.initials.len());
+        for (x, y) in &self.initials {
+            let at = scalar(x)?;
+            if at.imaginary != 0. || !x0.compatible(at) || x0.number != at.number {
+                return Err(
+                    "Odesolve: начальные условия должны иметь общую действительную точку".into(),
+                );
+            }
+            initial_values.push(scalar(y)?);
+        }
+        let count = initial_values.len();
+        let init = Datum::Matrix(Arc::new(Matrix::from_values(count, 1, initial_values)?));
+        let tolerance = self
+            .tolerance
+            .as_ref()
+            .map(|value| -> Calc<f64> {
+                let tol = scalar(value)?.real_scalar()?;
+                if tol <= 0. {
+                    return Err("Odesolve: TOL должен быть положительным числом".into());
+                }
+                Ok(tol)
+            })
+            .transpose()?;
+        let Datum::Matrix(table) = solve_ode(
+            &self.rhs,
+            x0,
+            &init,
+            scalar(&self.end)?,
+            index(scalar(&self.intervals)?, 0.)?,
+            OdeOutput::MathcadTable { tolerance },
+            ctx,
+        )?
+        else {
+            return Err("Odesolve: не получена таблица решения".into());
+        };
+        let outputs: Vec<_> = (0..count)
+            .map(|slot| {
+                Datum::Function(Arc::new(Function {
+                    params: vec![self.variable.clone()],
+                    body: Expr::OdeSample(table.clone(), slot + 1),
+                }))
+            })
+            .collect();
+        let datum = if count == 1 {
+            outputs[0].clone()
+        } else {
+            Datum::Matrix(table)
+        };
+        Ok(CachedValue {
+            datum,
+            solver_error: None,
+            outputs,
+        })
+    }
+}
+
+fn interpolate_ode(table: &Matrix, column: usize, at: Value) -> Calc<Value> {
+    let first = table.get(0, 0)?;
+    let last = table.get(table.rows - 1, 0)?;
+    if at.imaginary != 0.
+        || !at.compatible(first)
+        || at.number < first.number.min(last.number)
+        || at.number > first.number.max(last.number)
+    {
+        return Err("Odesolve: аргумент вне интервала или неверной размерности".into());
+    }
+    if at.number == last.number {
+        return table.get(table.rows - 1, column);
+    }
+    let ascending = first.number < last.number;
+    let (mut lo, mut hi) = (0, table.rows - 1);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if (table.get(mid, 0)?.number <= at.number) == ascending {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let a = table.get(lo, column)?;
+    let b = table.get(hi, column)?;
+    let x0 = table.get(lo, 0)?.number;
+    let x1 = table.get(hi, 0)?.number;
+    let weight = (at.number - x0) / (x1 - x0);
+    a.binary("plus", b.binary("minus", a)?.multiply_number(weight)?)
+}
+
 fn solve_linear_f64(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
     let n = b.len();
     if n == 0 || a.len() != n || a.iter().any(|row| row.len() != n) {
@@ -3025,6 +3190,7 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
             Ok(CachedValue {
                 datum: f64_vec_to_datum(&sol, scalar_out)?,
                 solver_error: Some(Value::scalar(norm)?),
+                outputs: Vec::new(),
             })
         }
         SolveMode::Minimize | SolveMode::Maximize => {

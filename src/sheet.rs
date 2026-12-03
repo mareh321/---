@@ -1,4 +1,7 @@
-use crate::eval::{CachedValue, ConstraintKind, Datum, Expr, NameRef, SolveBlockExpr, SolveMode};
+use crate::eval::{
+    CachedValue, ConstraintKind, Datum, Expr, Function, NameRef, OdeBlock, SolveBlockExpr,
+    SolveMode,
+};
 use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetDefaults, Xml, ML};
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
@@ -40,6 +43,8 @@ pub struct Region {
     pub visual: RegionVisual,
     #[cfg(feature = "mcp")]
     defines_name: bool,
+    #[cfg(feature = "mcp")]
+    named_outputs: Vec<String>,
     #[cfg(feature = "mcp")]
     sets_solver_error: bool,
     #[cfg(feature = "mcp")]
@@ -348,6 +353,156 @@ fn extract_solve_call<'a, 'input>(
     Some((mode, op, args))
 }
 
+fn ode_call<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(String, Xml<'a, 'i>)> {
+    if !named(expr, ML, "apply") {
+        return None;
+    }
+    let mut parts = elements(expr);
+    let name = identifier(parts.next()?).ok()?;
+    let args = parse::expand_sequence(parts);
+    let [argument] = args.as_slice() else {
+        return None;
+    };
+    Some((name, *argument))
+}
+
+fn ode_derivative<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(String, Xml<'a, 'i>)> {
+    if let Some((name, at)) = ode_call(expr) {
+        let state = name.strip_suffix('\'').or_else(|| name.strip_suffix('′'))?;
+        return (!state.is_empty() && !state.ends_with(['\'', '′']))
+            .then(|| (state.to_owned(), at));
+    }
+    let items = elements(expr).collect::<Vec<_>>();
+    let [op, lambda] = items.as_slice() else {
+        return None;
+    };
+    if !named(expr, ML, "apply") || !named(*op, ML, "derivative") || !named(*lambda, ML, "lambda") {
+        return None;
+    }
+    let mut parts = elements(*lambda);
+    let variables = parts.next().filter(|&node| named(node, ML, "boundVars"))?;
+    let mut names = elements(variables);
+    let independent = identifier(names.next()?).ok()?;
+    let (state, at) = ode_call(parts.next()?)?;
+    (names.next().is_none() && parts.next().is_none() && identifier(at).ok()? == independent)
+        .then_some((state, at))
+}
+
+fn native_ode_call<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(Xml<'a, 'i>, Vec<Xml<'a, 'i>>)> {
+    let body = parse::eval_operand(expr);
+    if !named(body, ML, "apply") {
+        return None;
+    }
+    let mut items = elements(body);
+    let op = items.next().filter(|&node| named(node, ML, "Odesolve"))?;
+    Some((op, parse::expand_sequence(items)))
+}
+
+fn compile_ode_block<'a, 'i>(
+    op: Xml<'a, 'i>,
+    args: &[Xml<'a, 'i>],
+    constraints: &[PendingConstraint<'a, 'i>],
+    target: &parse::Target<'_, '_>,
+    compiler: &mut Compiler<'_>,
+) -> Calc<Expr> {
+    let ([form, second], tail) = args
+        .split_first_chunk::<2>()
+        .ok_or("Odesolve: отсутствуют аргументы")?;
+    let (states, independent, end, optional_steps) = if named(*form, ML, "matrix") {
+        let [end, steps @ ..] = tail else {
+            return Err("Odesolve: отсутствует конец интервала".into());
+        };
+        (
+            parse::vector_names(*form)?,
+            identifier(*second)?,
+            *end,
+            steps,
+        )
+    } else {
+        let state = constraints
+            .iter()
+            .find_map(|(_, left, _)| ode_derivative(*left))
+            .ok_or("Odesolve: нужна производная первого порядка")?
+            .0;
+        (vec![state], identifier(*form)?, *second, tail)
+    };
+    if optional_steps.len() > 1 {
+        return Err("Odesolve: неверное число аргументов".into());
+    }
+    if !matches!(
+        target,
+        parse::Target::Variable(_) | parse::Target::Vector(_)
+    ) || target.names().len() != states.len()
+    {
+        return Err("Odesolve: число имён результата должно совпадать с числом ОДУ".into());
+    }
+    let tolerance = match op.attribute("method").unwrap_or("adams/bdf (auto)") {
+        "adaptive" => Some(compiler.expression_tolerance()?),
+        "fixed" => None,
+        method => return Err(format!("Odesolve: метод «{method}» пока не поддерживается")),
+    };
+    let mut equations = vec![None; states.len()];
+    let mut initials = vec![None; states.len()];
+    for &(kind, left, right) in constraints {
+        if kind != ConstraintKind::Eq {
+            return Err("Odesolve: ожидаются уравнения и начальные условия".into());
+        }
+        let (name, at, equation) = if let Some((name, at)) = ode_derivative(left) {
+            (name, at, true)
+        } else if let Some((name, at)) = ode_call(left) {
+            (name, at, false)
+        } else {
+            return Err("Odesolve: форма ограничения не поддерживается".into());
+        };
+        let slot = states
+            .iter()
+            .position(|state| state == &name)
+            .ok_or_else(|| format!("Odesolve: неизвестная функция {name}"))?;
+        if equation {
+            if identifier(at)? != independent || equations[slot].replace(right).is_some() {
+                return Err(format!(
+                    "Odesolve: повтор или неверная переменная в уравнении {name}"
+                ));
+            }
+        } else if initials[slot].replace((at, right)).is_some() {
+            return Err(format!("Odesolve: повтор начального условия для {name}"));
+        }
+    }
+    let rhs = equations
+        .into_iter()
+        .zip(&states)
+        .map(|(rhs, name)| {
+            let rhs = rhs.ok_or_else(|| format!("Odesolve: нет уравнения для {name}"))?;
+            compiler.ode_rhs(rhs, &independent, &states)
+        })
+        .collect::<Calc<Vec<_>>>()?;
+    let initials = initials
+        .into_iter()
+        .zip(&states)
+        .map(|(condition, name)| {
+            let (x, y) =
+                condition.ok_or_else(|| format!("Odesolve: нет начального условия для {name}"))?;
+            Ok((compiler.expression(x)?, compiler.expression(y)?))
+        })
+        .collect::<Calc<_>>()?;
+    let intervals = optional_steps
+        .first()
+        .map(|&steps| compiler.expression(steps))
+        .transpose()?
+        .unwrap_or(Expr::Literal(Value::scalar(1000.)?));
+    Ok(Expr::OdeBlock(Box::new(OdeBlock {
+        variable: independent.clone(),
+        rhs: Function {
+            params: vec![independent, "Y".into()],
+            body: Expr::Matrix(states.len(), 1, rhs),
+        },
+        initials,
+        end: compiler.expression(end)?,
+        intervals,
+        tolerance,
+    })))
+}
+
 fn compile_solve_block<'a, 'input>(
     mode: SolveMode,
     operator: Xml<'a, 'input>,
@@ -418,7 +573,7 @@ fn compile_solve_block<'a, 'input>(
             if let Some(&NameRef::Value(fn_idx)) = names.get(&fn_name) {
                 compiler.deps.push(fn_idx);
                 let call_args = var_names.iter().map(|v| Expr::Local(v.clone())).collect();
-                Some(Expr::Call(fn_idx, call_args))
+                Some(Expr::Call(NameRef::Value(fn_idx), call_args))
             } else {
                 Some(compiler.expression_with_locals(node, &var_names)?)
             }
@@ -615,6 +770,8 @@ impl Sheet {
                     #[cfg(feature = "mcp")]
                     defines_name: false,
                     #[cfg(feature = "mcp")]
+                    named_outputs: Vec::new(),
+                    #[cfg(feature = "mcp")]
                     sets_solver_error: false,
                     #[cfg(feature = "mcp")]
                     inline_math: Vec::new(),
@@ -781,6 +938,8 @@ impl Sheet {
             visual: RegionVisual::new(node),
             #[cfg(feature = "mcp")]
             defines_name: false,
+            #[cfg(feature = "mcp")]
+            named_outputs: Vec::new(),
             #[cfg(feature = "mcp")]
             sets_solver_error: false,
             #[cfg(feature = "mcp")]
@@ -962,12 +1121,51 @@ impl Sheet {
                         {
                             region.defines_name = true;
                         }
-                        let target = parse::target(*left)?;
-                        let name = target.name().to_owned();
-                        region.label = name.clone();
+                        let target = match parse::target(*left) {
+                            Ok(target) => target,
+                            Err(error) => {
+                                if native_ode_call(*expr).is_some() {
+                                    pending_solve.take();
+                                }
+                                region.label = "Определение".into();
+                                region.formula = Some(Err(error));
+                                #[cfg(feature = "mcp")]
+                                {
+                                    region.defines_name = false;
+                                    region.visual.set_formula(statement, false);
+                                }
+                                self.regions[index] = region;
+                                return Ok(());
+                            }
+                        };
+                        let output_names = target.names().to_vec();
+                        let projection = matches!(target, parse::Target::Vector(_));
+                        region.label = output_names.join(", ");
+                        #[cfg(feature = "mcp")]
+                        if projection {
+                            region.named_outputs = output_names.clone();
+                        }
                         region.snapshot = parse::snapshot(*expr);
+                        let ode = native_ode_call(*expr)
+                            .map(|(op, args)| (op, args, pending_solve.take()));
                         region.formula = Some(if disabled {
                             Err(DISABLED_CALCULATION.into())
+                        } else if let Some((op, args, constraints)) = ode {
+                            if let Some(constraints) = constraints {
+                                compile_ode_block(
+                                    op,
+                                    &args,
+                                    &constraints,
+                                    &target,
+                                    &mut Compiler {
+                                        names,
+                                        deps: &mut deps,
+                                        defaults: self.defaults,
+                                    },
+                                )
+                            } else {
+                                Err("Odesolve требует блок Given".into())
+                            }
                         } else {
                             if matches!(target, parse::Target::Variable(_)) {
                                 let input =
@@ -1025,10 +1223,17 @@ impl Sheet {
                                 result
                             }
                         });
-                        let _previous = names.insert(name, NameRef::Value(index));
-                        #[cfg(feature = "mcp")]
-                        if let Some(previous) = _previous {
-                            self.redefinitions.push((index, previous.index()));
+                        for (slot, name) in output_names.into_iter().enumerate() {
+                            let reference = if projection {
+                                NameRef::Projected(index, slot)
+                            } else {
+                                NameRef::Value(index)
+                            };
+                            let _previous = names.insert(name, reference);
+                            #[cfg(feature = "mcp")]
+                            if let Some(previous) = _previous {
+                                self.redefinitions.push((index, previous.index()));
+                            }
                         }
                     }
                     ("eval", [expr, ..]) => {
@@ -1504,8 +1709,11 @@ impl Sheet {
         let mut names = HashMap::new();
         for &idx in &self.eval_order[..chart_rank] {
             let r = &self.regions[idx];
-            if r.defines_name {
+            if r.defines_name && r.named_outputs.is_empty() {
                 names.insert(r.label.clone(), NameRef::Value(idx));
+            }
+            for (slot, name) in r.named_outputs.iter().enumerate() {
+                names.insert(name.clone(), NameRef::Projected(idx, slot));
             }
             if r.sets_solver_error {
                 names.insert("ERR".into(), NameRef::SolverError(idx));
@@ -1888,8 +2096,11 @@ impl Sheet {
         let mut names = HashMap::new();
         for &idx in &self.eval_order[..chart_rank] {
             let r = &self.regions[idx];
-            if r.defines_name {
+            if r.defines_name && r.named_outputs.is_empty() {
                 names.insert(r.label.clone(), NameRef::Value(idx));
+            }
+            for (slot, name) in r.named_outputs.iter().enumerate() {
+                names.insert(name.clone(), NameRef::Projected(idx, slot));
             }
             if r.sets_solver_error {
                 names.insert("ERR".into(), NameRef::SolverError(idx));
@@ -2795,6 +3006,103 @@ mod tests {
         sheet.full();
         assert_eq!(sheet.export_csv(2, ',', None).unwrap(), "1\n3\n");
         assert_eq!(sheet.export_csv(3, ',', None).unwrap(), "3,4\n");
+    }
+
+    #[test]
+    fn native_ode_vector_outputs_recalculate_and_interpolate() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:define><m:id>k</m:id><m:real>2</m:real></m:define></math></region>
+            <region top="2"><math><m:id>Given</m:id></math></region>
+            <region top="3"><math><m:apply><m:equal/>
+              <m:apply><m:id>a'</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:mult/><m:id>k</m:id><m:apply><m:id>a</m:id><m:id>t</m:id></m:apply></m:apply>
+            </m:apply></math></region>
+            <region top="4"><math><m:apply><m:equal/>
+              <m:apply><m:derivative/><m:lambda><m:boundVars><m:id>t</m:id></m:boundVars>
+                <m:apply><m:id>b</m:id><m:id>t</m:id></m:apply>
+              </m:lambda></m:apply><m:real>2</m:real>
+            </m:apply></math></region>
+            <region top="5"><math><m:apply><m:equal/><m:apply><m:id>b</m:id><m:real>0</m:real></m:apply><m:real>0</m:real></m:apply></math></region>
+            <region top="6"><math><m:apply><m:equal/><m:apply><m:id>a</m:id><m:real>0</m:real></m:apply><m:real>1</m:real></m:apply></math></region>
+            <region top="7"><math><m:define>
+              <m:matrix rows="2" cols="1"><m:id>f</m:id><m:id>g</m:id></m:matrix>
+              <m:apply><m:Odesolve method="adaptive"/><m:sequence>
+                <m:matrix rows="2" cols="1"><m:id>a</m:id><m:id>b</m:id></m:matrix>
+                <m:id>t</m:id><m:real>1</m:real><m:real>100</m:real>
+              </m:sequence></m:apply>
+            </m:define></math></region>
+            <region top="8"><math><m:eval><m:apply><m:id>f</m:id><m:real>0.505</m:real></m:apply></m:eval></math></region>
+            <region top="9"><math><m:eval><m:apply><m:id>g</m:id><m:real>0.505</m:real></m:apply></m:eval></math></region>
+            <region top="10"><math><m:eval><m:apply><m:id>g</m:id><m:real>1.5</m:real></m:apply></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let value = |sheet: &Sheet, index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        assert!((value(&sheet, 7) - 1.01_f64.exp()).abs() < 2e-4);
+        assert!((value(&sheet, 8) - 1.01).abs() < 1e-10);
+        assert!(sheet.display(9).unwrap_err().contains("вне интервала"));
+        sheet.set(0, Some(1.), None).unwrap();
+        assert_eq!(sheet.incremental(), 5);
+        assert!((value(&sheet, 7) - 0.505_f64.exp()).abs() < 3e-5);
+    }
+
+    #[test]
+    fn native_ode_scalar_solution_and_unsupported_method_are_local() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:id>Given</m:id></math></region>
+            <region top="2"><math><m:apply><m:equal/><m:apply><m:id>y'</m:id><m:id>t</m:id></m:apply><m:real>2</m:real></m:apply></math></region>
+            <region top="3"><math><m:apply><m:equal/><m:apply><m:id>y</m:id><m:real>1</m:real></m:apply><m:real>4</m:real></m:apply></math></region>
+            <region top="4"><math><m:define><m:id>f</m:id><m:apply>
+                <m:Odesolve method="fixed"/><m:id>t</m:id><m:real>0</m:real>
+            </m:apply></m:define></math></region>
+            <region top="5"><math><m:eval><m:apply><m:id>f</m:id><m:real>0.25</m:real></m:apply></m:eval></math></region>
+            <region top="6"><math><m:eval><m:real>42</m:real></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display_with_precision(4, Some(8)).unwrap(), "2.5");
+        let mut unsupported = Sheet::import(&xml.replace("fixed", "adams/bdf (auto)")).unwrap();
+        unsupported.full();
+        assert!(unsupported.display(3).unwrap_err().contains("adams/bdf"));
+        assert_eq!(unsupported.display(5).unwrap(), "42");
+    }
+
+    #[test]
+    fn native_ode_vector_assignment_binds_values_and_localizes_invalid_targets() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:define><m:matrix rows="2" cols="1"><m:id>a</m:id><m:id>b</m:id></m:matrix>
+              <m:matrix rows="2" cols="1"><m:real>7</m:real><m:real>8</m:real></m:matrix></m:define></math></region>
+            <region top="2"><math><m:eval><m:apply><m:plus/><m:id>a</m:id><m:id>b</m:id></m:apply></m:eval></math></region>
+            <region top="3"><math><m:define><m:matrix rows="2" cols="1"><m:id>a</m:id><m:id>b</m:id></m:matrix>
+              <m:real>1</m:real></m:define></math></region>
+            <region top="4"><math><m:eval><m:id>b</m:id></m:eval></math></region>
+            <region top="5"><math><m:define><m:matrix rows="2" cols="1"><m:id>a</m:id><m:id>a</m:id></m:matrix>
+              <m:real>1</m:real></m:define></math></region>
+            <region top="6"><math><m:eval><m:real>42</m:real></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display(1).unwrap(), "15");
+        assert!(sheet.display(2).unwrap_err().contains("вектор из 2"));
+        assert!(sheet
+            .display(3)
+            .unwrap_err()
+            .contains("зависимой формуле #3"));
+        assert!(sheet.display(4).unwrap_err().contains("повтор"));
+        assert_eq!(sheet.display(5).unwrap(), "42");
     }
 
     #[test]

@@ -186,7 +186,9 @@ mod matrix_xml_tests {
     }
 }
 
-fn expand_sequence<'a, 'i>(nodes: impl Iterator<Item = Xml<'a, 'i>>) -> Vec<Xml<'a, 'i>> {
+pub(crate) fn expand_sequence<'a, 'i>(
+    nodes: impl Iterator<Item = Xml<'a, 'i>>,
+) -> Vec<Xml<'a, 'i>> {
     let mut flat = Vec::new();
     for node in nodes {
         if named(node, ML, "sequence") {
@@ -287,18 +289,42 @@ pub enum Target<'a, 'i> {
     Variable(String),
     Function(String, Calc<Vec<String>>),
     Indexed(String, Vec<Xml<'a, 'i>>),
+    Vector(Vec<String>),
 }
 
 impl Target<'_, '_> {
-    pub fn name(&self) -> &str {
+    pub fn names(&self) -> &[String] {
         match self {
-            Self::Variable(name) | Self::Function(name, _) | Self::Indexed(name, _) => name,
+            Self::Variable(name) | Self::Function(name, _) | Self::Indexed(name, _) => {
+                std::slice::from_ref(name)
+            }
+            Self::Vector(names) => names,
         }
     }
 }
 
+pub(crate) fn vector_names(node: Xml<'_, '_>) -> Calc<Vec<String>> {
+    let (rows, cols) = dimensions(node)?;
+    if rows != 1 && cols != 1 || rows.max(cols) > 32 {
+        return Err("ожидается вектор из 1–32 имён".into());
+    }
+    let names = elements(node).map(identifier).collect::<Calc<Vec<_>>>()?;
+    if names.len() != rows.max(cols)
+        || names
+            .iter()
+            .enumerate()
+            .any(|(slot, name)| names[..slot].contains(name))
+    {
+        return Err("вектор имён содержит пропуск или повтор".into());
+    }
+    Ok(names)
+}
+
 pub fn target<'a, 'i>(node: Xml<'a, 'i>) -> Calc<Target<'a, 'i>> {
     let mut items = elements(node);
+    if named(node, ML, "matrix") {
+        return Ok(Target::Vector(vector_names(node)?));
+    }
     if named(node, ML, "function") {
         let name = identifier(items.next().ok_or("у функции нет имени")?)?;
         let args = items
@@ -371,6 +397,7 @@ impl Compiler<'_> {
             self.deps.push(reference.index());
             return Ok(match reference {
                 NameRef::Value(index) => Expr::Ref(index),
+                NameRef::Projected(index, slot) => Expr::Projected(index, slot),
                 NameRef::SolverError(index) => Expr::SolverError(index),
             });
         }
@@ -383,6 +410,10 @@ impl Compiler<'_> {
         value
             .map(Expr::Literal)
             .ok_or_else(|| format!("неизвестное имя {name}"))
+    }
+
+    pub(crate) fn expression_tolerance(&mut self) -> Calc<Expr> {
+        self.resolve_name("TOL".into(), &[], &[])
     }
 
     fn integral_bound(
@@ -553,6 +584,9 @@ impl Compiler<'_> {
     pub fn definition(&mut self, target: Target<'_, '_>, node: Xml<'_, '_>) -> Calc<Expr> {
         match target {
             Target::Variable(_) => self.expression(node),
+            Target::Vector(names) => {
+                Ok(Expr::Unpack(Box::new(self.expression(node)?), names.len()))
+            }
             Target::Function(_, params) => {
                 let params = params?;
                 if params.len() > 32
@@ -591,6 +625,17 @@ impl Compiler<'_> {
     pub fn expression(&mut self, node: Xml<'_, '_>) -> Calc<Expr> {
         let mut locals = Vec::new();
         self.compile(node, &[], &mut locals, 0)
+    }
+
+    pub(crate) fn ode_rhs(
+        &mut self,
+        node: Xml<'_, '_>,
+        independent: &str,
+        states: &[String],
+    ) -> Calc<Expr> {
+        let params = [independent.to_owned(), "\0ode".to_owned()];
+        let mut locals = states.iter().map(|name| format!("\0ode:{name}")).collect();
+        self.compile(node, &params, &mut locals, 0)
     }
 
     pub fn expression_with_locals(
@@ -845,6 +890,23 @@ impl Compiler<'_> {
                 } else {
                     kind(operator).into()
                 };
+                if is_call && params.get(1).is_some_and(|param| param == "\0ode") {
+                    let key = format!("\0ode:{name}");
+                    if let Some(slot) = locals.iter().position(|local| local == &key) {
+                        if !matches!(args.as_slice(), [arg] if identifier(*arg).as_deref() == Ok(params[0].as_str()))
+                        {
+                            return Err(format!(
+                                "Odesolve: вызов {name} должен использовать {}",
+                                params[0]
+                            ));
+                        }
+                        return Ok(Expr::Index(
+                            Box::new(Expr::Param(1)),
+                            vec![Expr::Literal(Value::scalar(slot as f64)?)],
+                            Box::new(Expr::Literal(Value::scalar(0.)?)),
+                        ));
+                    }
+                }
                 if is_call && name == "root" && !self.names.contains_key("root") {
                     if let [body, variable, a, b] = args.as_slice() {
                         let variable = identifier(*variable)?;
@@ -891,8 +953,9 @@ impl Compiler<'_> {
                     .map(|n| self.compile(n, params, locals, depth + 1))
                     .collect::<Calc<Vec<_>>>()?;
                 if is_call {
-                    if let Some(index) = self.reference(&name) {
-                        return Ok(Expr::Call(index, args));
+                    if let Some(&reference) = self.names.get(&name) {
+                        self.deps.push(reference.index());
+                        return Ok(Expr::Call(reference, args));
                     }
                     if matches!(name.as_str(), "Rkadapt" | "rkadapt") && args.len() == 5 {
                         args.push(self.resolve_name("TOL".into(), params, locals)?);
