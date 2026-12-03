@@ -285,6 +285,88 @@ pub fn display_unit<'a, 'i>(node: Xml<'a, 'i>) -> Option<Xml<'a, 'i>> {
         .filter(|&n| !named(n, ML, "placeholder"))
 }
 
+pub(crate) struct OdeTerm<'a, 'i> {
+    pub name: String,
+    pub order: usize,
+    pub point: Xml<'a, 'i>,
+}
+
+pub(crate) fn ode_term<'a, 'i>(node: Xml<'a, 'i>) -> Option<OdeTerm<'a, 'i>> {
+    if !named(node, ML, "apply") {
+        return None;
+    }
+    let mut parts = elements(node);
+    let op = parts.next()?;
+    if named(op, ML, "id") {
+        let full = identifier(op).ok()?;
+        let name = full.trim_end_matches(['\'', '′']);
+        let order = full[name.len()..].chars().count();
+        let args = expand_sequence(parts);
+        let [point] = args.as_slice() else {
+            return None;
+        };
+        return (!name.is_empty()).then(|| OdeTerm {
+            name: name.to_owned(),
+            order,
+            point: *point,
+        });
+    }
+    if !named(op, ML, "derivative") {
+        return None;
+    }
+    let lambda = parts.next().filter(|&node| named(node, ML, "lambda"))?;
+    let order = if let Some(degree) = parts.next() {
+        if !named(degree, ML, "degree") {
+            return None;
+        }
+        let mut values = elements(degree);
+        let value = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        if named(value, ML, "placeholder") {
+            1
+        } else {
+            let number = real(value).ok()?;
+            if number <= 0. || number.fract() != 0. || number > 32. {
+                return None;
+            }
+            number as usize
+        }
+    } else {
+        1
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut parts = elements(lambda);
+    let vars = parts.next().filter(|&node| named(node, ML, "boundVars"))?;
+    let mut names = elements(vars);
+    let independent = identifier(names.next()?).ok()?;
+    let body = parts.next()?;
+    if !named(body, ML, "apply")
+        || !elements(body)
+            .next()
+            .is_some_and(|node| named(node, ML, "id"))
+    {
+        return None;
+    }
+    let term = ode_term(body)?;
+    (names.next().is_none()
+        && parts.next().is_none()
+        && term.order == 0
+        && identifier(term.point).ok()? == independent)
+        .then_some(OdeTerm { order, ..term })
+}
+
+pub(crate) fn ode_slot(slot: usize) -> Calc<Expr> {
+    Ok(Expr::Index(
+        Box::new(Expr::Param(1)),
+        vec![Expr::Literal(Value::scalar(slot as f64)?)],
+        Box::new(Expr::Literal(Value::scalar(0.)?)),
+    ))
+}
+
 pub enum Target<'a, 'i> {
     Variable(String),
     Function(String, Calc<Vec<String>>),
@@ -631,10 +713,13 @@ impl Compiler<'_> {
         &mut self,
         node: Xml<'_, '_>,
         independent: &str,
-        states: &[String],
+        states: &[(String, usize)],
     ) -> Calc<Expr> {
         let params = [independent.to_owned(), "\0ode".to_owned()];
-        let mut locals = states.iter().map(|name| format!("\0ode:{name}")).collect();
+        let mut locals = states
+            .iter()
+            .flat_map(|(name, count)| (0..*count).map(move |order| format!("\0ode:{name}:{order}")))
+            .collect();
         self.compile(node, &params, &mut locals, 0)
     }
 
@@ -867,6 +952,27 @@ impl Compiler<'_> {
                 if args.len() > 32 {
                     return Err("слишком много аргументов".into());
                 }
+                if params.get(1).is_some_and(|param| param == "\0ode") {
+                    if let Some(term) = ode_term(node) {
+                        let prefix = format!("\0ode:{}:", term.name);
+                        let key = format!("{prefix}{}", term.order);
+                        if let Some(slot) = locals.iter().position(|local| local == &key) {
+                            if identifier(term.point).as_deref() != Ok(params[0].as_str()) {
+                                return Err(format!(
+                                    "Odesolve: вызов {} должен использовать {}",
+                                    term.name, params[0]
+                                ));
+                            }
+                            return ode_slot(slot);
+                        }
+                        if locals.iter().any(|local| local.starts_with(&prefix)) {
+                            return Err(format!(
+                                "Odesolve: производная порядка {} для {} не выражена явно",
+                                term.order, term.name
+                            ));
+                        }
+                    }
+                }
                 let tag = kind(operator);
                 if matches!(tag, "derivative" | "integral" | "summation" | "product") {
                     return self.compile_calculus(operator, &args, params, locals, depth);
@@ -890,23 +996,6 @@ impl Compiler<'_> {
                 } else {
                     kind(operator).into()
                 };
-                if is_call && params.get(1).is_some_and(|param| param == "\0ode") {
-                    let key = format!("\0ode:{name}");
-                    if let Some(slot) = locals.iter().position(|local| local == &key) {
-                        if !matches!(args.as_slice(), [arg] if identifier(*arg).as_deref() == Ok(params[0].as_str()))
-                        {
-                            return Err(format!(
-                                "Odesolve: вызов {name} должен использовать {}",
-                                params[0]
-                            ));
-                        }
-                        return Ok(Expr::Index(
-                            Box::new(Expr::Param(1)),
-                            vec![Expr::Literal(Value::scalar(slot as f64)?)],
-                            Box::new(Expr::Literal(Value::scalar(0.)?)),
-                        ));
-                    }
-                }
                 if is_call && name == "root" && !self.names.contains_key("root") {
                     if let [body, variable, a, b] = args.as_slice() {
                         let variable = identifier(*variable)?;

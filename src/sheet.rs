@@ -353,39 +353,117 @@ fn extract_solve_call<'a, 'input>(
     Some((mode, op, args))
 }
 
-fn ode_call<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(String, Xml<'a, 'i>)> {
-    if !named(expr, ML, "apply") {
-        return None;
-    }
-    let mut parts = elements(expr);
-    let name = identifier(parts.next()?).ok()?;
-    let args = parse::expand_sequence(parts);
-    let [argument] = args.as_slice() else {
-        return None;
-    };
-    Some((name, *argument))
+struct OdeEquation<'a, 'i> {
+    name: String,
+    order: usize,
+    left_sign: bool,
+    coefficient: Option<Xml<'a, 'i>>,
+    remaining: Vec<(bool, Xml<'a, 'i>)>,
+    right: Xml<'a, 'i>,
 }
 
-fn ode_derivative<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(String, Xml<'a, 'i>)> {
-    if let Some((name, at)) = ode_call(expr) {
-        let state = name.strip_suffix('\'').or_else(|| name.strip_suffix('′'))?;
-        return (!state.is_empty() && !state.ends_with(['\'', '′']))
-            .then(|| (state.to_owned(), at));
+fn ode_additive_terms<'a, 'i>(
+    node: Xml<'a, 'i>,
+    positive: bool,
+    depth: usize,
+    terms: &mut Vec<(bool, Xml<'a, 'i>)>,
+) -> Calc<()> {
+    if depth > 64 || terms.len() >= 128 {
+        return Err("Odesolve: слишком длинная левая часть уравнения".into());
     }
-    let items = elements(expr).collect::<Vec<_>>();
-    let [op, lambda] = items.as_slice() else {
-        return None;
-    };
-    if !named(expr, ML, "apply") || !named(*op, ML, "derivative") || !named(*lambda, ML, "lambda") {
+    let mut parts = elements(node);
+    if named(node, ML, "parens") {
+        if let Some(inner) = parts.next().filter(|_| parts.next().is_none()) {
+            return ode_additive_terms(inner, positive, depth + 1, terms);
+        }
+    }
+    if named(node, ML, "apply") {
+        if let Some(op) = parts.next() {
+            let args = parse::expand_sequence(parts);
+            match (kind(op), args.as_slice()) {
+                ("plus", [_, _, ..]) => {
+                    for term in args {
+                        ode_additive_terms(term, positive, depth + 1, terms)?;
+                    }
+                    return Ok(());
+                }
+                ("minus", [a, b]) => {
+                    ode_additive_terms(*a, positive, depth + 1, terms)?;
+                    return ode_additive_terms(*b, !positive, depth + 1, terms);
+                }
+                ("neg" | "minus", [term]) => {
+                    return ode_additive_terms(*term, !positive, depth + 1, terms);
+                }
+                _ => {}
+            }
+        }
+    }
+    terms.push((positive, node));
+    Ok(())
+}
+
+fn ode_derivative_factor<'a, 'i>(
+    node: Xml<'a, 'i>,
+) -> Option<(parse::OdeTerm<'a, 'i>, Option<Xml<'a, 'i>>)> {
+    let derivative = |node| parse::ode_term(node).filter(|term| term.order > 0);
+    if let Some(term) = derivative(node) {
+        return Some((term, None));
+    }
+    if !named(node, ML, "apply") {
         return None;
     }
-    let mut parts = elements(*lambda);
-    let variables = parts.next().filter(|&node| named(node, ML, "boundVars"))?;
-    let mut names = elements(variables);
-    let independent = identifier(names.next()?).ok()?;
-    let (state, at) = ode_call(parts.next()?)?;
-    (names.next().is_none() && parts.next().is_none() && identifier(at).ok()? == independent)
-        .then_some((state, at))
+    let mut parts = elements(node);
+    parts.next().filter(|&n| named(n, ML, "mult"))?;
+    let args = parse::expand_sequence(parts);
+    let [a, b] = args.as_slice() else { return None };
+    match (derivative(*a), derivative(*b)) {
+        (Some(term), None) => Some((term, Some(*b))),
+        (None, Some(term)) => Some((term, Some(*a))),
+        _ => None,
+    }
+}
+
+fn ode_equation<'a, 'i>(
+    left: Xml<'a, 'i>,
+    right: Xml<'a, 'i>,
+    independent: &str,
+) -> Calc<OdeEquation<'a, 'i>> {
+    let mut terms = Vec::new();
+    ode_additive_terms(left, true, 0, &mut terms)?;
+    let mut highest: Option<(usize, usize, String, Option<Xml<'a, 'i>>)> = None;
+    let mut ambiguous = false;
+    for (index, &(_, term)) in terms.iter().enumerate() {
+        let Some((derivative, coefficient)) = ode_derivative_factor(term) else {
+            continue;
+        };
+        if identifier(derivative.point).as_deref() != Ok(independent) {
+            continue;
+        }
+        let order = derivative.order;
+        if highest.as_ref().is_none_or(|(best, ..)| order > *best) {
+            highest = Some((order, index, derivative.name, coefficient));
+            ambiguous = false;
+        } else if highest.as_ref().is_some_and(|(best, ..)| order == *best) {
+            ambiguous = true;
+        }
+    }
+    let (order, index, name, coefficient) =
+        highest.ok_or("Odesolve: в левой части нужна явно выделяемая производная")?;
+    if ambiguous {
+        return Err("Odesolve: несколько слагаемых со старшей производной".into());
+    }
+    if order > 5 {
+        return Err("Odesolve: поддерживаются уравнения до пятого порядка".into());
+    }
+    let (left_sign, _) = terms.remove(index);
+    Ok(OdeEquation {
+        name,
+        order,
+        left_sign,
+        coefficient,
+        remaining: terms,
+        right,
+    })
 }
 
 fn native_ode_call<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(Xml<'a, 'i>, Vec<Xml<'a, 'i>>)> {
@@ -408,83 +486,132 @@ fn compile_ode_block<'a, 'i>(
     let ([form, second], tail) = args
         .split_first_chunk::<2>()
         .ok_or("Odesolve: отсутствуют аргументы")?;
-    let (states, independent, end, optional_steps) = if named(*form, ML, "matrix") {
+    let (output_states, independent, end, optional_steps) = if named(*form, ML, "matrix") {
         let [end, steps @ ..] = tail else {
             return Err("Odesolve: отсутствует конец интервала".into());
         };
         (
-            parse::vector_names(*form)?,
+            Some(parse::vector_names(*form)?),
             identifier(*second)?,
             *end,
             steps,
         )
     } else {
-        let state = constraints
-            .iter()
-            .find_map(|(_, left, _)| ode_derivative(*left))
-            .ok_or("Odesolve: нужна производная первого порядка")?
-            .0;
-        (vec![state], identifier(*form)?, *second, tail)
+        (None, identifier(*form)?, *second, tail)
     };
     if optional_steps.len() > 1 {
         return Err("Odesolve: неверное число аргументов".into());
-    }
-    if !matches!(
-        target,
-        parse::Target::Variable(_) | parse::Target::Vector(_)
-    ) || target.names().len() != states.len()
-    {
-        return Err("Odesolve: число имён результата должно совпадать с числом ОДУ".into());
     }
     let tolerance = match op.attribute("method").unwrap_or("adams/bdf (auto)") {
         "adaptive" => Some(compiler.expression_tolerance()?),
         "fixed" => None,
         method => return Err(format!("Odesolve: метод «{method}» пока не поддерживается")),
     };
-    let mut equations = vec![None; states.len()];
-    let mut initials = vec![None; states.len()];
+    let mut equations = HashMap::new();
+    let mut initial_conditions = HashMap::new();
+    let mut order_in_sheet = Vec::new();
     for &(kind, left, right) in constraints {
         if kind != ConstraintKind::Eq {
             return Err("Odesolve: ожидаются уравнения и начальные условия".into());
         }
-        let (name, at, equation) = if let Some((name, at)) = ode_derivative(left) {
-            (name, at, true)
-        } else if let Some((name, at)) = ode_call(left) {
-            (name, at, false)
-        } else {
-            return Err("Odesolve: форма ограничения не поддерживается".into());
-        };
-        let slot = states
-            .iter()
-            .position(|state| state == &name)
-            .ok_or_else(|| format!("Odesolve: неизвестная функция {name}"))?;
-        if equation {
-            if identifier(at)? != independent || equations[slot].replace(right).is_some() {
-                return Err(format!(
-                    "Odesolve: повтор или неверная переменная в уравнении {name}"
-                ));
+        if let Some(term) = parse::ode_term(left) {
+            if identifier(term.point).as_deref() != Ok(independent.as_str()) {
+                let key = (term.name, term.order);
+                if initial_conditions
+                    .insert(key.clone(), (term.point, right))
+                    .is_some()
+                {
+                    return Err(format!(
+                        "Odesolve: повтор начального условия для {} порядка {}",
+                        key.0, key.1
+                    ));
+                }
+                continue;
             }
-        } else if initials[slot].replace((at, right)).is_some() {
-            return Err(format!("Odesolve: повтор начального условия для {name}"));
         }
+        let equation = ode_equation(left, right, &independent)?;
+        let name = equation.name.clone();
+        if equations.insert(name.clone(), equation).is_some() {
+            return Err(format!("Odesolve: повтор уравнения для {name}"));
+        }
+        order_in_sheet.push(name);
     }
-    let rhs = equations
+    let output_count = target.names().len();
+    let output_names = output_states.unwrap_or_else(|| {
+        if output_count == 1 {
+            order_in_sheet
+        } else {
+            Vec::new()
+        }
+    });
+    if !matches!(
+        target,
+        parse::Target::Variable(_) | parse::Target::Vector(_)
+    ) || output_count != output_names.len()
+        || output_count != equations.len()
+    {
+        return Err("Odesolve: число имён результата должно совпадать с числом ОДУ".into());
+    }
+    let equations = output_names
         .into_iter()
-        .zip(&states)
-        .map(|(rhs, name)| {
-            let rhs = rhs.ok_or_else(|| format!("Odesolve: нет уравнения для {name}"))?;
-            compiler.ode_rhs(rhs, &independent, &states)
+        .map(|name| {
+            equations
+                .remove(&name)
+                .ok_or_else(|| format!("Odesolve: нет уравнения для {name}"))
         })
         .collect::<Calc<Vec<_>>>()?;
-    let initials = initials
-        .into_iter()
-        .zip(&states)
-        .map(|(condition, name)| {
-            let (x, y) =
-                condition.ok_or_else(|| format!("Odesolve: нет начального условия для {name}"))?;
-            Ok((compiler.expression(x)?, compiler.expression(y)?))
-        })
-        .collect::<Calc<_>>()?;
+    let states: Vec<_> = equations
+        .iter()
+        .map(|eq| (eq.name.clone(), eq.order))
+        .collect();
+    let count: usize = states.iter().map(|(_, order)| *order).sum();
+    if count > 32 {
+        return Err("Odesolve: система после приведения содержит больше 32 компонент".into());
+    }
+    let mut rhs = Vec::with_capacity(count);
+    let mut initials = Vec::with_capacity(count);
+    let mut result_slots = Vec::with_capacity(output_count);
+    for equation in equations {
+        result_slots.push(rhs.len());
+        for order in 0..equation.order {
+            let (x, y) = initial_conditions
+                .remove(&(equation.name.clone(), order))
+                .ok_or_else(|| {
+                    format!(
+                        "Odesolve: нет начального условия для {} порядка {order}",
+                        equation.name
+                    )
+                })?;
+            initials.push((compiler.expression(x)?, compiler.expression(y)?));
+            if order + 1 < equation.order {
+                rhs.push(parse::ode_slot(rhs.len() + 1)?);
+            }
+        }
+        let mut highest = compiler.ode_rhs(equation.right, &independent, &states)?;
+        for (positive, term) in equation.remaining {
+            let op = if positive { "minus" } else { "plus" };
+            highest = Expr::Builtin(
+                op.into(),
+                vec![highest, compiler.ode_rhs(term, &independent, &states)?],
+            );
+        }
+        if !equation.left_sign {
+            highest = Expr::Builtin("neg".into(), vec![highest]);
+        }
+        if let Some(coefficient) = equation.coefficient {
+            highest = Expr::Builtin(
+                "div".into(),
+                vec![
+                    highest,
+                    compiler.ode_rhs(coefficient, &independent, &states)?,
+                ],
+            );
+        }
+        rhs.push(highest);
+    }
+    if !initial_conditions.is_empty() {
+        return Err("Odesolve: лишнее начальное условие".into());
+    }
     let intervals = optional_steps
         .first()
         .map(|&steps| compiler.expression(steps))
@@ -494,9 +621,10 @@ fn compile_ode_block<'a, 'i>(
         variable: independent.clone(),
         rhs: Function {
             params: vec![independent, "Y".into()],
-            body: Expr::Matrix(states.len(), 1, rhs),
+            body: Expr::Matrix(count, 1, rhs),
         },
         initials,
+        result_slots,
         end: compiler.expression(end)?,
         intervals,
         tolerance,
@@ -3103,6 +3231,109 @@ mod tests {
             .contains("зависимой формуле #3"));
         assert!(sheet.display(4).unwrap_err().contains("повтор"));
         assert_eq!(sheet.display(5).unwrap(), "42");
+    }
+
+    #[test]
+    fn native_ode_second_order_rearranges_and_uses_initial_velocity() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:id>Given</m:id></math></region>
+            <region top="2"><math><m:apply><m:equal/>
+              <m:apply><m:plus/>
+                <m:apply><m:mult/><m:real>2</m:real>
+                  <m:apply><m:derivative/><m:lambda><m:boundVars><m:id>t</m:id></m:boundVars>
+                    <m:apply><m:id>x</m:id><m:id>t</m:id></m:apply>
+                  </m:lambda><m:degree><m:real>2</m:real></m:degree></m:apply>
+                </m:apply>
+                <m:apply><m:mult/><m:real>4</m:real><m:apply><m:id>x'</m:id><m:id>t</m:id></m:apply></m:apply>
+                <m:apply><m:mult/><m:real>4</m:real><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply>
+              </m:apply>
+              <m:real>0</m:real>
+            </m:apply></math></region>
+            <region top="3"><math><m:apply><m:equal/><m:apply><m:id>x'</m:id><m:real>0</m:real></m:apply><m:real>0</m:real></m:apply></math></region>
+            <region top="4"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:real>0</m:real></m:apply><m:real>1</m:real></m:apply></math></region>
+            <region top="5"><math><m:define><m:id>f</m:id>
+              <m:apply><m:Odesolve method="adaptive"/><m:id>t</m:id><m:real>2</m:real><m:real>200</m:real></m:apply>
+            </m:define></math></region>
+            <region top="6"><math><m:eval><m:apply><m:id>f</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let actual = sheet.datum_for_export(5).unwrap().scalar().unwrap().number;
+        let expected = (-1_f64).exp() * (1_f64.cos() + 1_f64.sin());
+        assert!((actual - expected).abs() < 1e-8);
+        let invalid = xml.replace(
+            "<m:id>x'</m:id><m:real>0</m:real>",
+            "<m:id>x'</m:id><m:real>1</m:real>",
+        );
+        let mut sheet = Sheet::import(&invalid).unwrap();
+        sheet.full();
+        assert!(sheet
+            .display(4)
+            .unwrap_err()
+            .contains("общую действительную точку"));
+    }
+
+    #[test]
+    fn native_ode_mixed_orders_publish_only_requested_functions() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:id>Given</m:id></math></region>
+            <region top="2"><math><m:apply><m:equal/>
+              <m:apply><m:id>x''</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:neg/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply>
+            </m:apply></math></region>
+            <region top="3"><math><m:apply><m:equal/><m:apply><m:id>z'</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:derivative/><m:lambda><m:boundVars><m:id>t</m:id></m:boundVars>
+                <m:apply><m:id>x</m:id><m:id>t</m:id></m:apply>
+              </m:lambda></m:apply>
+            </m:apply></math></region>
+            <region top="4"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:real>0</m:real></m:apply><m:real>1</m:real></m:apply></math></region>
+            <region top="5"><math><m:apply><m:equal/><m:apply><m:id>x'</m:id><m:real>0</m:real></m:apply><m:real>0</m:real></m:apply></math></region>
+            <region top="6"><math><m:apply><m:equal/><m:apply><m:id>z</m:id><m:real>0</m:real></m:apply><m:real>0</m:real></m:apply></math></region>
+            <region top="7"><math><m:define>
+              <m:matrix rows="2" cols="1"><m:id>u</m:id><m:id>v</m:id></m:matrix>
+              <m:apply><m:Odesolve method="fixed"/><m:sequence>
+                <m:matrix rows="2" cols="1"><m:id>z</m:id><m:id>x</m:id></m:matrix>
+                <m:id>t</m:id><m:real>1</m:real><m:real>100</m:real>
+              </m:sequence></m:apply>
+            </m:define></math></region>
+            <region top="8"><math><m:eval><m:apply><m:id>u</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+            <region top="9"><math><m:eval><m:apply><m:id>v</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let value = |index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        assert!((value(7) - (1_f64.cos() - 1.)).abs() < 1e-9);
+        assert!((value(8) - 1_f64.cos()).abs() < 1e-9);
+        assert_eq!(
+            sheet
+                .export_csv(6, ',', None)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+            "0,0,1"
+        );
+        let omitted = xml.replace(
+            "<m:id>x'</m:id><m:real>0</m:real>",
+            "<m:id>x''</m:id><m:real>0</m:real>",
+        );
+        let mut sheet = Sheet::import(&omitted).unwrap();
+        sheet.full();
+        assert!(sheet
+            .display(6)
+            .unwrap_err()
+            .contains("нет начального условия для x порядка 1"));
     }
 
     #[test]

@@ -708,6 +708,7 @@ pub struct OdeBlock {
     pub variable: String,
     pub rhs: Function,
     pub initials: Vec<(Expr, Expr)>,
+    pub result_slots: Vec<usize>,
     pub end: Expr,
     pub intervals: Expr,
     pub tolerance: Option<Expr>,
@@ -2615,18 +2616,28 @@ impl OdeBlock {
         else {
             return Err("Odesolve: не получена таблица решения".into());
         };
-        let outputs: Vec<_> = (0..count)
-            .map(|slot| {
+        let outputs: Vec<_> = self
+            .result_slots
+            .iter()
+            .map(|&slot| {
                 Datum::Function(Arc::new(Function {
                     params: vec![self.variable.clone()],
                     body: Expr::OdeSample(table.clone(), slot + 1),
                 }))
             })
             .collect();
-        let datum = if count == 1 {
+        let datum = if outputs.len() == 1 {
             outputs[0].clone()
-        } else {
+        } else if outputs.len() == count {
             Datum::Matrix(table)
+        } else {
+            let cols = outputs.len() + 1;
+            let mut rows = Vec::with_capacity(table.rows * cols);
+            for row in table.values.chunks_exact(table.cols) {
+                rows.push(row[0]);
+                rows.extend(self.result_slots.iter().map(|&slot| row[slot + 1]));
+            }
+            Datum::Matrix(Arc::new(Matrix::from_values(table.rows, cols, rows)?))
         };
         Ok(CachedValue {
             datum,
