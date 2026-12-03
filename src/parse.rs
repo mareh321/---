@@ -418,19 +418,29 @@ impl Compiler<'_> {
 
         // Limits and the differentiation point belong to the enclosing expression.
         let domain = if operator == "derivative" {
-            if let Some(degree) = limit {
-                let mut values = elements(degree);
-                if !named(degree, ML, "degree")
-                    || !values
+            let order = limit
+                .map(|degree| {
+                    let mut values = elements(degree);
+                    let value = values
                         .next()
-                        .filter(|&value| named(value, ML, "real"))
-                        .is_some_and(|value| real(value) == Ok(1.))
-                    || values.next().is_some()
-                {
-                    return Err("поддерживается только производная первого порядка".into());
-                }
+                        .filter(|_| named(degree, ML, "degree") && values.next().is_none())
+                        .ok_or("производная требует одно выражение порядка")?;
+                    self.compile(value, params, locals, depth + 1)
+                })
+                .transpose()?;
+            CalculusDomain::Derivative {
+                point: self.resolve_name(variable.clone(), params, locals)?,
+                order,
             }
-            CalculusDomain::Derivative(self.resolve_name(variable.clone(), params, locals)?)
+        } else if limit.is_none() && matches!(operator, "summation" | "product") {
+            CalculusDomain::RangeFold {
+                range: self.resolve_name(variable.clone(), params, locals)?,
+                op: if operator == "summation" {
+                    "plus"
+                } else {
+                    "mult"
+                },
+            }
         } else {
             let bounds = limit
                 .filter(|&node| named(node, ML, "bounds"))

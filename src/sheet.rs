@@ -2516,6 +2516,53 @@ mod tests {
     }
 
     #[test]
+    fn native_calculus_higher_derivative_and_range_operators() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:define><m:id>x</m:id><m:real>2</m:real></m:define></math></region>
+            <region top="2"><math><m:define><m:id>n</m:id><m:real>3</m:real></m:define></math></region>
+            <region top="3"><math><m:eval><m:apply><m:derivative/>
+              <m:lambda><m:boundVars><m:id>x</m:id></m:boundVars>
+                <m:apply><m:pow/><m:id>x</m:id><m:real>5</m:real></m:apply>
+              </m:lambda><m:degree><m:id>n</m:id></m:degree>
+            </m:apply></m:eval></math></region>
+            <region top="4"><math><m:define><m:id>j</m:id>
+              <m:range><m:real>2</m:real><m:real>1.5</m:real><m:real>1</m:real></m:range>
+            </m:define></math></region>
+            <region top="5"><math><m:eval><m:apply><m:summation/>
+              <m:lambda><m:boundVars><m:id>j</m:id></m:boundVars>
+                <m:apply><m:mult/><m:id>j</m:id><m:id>x</m:id></m:apply>
+              </m:lambda>
+            </m:apply></m:eval></math></region>
+            <region top="6"><math><m:eval><m:apply><m:product/>
+              <m:lambda><m:boundVars><m:id>j</m:id></m:boundVars><m:id>j</m:id></m:lambda>
+            </m:apply></m:eval></math></region>
+            <region top="7"><math><m:eval><m:apply><m:summation/>
+              <m:lambda><m:boundVars><m:id>x</m:id></m:boundVars><m:id>x</m:id></m:lambda>
+            </m:apply></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let derivative =
+            |sheet: &Sheet| sheet.datum_for_export(2).unwrap().scalar().unwrap().number;
+        assert!((derivative(&sheet) - 240.).abs() < 1e-4);
+        assert_eq!(sheet.display(4).unwrap(), "9");
+        assert_eq!(sheet.display(5).unwrap(), "3");
+        assert!(sheet
+            .display(6)
+            .unwrap_err()
+            .contains("переменной диапазона"));
+        sheet.set(0, Some(1.), None).unwrap();
+        assert_eq!(sheet.incremental(), 4);
+        assert!((derivative(&sheet) - 60.).abs() < 1e-4);
+        assert_eq!(sheet.display(4).unwrap(), "4.5");
+        sheet.set(1, Some(2.), None).unwrap();
+        assert_eq!(sheet.incremental(), 2);
+        assert!((derivative(&sheet) - 20.).abs() < 1e-6);
+    }
+
+    #[test]
     fn sorts_aligned_regions_and_keeps_prior_bindings() {
         let mut sheet = Sheet::import(r#"
             <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"

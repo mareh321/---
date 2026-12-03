@@ -697,10 +697,11 @@ pub struct CalculusExpr {
 
 #[derive(Debug, PartialEq)]
 pub enum CalculusDomain {
-    Derivative(Expr),
+    Derivative { point: Expr, order: Option<Expr> },
     Integral([Expr; 2]),
     Sum([Expr; 2]),
     Product([Expr; 2]),
+    RangeFold { range: Expr, op: &'static str },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -925,7 +926,13 @@ impl Expr {
             Self::Calculus(calc) => {
                 calc.body.shift_refs(offset);
                 match &mut calc.domain {
-                    CalculusDomain::Derivative(point) => point.shift_refs(offset),
+                    CalculusDomain::Derivative { point, order } => {
+                        point.shift_refs(offset);
+                        if let Some(order) = order {
+                            order.shift_refs(offset);
+                        }
+                    }
+                    CalculusDomain::RangeFold { range, .. } => range.shift_refs(offset),
                     CalculusDomain::Integral(limits)
                     | CalculusDomain::Sum(limits)
                     | CalculusDomain::Product(limits) => {
@@ -1148,7 +1155,19 @@ impl CalculusExpr {
         };
         let scalar = |expr: &Expr| expr.evaluate(ctx)?.scalar();
         match &self.domain {
-            CalculusDomain::Derivative(point) => numeric_diff(&mut sample, scalar(point)?),
+            CalculusDomain::Derivative { point, order } => {
+                let order = order.as_ref().map(scalar).transpose()?;
+                numeric_diff(&mut sample, scalar(point)?, order, ctx)
+            }
+            CalculusDomain::RangeFold { range, op } => {
+                let Datum::Range(span) = range.evaluate(ctx)? else {
+                    return Err(format!(
+                        "«{}» должна быть переменной диапазона",
+                        self.variable
+                    ));
+                };
+                fold_range(&mut sample, span, op, ctx)
+            }
             CalculusDomain::Integral([start, end]) => {
                 numeric_integ(&mut sample, scalar(start)?, scalar(end)?, ctx)
             }
@@ -1177,10 +1196,61 @@ fn call_unary(function: &Function, x: Value, ctx: &Context<'_>) -> Calc<Value> {
         .scalar()
 }
 
-fn numeric_diff(sample: &mut impl FnMut(Value) -> Calc<Value>, x0: Value) -> Calc<Value> {
+fn numeric_diff(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    x0: Value,
+    order: Option<Value>,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
     if x0.imaginary != 0. {
         return Err("diff требует действительную точку дифференцирования".into());
     }
+    let order = order.map_or(Ok(1.), Value::real_scalar)?;
+    let coefficients: &[f64] = match order {
+        1. => {
+            ctx.spend(4)?;
+            return first_derivative(sample, x0);
+        }
+        2. => &[1., -2., 1.],
+        3. => &[-1., 3., -3., 1.],
+        4. => &[1., -4., 6., -4., 1.],
+        5. => &[-1., 5., -10., 10., -5., 1.],
+        _ => return Err("diff: порядок производной должен быть целым числом от 1 до 5".into()),
+    };
+
+    // Centered differences have error O(h²). Two Richardson stages
+    // remove the h² and h⁴ terms. The step balances truncation and rounding.
+    ctx.spend(3 * coefficients.len())?;
+    let h = x0.number.abs().max(1.) * f64::EPSILON.powf(1. / (order + 6.));
+    let mut estimate = |step: f64| {
+        let terms = coefficients.iter().enumerate().map(|(index, &weight)| {
+            let offset = index as f64 - order * 0.5;
+            sample(x0.with_number(x0.number + offset * step)?)?.multiply_number(weight)
+        });
+        let mut result = sum(terms)?;
+        let spacing = x0.with_number(step)?;
+        for _ in 0..order as usize {
+            result = result.binary("div", spacing)?;
+        }
+        Ok::<Value, String>(result)
+    };
+    let coarse = estimate(h)?;
+    let mid = estimate(h * 0.5)?;
+    let fine = estimate(h * 0.25)?;
+    let extrapolate = |small: Value, large: Value, factor| {
+        small.binary(
+            "plus",
+            small.binary("minus", large)?.multiply_number(factor)?,
+        )
+    };
+    extrapolate(
+        extrapolate(fine, mid, 1. / 3.)?,
+        extrapolate(mid, coarse, 1. / 3.)?,
+        1. / 15.,
+    )
+}
+
+fn first_derivative(sample: &mut impl FnMut(Value) -> Calc<Value>, x0: Value) -> Calc<Value> {
     let h = (x0.number.abs() * 1e-4).max(1e-5);
     let h_val = x0.with_number(h)?;
     let h2_val = x0.with_number(h * 0.5)?;
@@ -1264,14 +1334,28 @@ fn indexed_fold(
     if !count.is_finite() || count > MAX_CELLS as f64 {
         return Err("слишком много шагов в сумме или произведении".into());
     }
-    let count = count as usize;
-    ctx.spend(count)?;
-    let mut acc = sample(Value::scalar(s)?)?;
-    for step in 1..count {
-        let term = sample(Value::scalar(s + step as f64)?)?;
-        acc = acc.binary(op, term)?;
-    }
-    Ok(acc)
+    fold_range(
+        sample,
+        Span {
+            start: s,
+            step: 1.,
+            count: count as usize,
+        },
+        op,
+        ctx,
+    )
+}
+
+fn fold_range(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    span: Span,
+    op: &str,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    ctx.spend(span.count)?;
+    let mut terms = span.values().map(|x| sample(x?));
+    let first = terms.next().ok_or("пустой диапазон")??;
+    terms.try_fold(first, |acc, term| acc.binary(op, term?))
 }
 
 fn solve_root_guess(function: &Function, guess: Value, ctx: &Context<'_>) -> Calc<Value> {
@@ -2783,7 +2867,14 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
         }
         ("stack", [Datum::Matrix(a), Datum::Matrix(b)]) => Ok(Datum::Matrix(Arc::new(a.stack(b)?))),
         ("diff", [Datum::Function(f), Datum::Scalar(x0)]) => {
-            Ok(numeric_diff(&mut |x| call_unary(f, x, ctx), *x0)?.into())
+            Ok(numeric_diff(&mut |x| call_unary(f, x, ctx), *x0, None, ctx)?.into())
+        }
+        ("diff", [Datum::Function(f), Datum::Scalar(x0), Datum::Scalar(order)]) => {
+            Ok(numeric_diff(&mut |x| call_unary(f, x, ctx), *x0, Some(*order), ctx)?.into())
+        }
+        (op @ ("isum" | "iprod"), [Datum::Function(f), Datum::Range(span)]) => {
+            let operation = if op == "isum" { "plus" } else { "mult" };
+            Ok(fold_range(&mut |x| call_unary(f, x, ctx), *span, operation, ctx)?.into())
         }
         ("integ", [Datum::Function(f), Datum::Scalar(a), Datum::Scalar(b)]) => {
             Ok(numeric_integ(&mut |x| call_unary(f, x, ctx), *a, *b, ctx)?.into())
@@ -2930,6 +3021,45 @@ mod tests {
             Box::new(v(4.)),
         );
         assert_eq!(expr.eval(&[]).unwrap().scalar().unwrap().number, 4.);
+    }
+
+    #[test]
+    fn calculus_higher_derivatives_and_range_calls() {
+        let v = |number| Expr::Literal(Value::scalar(number).unwrap());
+        let make_fn = |body| {
+            Expr::Function(Arc::new(Function {
+                params: vec!["x".into()],
+                body,
+            }))
+        };
+        let poly = || make_fn(Expr::Builtin("pow".into(), vec![Expr::Param(0), v(5.)]));
+        let evaluate = |op: &str, args| Expr::Builtin(op.into(), args).eval(&[])?.scalar();
+        let metre = Value::constant("m").unwrap();
+        for (order, expected, tolerance) in [
+            (2., 160., 1e-7),
+            (3., 240., 1e-4),
+            (4., 240., 5e-3),
+            (5., 120., 0.1),
+        ] {
+            let at = Expr::Literal(metre.multiply_number(2.).unwrap());
+            let actual = evaluate("diff", vec![poly(), at, v(order)]).unwrap();
+            assert!(
+                (actual.number - expected).abs() < tolerance,
+                "order {order}: {actual}"
+            );
+            let unit = metre
+                .binary("pow", Value::scalar(5. - order).unwrap())
+                .unwrap();
+            assert!(actual.compatible(unit));
+        }
+        for order in [0., 2.5, 6.] {
+            assert!(evaluate("diff", vec![poly(), v(2.), v(order)]).is_err());
+        }
+        let step_range = || Expr::Range(vec![v(2.), v(1.5), v(1.)]);
+        for (op, expected) in [("isum", 4.5), ("iprod", 3.)] {
+            let actual = evaluate(op, vec![make_fn(Expr::Param(0)), step_range()]).unwrap();
+            assert_eq!(actual.number, expected);
+        }
     }
 
     #[test]
