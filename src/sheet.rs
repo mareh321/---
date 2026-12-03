@@ -427,7 +427,7 @@ fn ode_equation<'a, 'i>(
     left: Xml<'a, 'i>,
     right: Xml<'a, 'i>,
     independent: &str,
-) -> Calc<OdeEquation<'a, 'i>> {
+) -> Calc<Option<OdeEquation<'a, 'i>>> {
     let mut terms = Vec::new();
     ode_additive_terms(left, true, 0, &mut terms)?;
     let mut highest: Option<(usize, usize, String, Option<Xml<'a, 'i>>)> = None;
@@ -447,8 +447,9 @@ fn ode_equation<'a, 'i>(
             ambiguous = true;
         }
     }
-    let (order, index, name, coefficient) =
-        highest.ok_or("Odesolve: в левой части нужна явно выделяемая производная")?;
+    let Some((order, index, name, coefficient)) = highest else {
+        return Ok(None);
+    };
     if ambiguous {
         return Err("Odesolve: несколько слагаемых со старшей производной".into());
     }
@@ -456,14 +457,14 @@ fn ode_equation<'a, 'i>(
         return Err("Odesolve: поддерживаются уравнения до пятого порядка".into());
     }
     let (left_sign, _) = terms.remove(index);
-    Ok(OdeEquation {
+    Ok(Some(OdeEquation {
         name,
         order,
         left_sign,
         coefficient,
         remaining: terms,
         right,
-    })
+    }))
 }
 
 fn native_ode_call<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(Xml<'a, 'i>, Vec<Xml<'a, 'i>>)> {
@@ -502,12 +503,7 @@ fn compile_ode_block<'a, 'i>(
     if optional_steps.len() > 1 {
         return Err("Odesolve: неверное число аргументов".into());
     }
-    let method = match op.attribute("method").unwrap_or("adams/bdf (auto)") {
-        "adaptive" => OdeMethod::Adaptive(compiler.expression_tolerance()?),
-        "radau" => OdeMethod::Radau(compiler.expression_tolerance()?),
-        "fixed" => OdeMethod::Fixed,
-        method => return Err(format!("Odesolve: метод «{method}» пока не поддерживается")),
-    };
+    let mut algebraic = Vec::new();
     let mut equations = HashMap::new();
     let mut initial_conditions = HashMap::new();
     let mut order_in_sheet = Vec::new();
@@ -530,7 +526,10 @@ fn compile_ode_block<'a, 'i>(
                 continue;
             }
         }
-        let equation = ode_equation(left, right, &independent)?;
+        let Some(equation) = ode_equation(left, right, &independent)? else {
+            algebraic.push((left, right));
+            continue;
+        };
         let name = equation.name.clone();
         if equations.insert(name.clone(), equation).is_some() {
             return Err(format!("Odesolve: повтор уравнения для {name}"));
@@ -549,22 +548,26 @@ fn compile_ode_block<'a, 'i>(
         target,
         parse::Target::Variable(_) | parse::Target::Vector(_)
     ) || output_count != output_names.len()
-        || output_count != equations.len()
+        || output_count != equations.len() + algebraic.len()
+        || equations.is_empty()
     {
-        return Err("Odesolve: число имён результата должно совпадать с числом ОДУ".into());
+        return Err("Odesolve: число имён результата должно совпадать с числом уравнений, включая ограничения".into());
     }
-    let equations = output_names
-        .into_iter()
-        .map(|name| {
-            equations
-                .remove(&name)
-                .ok_or_else(|| format!("Odesolve: нет уравнения для {name}"))
-        })
-        .collect::<Calc<Vec<_>>>()?;
-    let states: Vec<_> = equations
+    let method = if algebraic.is_empty() {
+        match op.attribute("method").unwrap_or("adams/bdf (auto)") {
+            "adaptive" => OdeMethod::Adaptive(compiler.expression_tolerance()?),
+            "radau" => OdeMethod::Radau(compiler.expression_tolerance()?),
+            "fixed" => OdeMethod::Fixed,
+            method => return Err(format!("Odesolve: метод «{method}» пока не поддерживается")),
+        }
+    } else {
+        OdeMethod::Radau(compiler.expression_tolerance()?)
+    };
+    let states: Vec<_> = output_names
         .iter()
-        .map(|eq| (eq.name.clone(), eq.order))
+        .map(|name| (name.clone(), equations.get(name).map_or(1, |eq| eq.order)))
         .collect();
+    let mut algebraic = algebraic.into_iter();
     let count: usize = states.iter().map(|(_, order)| *order).sum();
     if count > 32 {
         return Err("Odesolve: система после приведения содержит больше 32 компонент".into());
@@ -572,22 +575,35 @@ fn compile_ode_block<'a, 'i>(
     let mut rhs = Vec::with_capacity(count);
     let mut initials = Vec::with_capacity(count);
     let mut result_slots = Vec::with_capacity(output_count);
-    for equation in equations {
+    let mut algebraic_slots = Vec::new();
+    for (name, count) in &states {
         result_slots.push(rhs.len());
-        for order in 0..equation.order {
+        let equation = equations.remove(name);
+        for order in 0..*count {
             let (x, y) = initial_conditions
-                .remove(&(equation.name.clone(), order))
+                .remove(&(name.clone(), order))
                 .ok_or_else(|| {
-                    format!(
-                        "Odesolve: нет начального условия для {} порядка {order}",
-                        equation.name
-                    )
+                    format!("Odesolve: нет начального условия для {name} порядка {order}")
                 })?;
             initials.push((compiler.expression(x)?, compiler.expression(y)?));
-            if order + 1 < equation.order {
+            if order + 1 < *count {
                 rhs.push(parse::ode_slot(rhs.len() + 1)?);
             }
         }
+        let Some(equation) = equation else {
+            let (left, right) = algebraic
+                .next()
+                .ok_or("Odesolve: отсутствует алгебраическое ограничение")?;
+            algebraic_slots.push(rhs.len());
+            rhs.push(Expr::Builtin(
+                "minus".into(),
+                vec![
+                    compiler.ode_rhs(left, &independent, &states)?,
+                    compiler.ode_rhs(right, &independent, &states)?,
+                ],
+            ));
+            continue;
+        };
         let mut highest = compiler.ode_rhs(equation.right, &independent, &states)?;
         for (positive, term) in equation.remaining {
             let op = if positive { "minus" } else { "plus" };
@@ -610,6 +626,9 @@ fn compile_ode_block<'a, 'i>(
         }
         rhs.push(highest);
     }
+    if !equations.is_empty() || algebraic.next().is_some() {
+        return Err("Odesolve: уравнения должны соответствовать указанным именам функций".into());
+    }
     if !initial_conditions.is_empty() {
         return Err("Odesolve: лишнее начальное условие".into());
     }
@@ -626,6 +645,7 @@ fn compile_ode_block<'a, 'i>(
         },
         initials,
         result_slots,
+        algebraic_slots,
         end: compiler.expression(end)?,
         intervals,
         method,
@@ -3508,6 +3528,69 @@ mod tests {
             .display(7)
             .unwrap_err()
             .contains("алгебраическим ограничениям"));
+    }
+
+    #[test]
+    fn native_ode_algebraic_constraint_selects_radau_and_checks_initial_state() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:id>Given</m:id></math></region>
+            <region top="2"><math><m:apply><m:equal/>
+              <m:apply><m:id>x'</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:neg/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply>
+            </m:apply></math></region>
+            <region top="3"><math><m:apply><m:equal/>
+              <m:apply><m:id>z</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:pow/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply><m:real>2</m:real></m:apply>
+            </m:apply></math></region>
+            <region top="4"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:real>0</m:real></m:apply><m:real>1</m:real></m:apply></math></region>
+            <region top="5"><math><m:apply><m:equal/><m:apply><m:id>z</m:id><m:real>0</m:real></m:apply><m:real>1</m:real></m:apply></math></region>
+            <region top="6"><math><m:define>
+              <m:matrix rows="2" cols="1"><m:id>g</m:id><m:id>f</m:id></m:matrix>
+              <m:apply><m:Odesolve method="fixed"/><m:sequence>
+                <m:matrix rows="2" cols="1"><m:id>z</m:id><m:id>x</m:id></m:matrix>
+                <m:id>t</m:id><m:real>1</m:real><m:real>100</m:real>
+              </m:sequence></m:apply>
+            </m:define></math></region>
+            <region top="7"><math><m:eval><m:apply><m:id>f</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+            <region top="8"><math><m:eval><m:apply><m:id>g</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+            <region top="9"><math><m:eval><m:real>42</m:real></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let value = |index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        assert!((value(6) - (-1_f64).exp()).abs() < 1e-8);
+        assert!((value(7) - value(6).powi(2)).abs() < 1e-8);
+
+        let invalid = xml.replace(
+            "<m:id>z</m:id><m:real>0</m:real></m:apply><m:real>1</m:real>",
+            "<m:id>z</m:id><m:real>0</m:real></m:apply><m:real>2</m:real>",
+        );
+        let mut sheet = Sheet::import(&invalid).unwrap();
+        sheet.full();
+        assert!(sheet
+            .display(5)
+            .unwrap_err()
+            .contains("алгебраическим ограничениям"));
+        assert_eq!(sheet.display(8).unwrap(), "42");
+
+        let high_index = xml.replace(
+            "<m:id>z</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:pow/>",
+            "<m:id>x</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:pow/>",
+        );
+        let mut sheet = Sheet::import(&high_index).unwrap();
+        sheet.full();
+        assert!(sheet.display(5).unwrap_err().contains("системы индекса 1"));
     }
 
     #[test]
