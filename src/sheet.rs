@@ -9,7 +9,7 @@ use crate::value::{
     Calc, NumberDisplay, ResultFormat, ResultNotation, ResultRadix, ResultThreshold, Value,
 };
 use roxmltree::{Document, Node, ParsingOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const WS: &str = "http://schemas.mathsoft.com/worksheet30";
@@ -44,7 +44,7 @@ pub struct Region {
     #[cfg(feature = "mcp")]
     defines_name: bool,
     #[cfg(feature = "mcp")]
-    named_outputs: Vec<String>,
+    named_outputs: Vec<(String, Option<usize>)>,
     #[cfg(feature = "mcp")]
     sets_solver_error: bool,
     #[cfg(feature = "mcp")]
@@ -183,6 +183,22 @@ fn is_global_define_region(node: Xml<'_, '_>) -> bool {
         }
     }
     false
+}
+
+fn component_outputs(component: Xml<'_, '_>) -> Calc<Vec<String>> {
+    let mut outputs = elements(component).filter(|&node| named(node, WS, "outputs"));
+    let output = outputs.next().ok_or("отсутствует блок выходов")?;
+    if outputs.next().is_some() {
+        return Err("несколько блоков выходов".into());
+    }
+    let mut targets = elements(output);
+    match (targets.next(), targets.next()) {
+        (None, None) => Ok(Vec::new()),
+        (Some(node), None) if named(node, ML, "placeholder") => Ok(Vec::new()),
+        (Some(node), None) if named(node, ML, "matrix") => parse::vector_names(node),
+        (Some(node), None) => Ok(vec![identifier(node)?]),
+        _ => Err("неизвестная структура выходов".into()),
+    }
 }
 
 fn resolve_reference_path(href: &str, base_dir: Option<&Path>) -> Calc<PathBuf> {
@@ -789,22 +805,6 @@ impl Sheet {
         let container = elements(root)
             .find(|node| named(*node, WS, "regions"))
             .ok_or("лист не содержит блока regions")?;
-        let nested_effect = container.descendants().find(|node| {
-            node.is_element()
-                && node.tag_name().namespace() == Some(WS)
-                && kind(*node) == "component"
-        });
-        if let Some(node) = nested_effect {
-            let id = node
-                .ancestors()
-                .find(|&node| named(node, WS, "region"))
-                .and_then(|node| node.attribute("region-id"))
-                .unwrap_or("?");
-            return Err(format!(
-                "регион #{id} содержит <component>, который может менять порядок или значения расчётов",
-            ));
-        }
-
         let mut ordered = Vec::new();
         fn collect_regions<'a, 'i>(
             parent: Xml<'a, 'i>,
@@ -841,6 +841,25 @@ impl Sheet {
             Ok(())
         }
         collect_regions(container, &mut ordered)?;
+        let component_regions: HashSet<_> = ordered
+            .iter()
+            .filter_map(|&(_, _, region)| {
+                elements(region).find(|&node| !named(node, WS, "rendering"))
+            })
+            .filter(|&node| named(node, WS, "component"))
+            .map(|node| node.id())
+            .collect();
+        if let Some(node) = container
+            .descendants()
+            .find(|&node| named(node, WS, "component") && !component_regions.contains(&node.id()))
+        {
+            let id = node
+                .ancestors()
+                .find(|&node| named(node, WS, "region"))
+                .and_then(|node| node.attribute("region-id"))
+                .unwrap_or("?");
+            return Err(format!("регион #{id} содержит вложенный <component>"));
+        }
         ordered.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let settings = elements(root).find(|&node| named(node, WS, "settings"));
         let builtin = settings.and_then(|node| {
@@ -1205,6 +1224,31 @@ impl Sheet {
                     }
                 }
             }
+            Some("component") if content.is_some_and(|node| named(node, WS, "component")) => {
+                let component = content.ok_or("нет компонента")?;
+                let output_names = component_outputs(component).map_err(|error| {
+                    format!("регион #{} содержит <component>: {error}", region.source_id)
+                })?;
+                region.label = if output_names.is_empty() {
+                    "Компонент".into()
+                } else {
+                    output_names.join(", ")
+                };
+                for name in output_names {
+                    let _previous = names.insert(name.clone(), NameRef::Value(index));
+                    #[cfg(feature = "mcp")]
+                    {
+                        region.named_outputs.push((name, None));
+                        if let Some(previous) = _previous {
+                            self.redefinitions.push((index, previous.index()));
+                        }
+                    }
+                }
+                region.formula = Some(Err(format!(
+                    "регион #{} содержит внешний компонент. Его выходные значения недоступны",
+                    region.source_id,
+                )));
+            }
             Some("math") => {
                 let math = content.ok_or("нет формулы")?;
                 let mut statement = math;
@@ -1292,7 +1336,12 @@ impl Sheet {
                         region.label = output_names.join(", ");
                         #[cfg(feature = "mcp")]
                         if projection {
-                            region.named_outputs = output_names.clone();
+                            region.named_outputs = output_names
+                                .iter()
+                                .cloned()
+                                .enumerate()
+                                .map(|(slot, name)| (name, Some(slot)))
+                                .collect();
                         }
                         region.snapshot = parse::snapshot(*expr);
                         let ode = native_ode_call(*expr)
@@ -1861,8 +1910,10 @@ impl Sheet {
             if r.defines_name && r.named_outputs.is_empty() {
                 names.insert(r.label.clone(), NameRef::Value(idx));
             }
-            for (slot, name) in r.named_outputs.iter().enumerate() {
-                names.insert(name.clone(), NameRef::Projected(idx, slot));
+            for (name, slot) in &r.named_outputs {
+                let reference =
+                    slot.map_or(NameRef::Value(idx), |slot| NameRef::Projected(idx, slot));
+                names.insert(name.clone(), reference);
             }
             if r.sets_solver_error {
                 names.insert("ERR".into(), NameRef::SolverError(idx));
@@ -2248,8 +2299,10 @@ impl Sheet {
             if r.defines_name && r.named_outputs.is_empty() {
                 names.insert(r.label.clone(), NameRef::Value(idx));
             }
-            for (slot, name) in r.named_outputs.iter().enumerate() {
-                names.insert(name.clone(), NameRef::Projected(idx, slot));
+            for (name, slot) in &r.named_outputs {
+                let reference =
+                    slot.map_or(NameRef::Value(idx), |slot| NameRef::Projected(idx, slot));
+                names.insert(name.clone(), reference);
             }
             if r.sets_solver_error {
                 names.insert("ERR".into(), NameRef::SolverError(idx));
@@ -3647,9 +3700,71 @@ mod tests {
         assert_eq!(sheet.display(2).unwrap(), "42");
         assert!(sheet.display(3).unwrap_err().contains("#44"));
         assert!(sheet.display(4).unwrap_err().contains("<unknown>"));
-        let component = with_unknown.replace("unknownBlock", "component");
-        let error = Sheet::import(&component).err().unwrap();
-        assert!(error.contains("#44") && error.contains("<component>"));
+    }
+
+    #[test]
+    fn native_component_outputs_shadow_previous_values_and_keep_other_formulas() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+                     xmlns:m="http://schemas.mathsoft.com/math30">
+            <regions>
+              <region top="1"><math><m:define><m:id>x</m:id><m:real>2</m:real></m:define></math></region>
+              <region top="2"><math><m:eval><m:id>x</m:id></m:eval></math></region>
+              <region region-id="43" top="3"><component item-idref="7">
+                <inputs><m:id>x</m:id></inputs><outputs><m:id>x</m:id></outputs>
+              </component></region>
+              <region top="4"><math><m:eval><m:id>x</m:id></m:eval></math></region>
+              <region region-id="44" top="5"><component>
+                <inputs/><outputs><m:matrix rows="2" cols="1"><m:id>y</m:id><m:id subscript="1">z</m:id></m:matrix></outputs>
+              </component></region>
+              <region top="6"><math><m:eval><m:id>y</m:id></m:eval></math></region>
+              <region top="7"><math><m:eval><m:id subscript="1">z</m:id></m:eval></math></region>
+              <region top="8"><component><inputs/><outputs><m:placeholder/></outputs></component></region>
+              <region top="9"><component><inputs><m:id>x</m:id></inputs><outputs/></component></region>
+              <region top="10"><math><m:define><m:id>x</m:id><m:real>5</m:real></m:define></math></region>
+              <region top="11"><math><m:eval><m:id>x</m:id></m:eval></math></region>
+            </regions>
+            <binaryContent/>
+          </worksheet>"#;
+        let check = |xml| {
+            let mut sheet = Sheet::import(xml).unwrap();
+            sheet.full();
+            assert_eq!(sheet.display(1).unwrap(), "2");
+            assert!(sheet.display(2).unwrap_err().contains("#43"));
+            assert!(sheet.display(3).unwrap_err().ends_with("#3"));
+            assert!(sheet.display(5).unwrap_err().ends_with("#5"));
+            assert!(sheet.display(6).unwrap_err().ends_with("#5"));
+            #[cfg(feature = "mcp")]
+            {
+                let (index, reason) = sheet.calculation_error_origin(3).unwrap();
+                assert_eq!(index, 2);
+                assert!(reason.contains("#43"));
+                let (index, reason) = sheet.calculation_error_origin(6).unwrap();
+                assert_eq!(index, 4);
+                assert!(reason.contains("#44"));
+            }
+            assert_eq!(sheet.display(10).unwrap(), "5");
+        };
+        check(xml);
+        #[cfg(feature = "mcp")]
+        {
+            let copy = crate::editing::export_xml(xml, true).unwrap();
+            assert!(copy.contains("<component item-idref=\"7\">"));
+            assert!(copy.contains("<binaryContent/>"));
+            check(&copy);
+        }
+        let invalid = xml.replace(
+            "<outputs><m:id>x</m:id></outputs>",
+            "<outputs><m:unknown/></outputs>",
+        );
+        let error = Sheet::import(&invalid).err().unwrap();
+        assert!(error.contains("#43") && error.contains("<component>"));
+        let nested = xml.replace(
+            "<component item-idref=\"7\">",
+            "<unknownBlock/><component item-idref=\"7\">",
+        );
+        let error = Sheet::import(&nested).err().unwrap();
+        assert!(error.contains("#43") && error.contains("<component>"));
     }
 
     #[test]
