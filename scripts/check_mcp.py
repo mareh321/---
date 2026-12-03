@@ -92,6 +92,19 @@ def check(binary, directory, include_pdf):
             prn_id = imported["region"]["region_id"]
             assert (imported["rows"], imported["cols"]) == (2, 2)
             assert tool("export_csv", region_id=prn_id)["csv"].splitlines() == ["1.25,-20", "3.5,4"]
+            status = tool("export_csv", region_id=prn_id, path="roundtrip.PRN")
+            assert status["csv"] == "1.25 -20\n3.5 4\n"
+            assert (directory / "roundtrip.PRN").read_bytes() == status["csv"].encode("ascii")
+            assert tool("export_csv", region_id=prn_id, format="prn")["csv"] == status["csv"]
+            assert tool("import_csv", name="PRNCopy", path="roundtrip.PRN")["cols"] == 2
+            tool("import_csv", name="BadPRN", path="roundtrip.PRN", delimiter=";", error="в PRN")
+            tool("export_csv", index=2, format="prn", error="вещественных")
+            tool("import_csv", name="BadEncoding", csv_text="1;2", encoding="utf-8", error="path")
+            (directory / "ambiguous.csv").write_bytes(b"\xd0\x9f, x, y;Z\n1,25;2")
+            explicit = tool("import_csv", name="Explicit", path="ambiguous.csv",
+                            encoding="windows-1251", delimiter=";")
+            assert explicit["headers"] == ["Рџ, x, y", "Z"]
+            assert tool("import_csv", name="ForcedTab", csv_text="1,25\t2", delimiter="\t")["cols"] == 2
             quoted = '"Ось, мм";"Канал\nдва"\n"1,5";2\n3;4\n'
             for name, encoding in (("EncodedCyrillic", "cp1251"), ("EncodedWide", "utf-16")):
                 filename = name + ".csv"

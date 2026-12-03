@@ -2065,6 +2065,15 @@ impl Sheet {
         delimiter: char,
         precision: Option<usize>,
     ) -> Calc<String> {
+        self.datum_for_export(index)?
+            .to_csv(delimiter, precision.unwrap_or(12))
+    }
+
+    pub fn export_prn(&self, index: usize) -> Calc<String> {
+        self.datum_for_export(index)?.to_prn()
+    }
+
+    fn datum_for_export(&self, index: usize) -> Calc<&Datum> {
         let value = self
             .cache
             .get(index)
@@ -2072,7 +2081,7 @@ impl Sheet {
             .ok_or("нет численного результата для экспорта")?
             .as_ref()
             .map_err(Clone::clone)?;
-        value.datum.to_csv(delimiter, precision.unwrap_or(12))
+        Ok(&value.datum)
     }
 
     #[cfg(feature = "mcp")]

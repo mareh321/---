@@ -942,10 +942,38 @@ impl McpServer {
 
     fn tool_import_csv(&mut self, args: &Json) -> Calc<Json> {
         let name = required_str(args, "name")?;
+        use data_io::TableEncoding::*;
+        let encoding = match args.get("encoding").map(Json::as_str) {
+            None | Some(Some("auto")) => Auto,
+            Some(Some("utf-8")) => Utf8,
+            Some(Some("utf-16")) => Utf16,
+            Some(Some("windows-1251")) => Windows1251,
+            _ => return Err("encoding должен быть auto, utf-8, utf-16 или windows-1251".into()),
+        };
+        let delimiter = match args.get("delimiter").map(Json::as_str) {
+            None | Some(Some("auto")) => None,
+            Some(Some(",")) => Some(','),
+            Some(Some(";")) => Some(';'),
+            Some(Some("\t")) => Some('\t'),
+            _ => {
+                return Err(
+                    "delimiter должен быть auto, запятой, точкой с запятой или табуляцией".into(),
+                )
+            }
+        };
         let table = if let Some(path) = args.get("path").and_then(Json::as_str) {
-            data_io::read_csv_file(Path::new(path))?
+            data_io::read_table_file(
+                Path::new(path),
+                data_io::TableImportOptions {
+                    encoding,
+                    delimiter,
+                },
+            )?
         } else if let Some(csv_text) = args.get("csv_text").and_then(Json::as_str) {
-            data_io::parse_csv(csv_text)?
+            if encoding != Auto {
+                return Err("encoding применяется только к файлу (path)".into());
+            }
+            data_io::parse_csv_with_delimiter(csv_text, delimiter)?
         } else {
             return Err("укажите path или csv_text для импорта CSV".into());
         };
@@ -978,16 +1006,29 @@ impl McpServer {
 
     fn tool_export_csv(&self, args: &Json) -> Calc<Json> {
         let idx = self.doc.resolve_region(args)?;
-        let delimiter = args
-            .get("delimiter")
-            .and_then(Json::as_str)
-            .and_then(|s| s.chars().next())
-            .unwrap_or(',');
-        let csv = self
-            .doc
-            .sheet
-            .export_csv(idx, delimiter, self.doc.precision)?;
-        let written = if let Some(path) = args.get("path").and_then(Json::as_str) {
+        let path = args.get("path").and_then(Json::as_str);
+        let prn = match args.get("format").map(Json::as_str) {
+            None => path.is_some_and(|path| data_io::is_prn_path(Path::new(path))),
+            Some(Some("csv")) => false,
+            Some(Some("prn")) => true,
+            _ => return Err("format должен быть csv или prn".into()),
+        };
+        let csv = if prn {
+            if args.get("delimiter").is_some() {
+                return Err("при выгрузке PRN delimiter не задаётся".into());
+            }
+            self.doc.sheet.export_prn(idx)?
+        } else {
+            let delimiter = args
+                .get("delimiter")
+                .and_then(Json::as_str)
+                .and_then(|s| s.chars().next())
+                .unwrap_or(',');
+            self.doc
+                .sheet
+                .export_csv(idx, delimiter, self.doc.precision)?
+        };
+        let written = if let Some(path) = path {
             data_io::write_csv_file(Path::new(path), &csv)?;
             Json::s(path)
         } else {
@@ -1488,6 +1529,8 @@ fn tools_schema() -> Json {
                 ("name", prop("string", "Имя переменной матрицы (например Data)")),
                 ("path", prop("string", "Путь к файлу CSV, TSV или PRN")),
                 ("csv_text", prop("string", "Содержимое CSV строкой (если не задан path)")),
+                ("encoding", prop("string", "Кодировка файла: auto, utf-8, utf-16 (с BOM), windows-1251")),
+                ("delimiter", prop("string", "Разделитель CSV/TSV: auto, запятая, точка с запятой или табуляция")),
                 ("left", prop("number", "Координата X")),
                 ("top", prop("number", "Координата Y")),
             ],
@@ -1495,12 +1538,13 @@ fn tools_schema() -> Json {
         ),
         tool_def(
             "export_csv",
-            "Экспортировать вычисленную матрицу, вектор, диапазон или скаляр в формат CSV.",
+            "Экспортировать вычисленную матрицу, вектор, диапазон или скаляр в формат CSV или числовой PRN.",
             vec![
                 ("index", prop("integer", "Номер региона (начиная с 1)")),
                 ("region_id", prop("string", "Идентификатор region-id")),
                 ("delimiter", prop("string", "Разделитель (по умолчанию ',')")),
-                ("path", prop("string", "Опциональный путь для сохранения CSV-файла")),
+                ("format", prop("string", "Формат csv или prn (по умолчанию определяется по расширению path)")),
+                ("path", prop("string", "Опциональный путь для сохранения CSV или PRN")),
             ],
             &[],
         ),

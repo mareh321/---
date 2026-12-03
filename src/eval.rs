@@ -148,6 +148,32 @@ impl Datum {
     }
 
     pub fn to_csv(&self, delimiter: char, digits: usize) -> Calc<String> {
+        match self {
+            Self::Function(_) => Err("функцию нельзя выгрузить в CSV".into()),
+            Self::Symbolic(sym) => Ok(format!("{sym}\n")),
+            _ => self.to_delimited(delimiter, |value| Ok(value.format_precision(digits))),
+        }
+    }
+
+    pub fn to_prn(&self) -> Calc<String> {
+        self.to_delimited(' ', |value| {
+            if !value.dimensionless() || value.imaginary != 0. || !value.number.is_finite() {
+                return Err("PRN требует конечных вещественных чисел без единиц измерения".into());
+            }
+            let text = value.number.to_string();
+            if text.len() <= 24 {
+                Ok(text)
+            } else {
+                Ok(format!("{:e}", value.number))
+            }
+        })
+    }
+
+    fn to_delimited(
+        &self,
+        delimiter: char,
+        format_cell: impl Fn(&Value) -> Calc<String>,
+    ) -> Calc<String> {
         let mut out = String::new();
         match self {
             Self::Matrix(matrix) => {
@@ -156,7 +182,7 @@ impl Datum {
                         if c > 0 {
                             out.push(delimiter);
                         }
-                        out.push_str(&val.format_precision(digits));
+                        out.push_str(&format_cell(val)?);
                     }
                     out.push('\n');
                 }
@@ -164,18 +190,17 @@ impl Datum {
             }
             Self::Range(span) => {
                 for val in span.values() {
-                    out.push_str(&val?.format_precision(digits));
+                    out.push_str(&format_cell(&val?)?);
                     out.push('\n');
                 }
                 Ok(out)
             }
             Self::Scalar(value) => {
-                out.push_str(&value.format_precision(digits));
+                out.push_str(&format_cell(value)?);
                 out.push('\n');
                 Ok(out)
             }
-            Self::Function(_) => Err("функцию нельзя выгрузить в CSV".into()),
-            Self::Symbolic(sym) => Ok(format!("{sym}\n")),
+            _ => Err("для экспорта требуется численный результат".into()),
         }
     }
 

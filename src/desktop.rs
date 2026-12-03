@@ -1466,6 +1466,12 @@ struct FormulaEditor {
     focus: bool,
 }
 
+struct TableFile {
+    path: PathBuf,
+    options: data_io::TableImportOptions,
+    needs_read: bool,
+}
+
 struct TableEditor {
     name: String,
     headers: Vec<String>,
@@ -1474,6 +1480,7 @@ struct TableEditor {
     cells: Vec<String>,
     replace_region: Option<usize>,
     error: Option<String>,
+    file: Option<TableFile>,
 }
 
 impl TableEditor {
@@ -1487,11 +1494,45 @@ impl TableEditor {
             cells,
             replace_region,
             error: None,
+            file: None,
         }
     }
 
     fn empty(name: &str, rows: usize, cols: usize) -> Self {
         Self::from_csv(name.into(), data_io::CsvTable::empty(rows, cols), None)
+    }
+
+    fn load_file(&mut self, path: PathBuf) {
+        self.file = Some(TableFile {
+            path,
+            options: data_io::TableImportOptions::default(),
+            needs_read: true,
+        });
+        self.read_file();
+    }
+
+    fn read_file(&mut self) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        match data_io::read_table_file(&file.path, file.options) {
+            Ok(loaded) => {
+                file.needs_read = false;
+                self.headers = loaded.headers;
+                self.rows = loaded.rows;
+                self.cols = loaded.cols;
+                self.cells = loaded
+                    .values
+                    .into_iter()
+                    .map(|value| value.to_string())
+                    .collect();
+                self.error = None;
+            }
+            Err(error) => {
+                file.needs_read = true;
+                self.error = Some(error);
+            }
+        }
     }
 
     fn resize(&mut self, new_rows: usize, new_cols: usize) {
@@ -4595,30 +4636,26 @@ impl Workbench {
         else {
             return;
         };
-        match data_io::read_csv_file(&path) {
-            Ok(table) => {
-                let stem = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Data".into());
-                let clean: String = stem
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '_')
-                    .collect();
-                let name = if clean
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_alphabetic() || c == '_')
-                {
-                    clean
-                } else {
-                    "Data".into()
-                };
-                self.table_editor = Some(TableEditor::from_csv(name, table, None));
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error),
-        }
+        let name: String = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let name = if name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        {
+            &name
+        } else {
+            "Data"
+        };
+        let mut table = TableEditor::empty(name, 1, 1);
+        table.load_file(path);
+        self.table_editor = Some(table);
+        self.error = None;
     }
 
     fn export_selected_csv(&mut self) {
@@ -4629,17 +4666,6 @@ impl Workbench {
             self.error =
                 Some("Выберите регион с матрицей, диапазоном или числом для экспорта".into());
             return;
-        };
-        let csv = match self
-            .document
-            .sheet
-            .export_csv(index, ',', self.document.precision)
-        {
-            Ok(csv) => csv,
-            Err(error) => {
-                self.error = Some(error);
-                return;
-            }
         };
         let default_name = {
             let lbl = &self.document.sheet.regions[index].label;
@@ -4654,7 +4680,7 @@ impl Workbench {
             }
         };
         let Some(mut path) = rfd::FileDialog::new()
-            .add_filter("Таблица CSV", &["csv"])
+            .add_filter("CSV или PRN", &["csv", "prn"])
             .set_file_name(default_name)
             .save_file()
         else {
@@ -4663,10 +4689,18 @@ impl Workbench {
         if path.extension().is_none() {
             path.set_extension("csv");
         }
-        match data_io::write_csv_file(&path, &csv) {
+        let prn = data_io::is_prn_path(&path);
+        let sheet = &self.document.sheet;
+        let result = if prn {
+            sheet.export_prn(index)
+        } else {
+            sheet.export_csv(index, ',', self.document.precision)
+        };
+        match result.and_then(|table| data_io::write_csv_file(&path, &table)) {
             Ok(()) => {
                 self.error = None;
-                self.status = format!("Экспортировано в CSV · {}", file_name(&path));
+                let format = if prn { "PRN" } else { "CSV" };
+                self.status = format!("Экспортировано в {format} · {}", file_name(&path));
             }
             Err(error) => self.error = Some(error),
         }
@@ -4702,6 +4736,7 @@ impl Workbench {
             return;
         };
         let mut load_csv = false;
+        let mut read_file = false;
         let mut apply = false;
         let mut cancel = false;
         let response = egui::Modal::new(egui::Id::new("table_editor")).show(ctx, |ui| {
@@ -4714,6 +4749,60 @@ impl Workbench {
                     }
                 });
             });
+            if let Some(file) = &mut table.file {
+                use data_io::TableEncoding::*;
+                let encodings = [
+                    (Auto, "Авто"),
+                    (Utf8, "UTF-8"),
+                    (Utf16, "UTF-16 с BOM"),
+                    (Windows1251, "Windows-1251"),
+                ];
+                let delimiters = [
+                    (None, "Авто"),
+                    (Some(','), "Запятая"),
+                    (Some(';'), "Точка с запятой"),
+                    (Some('\t'), "Табуляция"),
+                ];
+                ui.label(file_name(&file.path));
+                ui.horizontal(|ui| {
+                    let before = (file.options.encoding, file.options.delimiter);
+                    ui.label("Кодировка");
+                    let label = encodings
+                        .iter()
+                        .find(|(value, _)| *value == before.0)
+                        .unwrap()
+                        .1;
+                    egui::ComboBox::from_id_salt("table_encoding")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for (value, label) in encodings {
+                                ui.selectable_value(&mut file.options.encoding, value, label);
+                            }
+                        });
+                    if data_io::is_prn_path(&file.path) {
+                        ui.label("Пробелы и табуляция");
+                    } else {
+                        ui.label("Разделитель");
+                        let label = delimiters
+                            .iter()
+                            .find(|(value, _)| *value == before.1)
+                            .unwrap()
+                            .1;
+                        egui::ComboBox::from_id_salt("table_delimiter")
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for (value, label) in delimiters {
+                                    ui.selectable_value(&mut file.options.delimiter, value, label);
+                                }
+                            });
+                    }
+                    if before != (file.options.encoding, file.options.delimiter) {
+                        file.needs_read = true;
+                        table.error = None;
+                    }
+                    read_file = ui.button("Перечитать").clicked();
+                });
+            }
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 ui.label("Имя переменной:");
@@ -4722,9 +4811,17 @@ impl Workbench {
                 let mut rows = table.rows;
                 let mut cols = table.cols;
                 ui.label("Строк:");
-                ui.add(egui::DragValue::new(&mut rows).range(1..=64));
+                ui.add(
+                    egui::DragValue::new(&mut rows)
+                        .range(1..=64)
+                        .clamp_existing_to_range(false),
+                );
                 ui.label("Столб.:");
-                ui.add(egui::DragValue::new(&mut cols).range(1..=32));
+                ui.add(
+                    egui::DragValue::new(&mut cols)
+                        .range(1..=32)
+                        .clamp_existing_to_range(false),
+                );
                 if rows != table.rows || cols != table.cols {
                     table.resize(rows, cols);
                 }
@@ -4785,7 +4882,10 @@ impl Workbench {
             }
             ui.add_space(6.);
             ui.horizontal(|ui| {
-                apply = ui.button("Применить").clicked();
+                let ready = table.file.as_ref().is_none_or(|file| !file.needs_read);
+                apply = ui
+                    .add_enabled(ready, egui::Button::new("Применить"))
+                    .clicked();
                 cancel = ui.button("Отмена").clicked();
             });
         });
@@ -4794,16 +4894,13 @@ impl Workbench {
                 .add_filter("Таблица CSV, TSV или PRN", &["csv", "txt", "tsv", "prn"])
                 .pick_file()
             {
-                match data_io::read_csv_file(&path) {
-                    Ok(loaded) => {
-                        table =
-                            TableEditor::from_csv(table.name.clone(), loaded, table.replace_region);
-                    }
-                    Err(error) => table.error = Some(error),
-                }
+                table.load_file(path);
             }
             self.table_editor = Some(table);
             return;
+        }
+        if read_file {
+            table.read_file();
         }
         if apply {
             match self.commit_table(&table) {
@@ -5696,7 +5793,7 @@ impl Workbench {
                         if ui
                             .add_enabled(
                                 self.selected.is_some(),
-                                egui::Button::new("Экспорт результата в CSV…"),
+                                egui::Button::new("Экспорт результата в CSV или PRN…"),
                             )
                             .clicked()
                         {
@@ -7040,7 +7137,7 @@ impl Workbench {
                     .sheet
                     .export_csv(index, ',', self.document.precision)
                     .is_ok()
-                    && ui.button("Экспорт в CSV…").clicked()
+                    && ui.button("Экспорт в CSV или PRN…").clicked()
                 {
                     self.export_selected_csv();
                 }
@@ -7697,7 +7794,7 @@ impl Workbench {
                 ui.close();
                 self.open_table_for_region(index);
             }
-            if table && ui.button("Вывод в файл CSV…").clicked() {
+            if table && ui.button("Вывод в файл CSV или PRN…").clicked() {
                 ui.close();
                 self.select_for_menu(index);
                 self.export_selected_csv();
@@ -12304,8 +12401,15 @@ mod tests {
     fn csv_table_import_column_formula_chart_and_csv_export_pipeline() {
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
-        let table = data_io::parse_csv("t;y\n0;0\n1;2\n2;8\n").unwrap();
-        let editor = TableEditor::from_csv("Data".into(), table, None);
+        let path = std::env::temp_dir().join(format!("list-table-{}.csv", std::process::id()));
+        std::fs::write(&path, "t, horizontal, time;y\n0;0\n1;2\n2;8\n").unwrap();
+        let mut editor = TableEditor::empty("Data", 1, 1);
+        editor.load_file(path.clone());
+        assert!(editor.file.as_ref().unwrap().needs_read);
+        editor.file.as_mut().unwrap().options.delimiter = Some(';');
+        editor.read_file();
+        std::fs::remove_file(path).unwrap();
+        assert!(!editor.file.as_ref().unwrap().needs_read);
         app.commit_table(&editor).unwrap();
 
         // Use column 0 and column 1 in formulas and in a chart

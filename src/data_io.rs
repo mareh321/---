@@ -2,6 +2,26 @@ use crate::eval::MAX_CELLS;
 use crate::value::{display_number_precision, Calc};
 use std::{io::Read, path::Path};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum TableEncoding {
+    #[default]
+    Auto,
+    Utf8,
+    Utf16,
+    Windows1251,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TableImportOptions {
+    pub encoding: TableEncoding,
+    pub delimiter: Option<char>,
+}
+
+pub fn is_prn_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("prn"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CsvTable {
     pub headers: Vec<String>,
@@ -56,7 +76,13 @@ impl CsvTable {
                 if !v.is_finite() {
                     return Err("таблица содержит неконечное число".into());
                 }
-                out.push_str(&display_number_precision(v, 15));
+                let compact = display_number_precision(v, 15);
+                if compact.parse::<f64>() == Ok(v) {
+                    out.push_str(&compact);
+                } else {
+                    use std::fmt::Write as _;
+                    write!(out, "{v:e}").expect("запись в String");
+                }
             }
         }
         out.push(']');
@@ -211,8 +237,18 @@ fn parse_cell(raw: &str, allow_decimal_comma: bool) -> Option<f64> {
 }
 
 pub fn parse_csv(text: &str) -> Calc<CsvTable> {
+    parse_csv_with_delimiter(text, None)
+}
+
+pub fn parse_csv_with_delimiter(text: &str, delimiter: Option<char>) -> Calc<CsvTable> {
+    if delimiter.is_some_and(|ch| !matches!(ch, ',' | ';' | '\t')) {
+        return Err(
+            "разделитель таблицы должен быть запятой, точкой с запятой или табуляцией".into(),
+        );
+    }
     let records = csv_records(text.strip_prefix('\u{feff}').unwrap_or(text))?;
-    let delimiter = detect_delimiter(records.first().ok_or("CSV-файл пуст")?.1);
+    let first = records.first().ok_or("CSV-файл пуст")?.1;
+    let delimiter = delimiter.unwrap_or_else(|| detect_delimiter(first));
     parse_numeric_table(&records, delimiter != ',', true, |record| {
         split_fields(record, delimiter)
     })
@@ -280,17 +316,41 @@ fn parse_numeric_table(
     })
 }
 
-fn decode_table_text(bytes: &[u8]) -> Calc<String> {
+fn decode_table_text(bytes: &[u8], encoding: TableEncoding) -> Calc<String> {
+    use TableEncoding::*;
+    if encoding == Utf16 {
+        return crate::decode_utf16_bom(bytes).ok_or("UTF-16 требует BOM в начале файла")?;
+    }
+    if encoding == Windows1251 {
+        return decode_windows1251(bytes);
+    }
+    if encoding == Utf8 {
+        return decode_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
+    }
     if let Some(text) = crate::decode_utf16_bom(bytes) {
         return text;
     }
     if let Some(payload) = bytes.strip_prefix(b"\xef\xbb\xbf") {
-        return std::str::from_utf8(payload)
-            .map(str::to_owned)
-            .map_err(|error| error.to_string());
+        return decode_utf8(payload);
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         return Ok(text.to_owned());
+    }
+    decode_windows1251(bytes)
+}
+
+fn decode_utf8(bytes: &[u8]) -> Calc<String> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|error| format!("некорректный UTF-8: {error}"))
+}
+
+fn decode_windows1251(bytes: &[u8]) -> Calc<String> {
+    if bytes.starts_with(b"\xef\xbb\xbf")
+        || bytes.starts_with(b"\xff\xfe")
+        || bytes.starts_with(b"\xfe\xff")
+    {
+        return Err("обнаружен BOM Unicode при выбранной кодировке Windows-1251".into());
     }
     bytes
         .iter()
@@ -299,6 +359,14 @@ fn decode_table_text(bytes: &[u8]) -> Calc<String> {
 }
 
 pub fn read_csv_file(path: &Path) -> Calc<CsvTable> {
+    read_table_file(path, TableImportOptions::default())
+}
+
+pub fn read_table_file(path: &Path, options: TableImportOptions) -> Calc<CsvTable> {
+    let prn = is_prn_path(path);
+    if prn && options.delimiter.is_some() {
+        return Err("в PRN разделителями служат пробелы и табуляция".into());
+    }
     const LIMIT: u64 = 16 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -307,14 +375,11 @@ pub fn read_csv_file(path: &Path) -> Calc<CsvTable> {
     if bytes.len() as u64 > LIMIT {
         return Err("размер файла таблицы превышает 16 МиБ".into());
     }
-    let text = decode_table_text(&bytes)?;
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("prn"))
-    {
+    let text = decode_table_text(&bytes, options.encoding)?;
+    if prn {
         parse_prn(&text)
     } else {
-        parse_csv(&text)
+        parse_csv_with_delimiter(&text, options.delimiter)
     }
 }
 
@@ -360,7 +425,9 @@ mod tests {
 
     #[test]
     fn csv_encoding_accepts_windows_1251_and_both_utf16_byte_orders() {
-        let parsed = |bytes: &[u8]| parse_csv(&decode_table_text(bytes).unwrap()).unwrap();
+        let parsed = |bytes: &[u8]| {
+            parse_csv(&decode_table_text(bytes, TableEncoding::Auto).unwrap()).unwrap()
+        };
         let expected = parse_csv("Ось;Ёмкость\n1;2").unwrap();
         assert_eq!(
             parsed(b"\xce\xf1\xfc;\xa8\xec\xea\xee\xf1\xf2\xfc\n1;2"),
@@ -377,9 +444,54 @@ mod tests {
             }
             assert_eq!(parsed(&bytes), expected);
             bytes.pop();
-            assert!(decode_table_text(&bytes).is_err());
+            assert!(decode_table_text(&bytes, TableEncoding::Auto).is_err());
         }
-        assert!(decode_table_text(b"\xef\xbb\xbf\xff").is_err());
+        assert!(decode_table_text(b"\xef\xbb\xbf\xff", TableEncoding::Auto).is_err());
+    }
+
+    #[test]
+    fn explicit_encoding_and_delimiter_override_autodetection() {
+        let bytes = b"\xd0\x9f, x, y;Z\n1,25;2";
+        let auto = decode_table_text(bytes, TableEncoding::Auto).unwrap();
+        let forced = decode_table_text(bytes, TableEncoding::Windows1251).unwrap();
+        assert_ne!(auto, forced);
+        let table = parse_csv_with_delimiter(&forced, Some(';')).unwrap();
+        assert_eq!(table.headers, ["Рџ, x, y", "Z"]);
+        assert_eq!(table.values, [1.25, 2.]);
+        assert!(parse_csv(&forced).is_err());
+        assert!(decode_table_text(b"\xce", TableEncoding::Utf8).is_err());
+        assert!(decode_table_text(b"A;B", TableEncoding::Utf16).is_err());
+        assert!(decode_table_text(b"\xef\xbb\xbfA", TableEncoding::Windows1251).is_err());
+    }
+
+    #[test]
+    fn prn_export_round_trips_real_values_and_rejects_other_values() {
+        use crate::eval::{Datum, Matrix};
+        use crate::value::Value;
+
+        let values = [1.2345678901234567, -2e100, 3.5, 4.];
+        let matrix = Matrix::from_values(
+            2,
+            2,
+            values
+                .into_iter()
+                .map(|value| Value::scalar(value).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let prn = Datum::Matrix(matrix.into()).to_prn().unwrap();
+        let parsed = parse_prn(&prn).unwrap();
+        assert_eq!(parsed.values, values);
+        assert!(parsed
+            .matrix_literal()
+            .unwrap()
+            .contains("1.2345678901234567e0"));
+
+        let unit = Value::constant("m").unwrap();
+        assert!(Datum::Scalar(unit).to_prn().is_err());
+        assert!(Datum::Scalar(Value::complex(1., 2.).unwrap())
+            .to_prn()
+            .is_err());
     }
 
     #[test]
