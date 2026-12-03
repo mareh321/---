@@ -2636,6 +2636,58 @@ mod tests {
         assert!(sheet.display(10).unwrap_err().contains("пределы совпадают"));
     }
 
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn calculus_integrals_follow_tol_and_method() {
+        let formulas = [
+            "TOL := 0.1",
+            "peak(x) := 1/(1+1000000*(x-0.134)^2)",
+            "smooth(x) := exp(-x^2)",
+            "area := integ(peak, 0, 1)",
+            "r := integ_romberg(smooth, 10, 0)",
+            "tail := integ(smooth, 0, inf)",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let value = |sheet: &Sheet, index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        let expected = (866_f64.atan() + 134_f64.atan()) / 1000.;
+        let loose_error = (value(&sheet, 3) - expected).abs();
+        assert!(loose_error < 0.001);
+        sheet.set(0, Some(1e-10), None).unwrap();
+        assert_eq!(sheet.incremental(), 4);
+        let strict_error = (value(&sheet, 3) - expected).abs();
+        assert!(
+            strict_error < 1e-11 && strict_error < loose_error,
+            "{loose_error} -> {strict_error}"
+        );
+        let gaussian = std::f64::consts::PI.sqrt() / 2.;
+        assert!((value(&sheet, 4) + gaussian).abs() < 1e-10);
+        assert!((value(&sheet, 5) - gaussian).abs() < 1e-10);
+        sheet.set(0, Some(0.), None).unwrap();
+        sheet.incremental();
+        for index in 3..6 {
+            assert!(sheet.display(index).unwrap_err().contains("TOL"));
+        }
+    }
+
     #[test]
     fn sorts_aligned_regions_and_keeps_prior_bindings() {
         let mut sheet = Sheet::import(r#"

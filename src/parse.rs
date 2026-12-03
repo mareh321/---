@@ -1,6 +1,7 @@
 use crate::eval::{
-    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, IntegralBound,
-    IntegralCall, Matrix, NameRef, RootIntervalExpr, Stmt, MAX_CELLS,
+    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Integral,
+    IntegralBound, IntegralCall, IntegralMethod, Matrix, NameRef, RootIntervalExpr, Stmt,
+    MAX_CELLS,
 };
 use crate::value::{Calc, Value};
 use roxmltree::Node;
@@ -427,6 +428,24 @@ impl Compiler<'_> {
         ))
     }
 
+    fn integral(
+        &mut self,
+        [first, second]: [Xml<'_, '_>; 2],
+        method: IntegralMethod,
+        params: &[String],
+        locals: &mut Vec<String>,
+        depth: usize,
+    ) -> Calc<Integral> {
+        Ok(Integral {
+            bounds: [
+                self.integral_bound(first, params, locals, depth + 1)?,
+                self.integral_bound(second, params, locals, depth + 1)?,
+            ],
+            method,
+            tolerance: self.resolve_name("TOL".into(), params, locals)?,
+        })
+    }
+
     fn compile_calculus(
         &mut self,
         operator_node: Xml<'_, '_>,
@@ -496,13 +515,18 @@ impl Compiler<'_> {
                 return Err("ожидаются две границы оператора".into());
             }
             if operator == "integral" {
-                CalculusDomain::Integral {
-                    bounds: [
-                        self.integral_bound(first, params, locals, depth + 1)?,
-                        self.integral_bound(second, params, locals, depth + 1)?,
-                    ],
-                    singular: operator_node.attribute("algorithm") == Some("limit-end-points"),
-                }
+                let method = match operator_node.attribute("algorithm") {
+                    Some("limit-end-points") => IntegralMethod::Singular,
+                    Some("romberg") => IntegralMethod::Romberg,
+                    _ => IntegralMethod::Adaptive,
+                };
+                CalculusDomain::Integral(self.integral(
+                    [first, second],
+                    method,
+                    params,
+                    locals,
+                    depth,
+                )?)
             } else {
                 let interval = [
                     self.compile(first, params, locals, depth + 1)?,
@@ -841,17 +865,24 @@ impl Compiler<'_> {
                     }
                 }
                 if is_call
-                    && matches!(name.as_str(), "integ" | "integ_singular")
+                    && matches!(name.as_str(), "integ" | "integ_singular" | "integ_romberg")
                     && !self.names.contains_key(&name)
                 {
                     if let [function, first, second] = args.as_slice() {
+                        let method = match name.as_str() {
+                            "integ_singular" => IntegralMethod::Singular,
+                            "integ_romberg" => IntegralMethod::Romberg,
+                            _ => IntegralMethod::Adaptive,
+                        };
                         return Ok(Expr::IntegralCall(Box::new(IntegralCall {
                             function: self.compile(*function, params, locals, depth + 1)?,
-                            bounds: [
-                                self.integral_bound(*first, params, locals, depth + 1)?,
-                                self.integral_bound(*second, params, locals, depth + 1)?,
-                            ],
-                            singular: name == "integ_singular",
+                            integral: self.integral(
+                                [*first, *second],
+                                method,
+                                params,
+                                locals,
+                                depth,
+                            )?,
                         })));
                     }
                 }

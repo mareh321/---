@@ -692,8 +692,30 @@ pub struct RootIntervalExpr {
 #[derive(Debug, PartialEq)]
 pub struct IntegralCall {
     pub function: Expr,
+    pub integral: Integral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegralMethod {
+    Adaptive,
+    Romberg,
+    Singular,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Integral {
     pub bounds: [IntegralBound<Expr>; 2],
-    pub singular: bool,
+    pub method: IntegralMethod,
+    pub tolerance: Expr,
+}
+
+impl Integral {
+    fn shift_refs(&mut self, offset: usize) {
+        for bound in &mut self.bounds {
+            bound.shift_refs(offset);
+        }
+        self.tolerance.shift_refs(offset);
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -728,20 +750,11 @@ pub struct CalculusExpr {
 
 #[derive(Debug, PartialEq)]
 pub enum CalculusDomain {
-    Derivative {
-        point: Expr,
-        order: Option<Expr>,
-    },
-    Integral {
-        bounds: [IntegralBound<Expr>; 2],
-        singular: bool,
-    },
+    Derivative { point: Expr, order: Option<Expr> },
+    Integral(Integral),
     Sum([Expr; 2]),
     Product([Expr; 2]),
-    RangeFold {
-        range: Expr,
-        op: &'static str,
-    },
+    RangeFold { range: Expr, op: &'static str },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -973,11 +986,7 @@ impl Expr {
                         }
                     }
                     CalculusDomain::RangeFold { range, .. } => range.shift_refs(offset),
-                    CalculusDomain::Integral { bounds, .. } => {
-                        for bound in bounds {
-                            bound.shift_refs(offset);
-                        }
-                    }
+                    CalculusDomain::Integral(integral) => integral.shift_refs(offset),
                     CalculusDomain::Sum(limits) | CalculusDomain::Product(limits) => {
                         for limit in limits {
                             limit.shift_refs(offset);
@@ -987,9 +996,7 @@ impl Expr {
             }
             Self::IntegralCall(call) => {
                 call.function.shift_refs(offset);
-                for bound in &mut call.bounds {
-                    bound.shift_refs(offset);
-                }
+                call.integral.shift_refs(offset);
             }
             Self::RootInterval(root) => {
                 root.body.shift_refs(offset);
@@ -1163,13 +1170,10 @@ impl Expr {
                 let Datum::Function(function) = call.function.evaluate(ctx)? else {
                     return Err("integ требует функцию одного аргумента".into());
                 };
-                Ok(evaluate_integral(
-                    &mut |x| call_unary(&function, x, ctx),
-                    &call.bounds,
-                    call.singular,
-                    ctx,
-                )?
-                .into())
+                Ok(
+                    evaluate_integral(&mut |x| call_unary(&function, x, ctx), &call.integral, ctx)?
+                        .into(),
+                )
             }
             Self::RootInterval(root) => {
                 let [a, b] = &root.bounds;
@@ -1229,9 +1233,7 @@ impl CalculusExpr {
                 };
                 fold_range(&mut sample, span, op, ctx)
             }
-            CalculusDomain::Integral { bounds, singular } => {
-                evaluate_integral(&mut sample, bounds, *singular, ctx)
-            }
+            CalculusDomain::Integral(integral) => evaluate_integral(&mut sample, integral, ctx),
             CalculusDomain::Sum([start, end]) => {
                 indexed_fold(&mut sample, scalar(start)?, scalar(end)?, "plus", ctx)
             }
@@ -1332,25 +1334,38 @@ fn first_derivative(sample: &mut impl FnMut(Value) -> Calc<Value>, x0: Value) ->
 
 fn evaluate_integral(
     sample: &mut impl FnMut(Value) -> Calc<Value>,
-    [start, end]: &[IntegralBound<Expr>; 2],
-    singular: bool,
+    integral: &Integral,
     ctx: &Context<'_>,
 ) -> Calc<Value> {
     use IntegralBound::{Finite, Infinite};
 
+    let tolerance = integral
+        .tolerance
+        .evaluate(ctx)?
+        .scalar()?
+        .real_scalar()
+        .map_err(|_| "integ: TOL должен быть действительным безразмерным числом")?;
+    if tolerance <= 0. {
+        return Err("integ: TOL должен быть положительным числом".into());
+    }
+    let [start, end] = &integral.bounds;
     let start = start.evaluate(ctx)?;
     let end = end.evaluate(ctx)?;
     let from_finite = matches!(&start, Finite(_));
     match (start, end) {
         (Finite(a), Finite(b)) => {
-            if singular && a.number != b.number {
-                singular_endpoints(sample, a, b, ctx)
-            } else {
-                numeric_integ(sample, a, b, ctx)
+            check_finite_bounds(a, b)?;
+            if a.number == b.number {
+                return sample(a)?.binary("mult", b.binary("minus", a)?);
+            }
+            match integral.method {
+                IntegralMethod::Adaptive => numeric_integ(sample, a, b, tolerance, ctx),
+                IntegralMethod::Singular => singular_endpoints(sample, a, b, tolerance, ctx),
+                IntegralMethod::Romberg => romberg_integral(sample, a, b, tolerance, ctx),
             }
         }
         (Finite(a), Infinite { negative }) | (Infinite { negative }, Finite(a)) => {
-            let value = infinite_half(sample, a, negative, ctx)?;
+            let value = infinite_half(sample, a, negative, tolerance, ctx)?;
             if from_finite == negative {
                 value.unary("neg")
             } else {
@@ -1359,8 +1374,8 @@ fn evaluate_integral(
         }
         (Infinite { negative: left }, Infinite { negative: right }) if left != right => {
             let zero = Value::scalar(0.)?;
-            let negative = infinite_half(sample, zero, true, ctx)?;
-            let positive = infinite_half(sample, zero, false, ctx)?;
+            let negative = infinite_half(sample, zero, true, tolerance, ctx)?;
+            let positive = infinite_half(sample, zero, false, tolerance, ctx)?;
             let value = negative.binary("plus", positive)?;
             if left {
                 Ok(value)
@@ -1376,15 +1391,16 @@ fn singular_endpoints(
     sample: &mut impl FnMut(Value) -> Calc<Value>,
     a: Value,
     b: Value,
+    tolerance: f64,
     ctx: &Context<'_>,
 ) -> Calc<Value> {
-    check_finite_bounds(a, b)?;
     let half = (b.number - a.number) * 0.5;
     let left = transformed_integral(
         &mut |t| {
             let x = a.with_number(a.number + half * t * t)?;
             sample(x)?.binary("mult", a.with_number(2. * half * t)?)
         },
+        tolerance,
         ctx,
     )?;
     let right = transformed_integral(
@@ -1392,6 +1408,7 @@ fn singular_endpoints(
             let x = b.with_number(b.number - half * t * t)?;
             sample(x)?.binary("mult", b.with_number(2. * half * t)?)
         },
+        tolerance,
         ctx,
     )?;
     left.binary("plus", right)
@@ -1401,6 +1418,7 @@ fn infinite_half(
     sample: &mut impl FnMut(Value) -> Calc<Value>,
     lower: Value,
     negative: bool,
+    tolerance: f64,
     ctx: &Context<'_>,
 ) -> Calc<Value> {
     if lower.imaginary != 0. {
@@ -1421,12 +1439,14 @@ fn infinite_half(
             }
             value.binary("mult", lower.with_number(1. / (tail * tail))?)
         },
+        tolerance,
         ctx,
     )
 }
 
 fn transformed_integral(
     sample: &mut impl FnMut(f64) -> Calc<Value>,
+    tolerance: f64,
     ctx: &Context<'_>,
 ) -> Calc<Value> {
     let a = Value::scalar(0.)?;
@@ -1435,12 +1455,8 @@ fn transformed_integral(
     let mut stable = 0;
     for level in 0..=9 {
         let (estimate, scale) = gauss_integral(&mut |t| sample(t.number), a, b, 4 << level, ctx)?;
-        if !scale.is_finite() {
-            return Err("integ: численная оценка интеграла вышла за пределы представления".into());
-        }
         if let Some(prior) = previous {
-            let delta = estimate.binary("minus", prior)?;
-            if delta.number.hypot(delta.imaginary) <= 1e-8 * scale {
+            if integral_converges(estimate, prior, scale, tolerance)? {
                 stable += 1;
                 if stable == 2 {
                     return Ok(estimate);
@@ -1454,18 +1470,132 @@ fn transformed_integral(
     Err("integ: несобственный интеграл не сошёлся".into())
 }
 
+fn integral_converges(answer: Value, prior: Value, scale: f64, tolerance: f64) -> Calc<bool> {
+    if !scale.is_finite() {
+        return Err("integ: численная оценка интеграла вышла за пределы представления".into());
+    }
+    let delta = answer.binary("minus", prior)?;
+    Ok(delta.number.hypot(delta.imaginary) <= tolerance * scale)
+}
+
 fn numeric_integ(
     sample: &mut impl FnMut(Value) -> Calc<Value>,
     a: Value,
     b: Value,
+    tolerance: f64,
     ctx: &Context<'_>,
 ) -> Calc<Value> {
     check_finite_bounds(a, b)?;
     if a.number == b.number {
-        let fa = sample(a)?;
-        return fa.binary("mult", b.binary("minus", a)?);
+        return sample(a)?.binary("mult", b.binary("minus", a)?);
     }
-    Ok(gauss_integral(sample, a, b, 32, ctx)?.0)
+    // Start from several intervals to avoid basing the global estimate on
+    // a single set of samples, then refine only the intervals that need it.
+    const PANELS: usize = 8;
+    let step = (b.number - a.number) / PANELS as f64;
+    sum((0..PANELS).map(|i| {
+        let start = a.with_number(a.number + i as f64 * step)?;
+        let end = if i + 1 == PANELS {
+            b
+        } else {
+            a.with_number(a.number + (i + 1) as f64 * step)?
+        };
+        let (coarse, _) = gauss_integral(sample, start, end, 1, ctx)?;
+        refine_integral(sample, [start, end], coarse, tolerance, 0, ctx)
+    }))
+}
+
+fn refine_integral(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    [a, b]: [Value; 2],
+    coarse: Value,
+    tolerance: f64,
+    depth: usize,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    let middle = a.with_number(a.number + (b.number - a.number) * 0.5)?;
+    if middle.number == a.number || middle.number == b.number {
+        return Ok(coarse);
+    }
+    let (left, lscale) = gauss_integral(sample, a, middle, 1, ctx)?;
+    let (right, rscale) = gauss_integral(sample, middle, b, 1, ctx)?;
+    let estimate = left.binary("plus", right)?;
+    if integral_converges(estimate, coarse, lscale + rscale, tolerance)? {
+        return Ok(estimate);
+    }
+    if depth >= 18 {
+        return Err("integ: адаптивное интегрирование не достигло TOL".into());
+    }
+    let left = refine_integral(sample, [a, middle], left, tolerance, depth + 1, ctx)?;
+    let right = refine_integral(sample, [middle, b], right, tolerance, depth + 1, ctx)?;
+    left.binary("plus", right)
+}
+
+fn romberg_integral(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    a: Value,
+    b: Value,
+    tolerance: f64,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    // Uneven split reduces accidental aliasing on periodic functions.
+    let middle = a.with_number(a.number + (b.number - a.number) * 0.3819660112501051)?;
+    let left = romberg_segment(sample, a, middle, tolerance, ctx)?;
+    let right = romberg_segment(sample, middle, b, tolerance, ctx)?;
+    left.binary("plus", right)
+}
+
+fn romberg_segment(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    a: Value,
+    b: Value,
+    tolerance: f64,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    let span = b.number - a.number;
+    ctx.spend(2)?;
+    let edge_width = a.with_number(span * 0.5)?;
+    let left = sample(a)?.binary("mult", edge_width)?;
+    let right = sample(b)?.binary("mult", edge_width)?;
+    let magnitude = |v: Value| v.number.hypot(v.imaginary);
+    let mut scale = magnitude(left) + magnitude(right);
+    let mut previous = vec![left.binary("plus", right)?];
+    let mut stable = 0;
+    for level in 1..=13 {
+        let count = 1 << (level - 1);
+        ctx.spend(count)?;
+        let step = span / ((count * 2) as f64);
+        let width = a.with_number(step)?;
+        scale *= 0.5;
+        let mut trapezoid = previous[0].multiply_number(0.5)?;
+        for index in 0..count {
+            let x = a.with_number(a.number + (2 * index + 1) as f64 * step)?;
+            let term = sample(x)?.binary("mult", width)?;
+            scale += magnitude(term);
+            trapezoid = trapezoid.binary("plus", term)?;
+        }
+        let mut row = vec![trapezoid];
+        let mut factor = 4.;
+        for &prior in &previous {
+            let current = *row.last().unwrap();
+            let correction = current
+                .binary("minus", prior)?
+                .multiply_number(1. / (factor - 1.))?;
+            row.push(current.binary("plus", correction)?);
+            factor *= 4.;
+        }
+        let estimate = *row.last().unwrap();
+        if integral_converges(estimate, *previous.last().unwrap(), scale, tolerance)? {
+            stable += 1;
+            if stable == 3 {
+                return Ok(estimate);
+            }
+        } else {
+            stable = 0;
+        }
+        previous = row;
+    }
+    Err("integ: метод Ромберга не достиг TOL".into())
 }
 
 fn check_finite_bounds(a: Value, b: Value) -> Calc<()> {
@@ -3078,7 +3208,7 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             Ok(fold_range(&mut |x| call_unary(f, x, ctx), *span, operation, ctx)?.into())
         }
         ("integ", [Datum::Function(f), Datum::Scalar(a), Datum::Scalar(b)]) => {
-            Ok(numeric_integ(&mut |x| call_unary(f, x, ctx), *a, *b, ctx)?.into())
+            Ok(numeric_integ(&mut |x| call_unary(f, x, ctx), *a, *b, 1e-8, ctx)?.into())
         }
         ("isum", [Datum::Function(f), Datum::Scalar(a), Datum::Scalar(b)]) => {
             Ok(indexed_fold(&mut |x| call_unary(f, x, ctx), *a, *b, "plus", ctx)?.into())
