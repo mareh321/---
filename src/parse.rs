@@ -1,9 +1,8 @@
 use crate::eval::{
     CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Integral,
-    IntegralBound, IntegralCall, IntegralMethod, Matrix, NameRef, RootIntervalExpr, Stmt,
-    MAX_CELLS,
+    IntegralBound, IntegralCall, IntegralMethod, NameRef, RootIntervalExpr, Stmt, MAX_CELLS,
 };
-use crate::value::{Calc, Value};
+use crate::value::{canonical_unit, Calc, UnitSystem, Value};
 use roxmltree::Node;
 use std::{collections::HashMap, sync::Arc};
 
@@ -216,20 +215,11 @@ fn snapshot_scalar(node: Xml<'_, '_>) -> Calc<Value> {
         return Err("неверный формат единиц в эталоне".into());
     }
     for factor in factors {
-        let unit = match factor.attribute("unit") {
-            Some("meter") => "m",
-            Some("kilogram") => "kg",
-            Some("second") => "s",
-            Some("ampere") => "A",
-            Some("kelvin") => "K",
-            Some("mole") => "mol",
-            Some("candela") => "cd",
-            _ => return Err("неподдерживаемая единица в эталоне".into()),
-        };
-        if !named(factor, UNITS, "unitReference")
-            || !matches!(factor.attribute("power-denominator"), None | Some("1"))
-            || elements(factor).next().is_some()
-        {
+        let unit = factor
+            .attribute("unit")
+            .and_then(canonical_unit)
+            .ok_or("неподдерживаемая единица в эталоне")?;
+        if !named(factor, UNITS, "unitReference") || elements(factor).next().is_some() {
             return Err("неподдерживаемая степень единицы в эталоне".into());
         }
         let power = factor
@@ -238,10 +228,12 @@ fn snapshot_scalar(node: Xml<'_, '_>) -> Calc<Value> {
             .parse::<i16>()
             .map_err(|_| "неверная степень единицы в эталоне")?;
         let scale = Value::constant(unit).ok_or("неизвестная базовая единица")?;
-        value = value.binary(
-            "mult",
-            scale.binary("pow", Value::scalar(f64::from(power))?)?,
-        )?;
+        let denominator = factor
+            .attribute("power-denominator")
+            .unwrap_or("1")
+            .parse::<u16>()
+            .map_err(|_| "неверный знаменатель степени единицы в эталоне")?;
+        value = value.binary("mult", scale.power_ratio(power, denominator)?)?;
     }
     Ok(value)
 }
@@ -249,22 +241,23 @@ fn snapshot_scalar(node: Xml<'_, '_>) -> Calc<Value> {
 pub fn snapshot(eval: Xml<'_, '_>) -> Option<Calc<Datum>> {
     let node = elements(eval).find(|&n| named(n, ML, "result"))?;
     let node = elements(node).next()?;
-    Some(if named(node, ML, "matrix") {
-        dimensions(node)
-            .and_then(|(r, c)| {
-                Matrix::from_values(
-                    r,
-                    c,
-                    matrix_cells(node)?
-                        .into_iter()
-                        .map(snapshot_scalar)
-                        .collect::<Calc<_>>()?,
-                )
-            })
-            .map(|matrix| Datum::Matrix(Arc::new(matrix)))
+    Some(snapshot_value(node, 0))
+}
+
+fn snapshot_value(node: Xml<'_, '_>, depth: usize) -> Calc<Datum> {
+    if depth > 16 {
+        return Err("слишком большая глубина эталонного массива".into());
+    }
+    if named(node, ML, "matrix") {
+        let (rows, cols) = dimensions(node)?;
+        let values = matrix_cells(node)?
+            .into_iter()
+            .map(|cell| snapshot_value(cell, depth + 1))
+            .collect::<Calc<_>>()?;
+        Datum::array(rows, cols, values)
     } else {
         snapshot_scalar(node).map(Datum::from)
-    })
+    }
 }
 
 pub fn eval_operand<'a, 'i>(node: Xml<'a, 'i>) -> Xml<'a, 'i> {
@@ -439,6 +432,7 @@ pub(crate) struct WorksheetDefaults {
     pub origin: Value,
     pub tol: Value,
     pub ctol: Value,
+    pub unit_system: UnitSystem,
 }
 
 pub struct Compiler<'a> {
@@ -487,7 +481,7 @@ impl Compiler<'_> {
             "ORIGIN" => Some(self.defaults.origin),
             "TOL" => Some(self.defaults.tol),
             "CTOL" => Some(self.defaults.ctol),
-            _ => Value::constant(&name),
+            _ => self.defaults.unit_system.constant(&name),
         };
         value
             .map(Expr::Literal)
@@ -996,6 +990,18 @@ impl Compiler<'_> {
                 } else {
                     kind(operator).into()
                 };
+                if matches!(name.as_str(), "mult" | "scale" | "div")
+                    && args.iter().any(|&arg| {
+                        identifier(arg).ok().is_some_and(|id| {
+                            matches!(id.as_str(), "°C" | "°F")
+                                && !self.names.contains_key(&id)
+                                && !params.contains(&id)
+                                && !locals.contains(&id)
+                        })
+                    })
+                {
+                    return Err("Для температуры используйте °C(x) или °F(x), для разности температур — Δ°C или Δ°F".into());
+                }
                 if is_call && name == "root" && !self.names.contains_key("root") {
                     if let [body, variable, a, b] = args.as_slice() {
                         let variable = identifier(*variable)?;

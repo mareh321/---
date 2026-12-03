@@ -1,3 +1,4 @@
+use crate::value::UnitSystem;
 use crate::value::{display_number, Calc, NumberDisplay, Value};
 use num_complex::Complex64;
 use std::{cell::Cell, fmt, sync::Arc};
@@ -73,6 +74,7 @@ impl NameRef {
 pub enum Datum {
     Scalar(Value),
     Matrix(Arc<Matrix>),
+    NestedMatrix(Arc<NestedMatrix>),
     Range(Span),
     Function(Arc<Function>),
     Symbolic(Arc<crate::symbolic::SymResult>),
@@ -85,6 +87,39 @@ impl From<Value> for Datum {
 }
 
 impl Datum {
+    pub(crate) fn array(rows: usize, cols: usize, items: Vec<Self>) -> Calc<Self> {
+        if items.iter().all(|item| matches!(item, Self::Scalar(_))) {
+            let values = items.iter().map(Self::scalar).collect::<Calc<_>>()?;
+            return Ok(Self::Matrix(Arc::new(Matrix::from_values(
+                rows, cols, values,
+            )?)));
+        }
+        if rows == 0
+            || cols == 0
+            || rows.checked_mul(cols) != Some(items.len())
+            || items.len() > MAX_CELLS
+        {
+            return Err("неверный размер вложенной матрицы".into());
+        }
+        let mut depth = 1;
+        for item in &items {
+            match item {
+                Self::Scalar(_) | Self::Matrix(_) => {}
+                Self::NestedMatrix(array) => depth = depth.max(array.depth + 1),
+                _ => return Err("ячейка массива должна содержать число или массив".into()),
+            }
+        }
+        if depth > 16 {
+            return Err("слишком большая глубина вложения массива".into());
+        }
+        Ok(Self::NestedMatrix(Arc::new(NestedMatrix {
+            rows,
+            cols,
+            items,
+            depth,
+        })))
+    }
+
     pub fn scalar(&self) -> Calc<Value> {
         if let Self::Scalar(value) = self {
             Ok(*value)
@@ -94,17 +129,33 @@ impl Datum {
     }
 
     pub fn near(&self, other: &Self) -> bool {
-        fn near(a: Value, b: Value) -> bool {
+        self.near_with_units(other, UnitSystem::Legacy)
+    }
+
+    pub(crate) fn near_with_units(&self, other: &Self, units: UnitSystem) -> bool {
+        let near = |mut a: Value, mut b: Value| {
+            if units == UnitSystem::Cgs && !a.compatible(b) {
+                a = crate::value::to_cgs_dimensions(a).unwrap_or(a);
+                b = crate::value::to_cgs_dimensions(b).unwrap_or(b);
+            }
             let scale = a.number.hypot(a.imaginary).max(b.number.hypot(b.imaginary));
             a.compatible(b)
                 && (a.number - b.number).hypot(a.imaginary - b.imaginary) <= 1e-11 + 1e-9 * scale
-        }
+        };
         match (self, other) {
             (Self::Scalar(a), Self::Scalar(b)) => near(*a, *b),
             (Self::Matrix(a), Self::Matrix(b)) => {
                 a.rows == b.rows
                     && a.cols == b.cols
                     && a.values.iter().zip(&b.values).all(|(&x, &y)| near(x, y))
+            }
+            (Self::NestedMatrix(a), Self::NestedMatrix(b)) => {
+                a.rows == b.rows
+                    && a.cols == b.cols
+                    && a.items
+                        .iter()
+                        .zip(&b.items)
+                        .all(|(left, right)| left.near_with_units(right, units))
             }
             _ => self == other,
         }
@@ -122,6 +173,7 @@ impl Datum {
                 display.number(span.step),
                 span.count
             ),
+            Self::NestedMatrix(array) => array.format(display),
             Self::Matrix(matrix) => {
                 let mut out = format!("{}×{} [", matrix.rows, matrix.cols);
                 for (i, value) in matrix.values.iter().take(12).enumerate() {
@@ -153,6 +205,18 @@ impl Datum {
             );
         }
         lines.join("\n")
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) fn first_vector_value(&self) -> Option<Value> {
+        match self {
+            Self::Scalar(value) => Some(*value),
+            Self::Matrix(matrix) if matrix.rows == 1 || matrix.cols == 1 => {
+                matrix.values.first().copied()
+            }
+            Self::Range(range) => Value::scalar(range.start).ok(),
+            _ => None,
+        }
     }
 
     pub fn vector_values(&self) -> Calc<Vec<Value>> {
@@ -258,6 +322,49 @@ impl Datum {
             matrix.cols,
             matrix.values.iter().map(|v| v.number).collect(),
         ))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestedMatrix {
+    rows: usize,
+    cols: usize,
+    items: Vec<Datum>,
+    depth: u8,
+}
+
+impl NestedMatrix {
+    fn format(&self, display: NumberDisplay) -> String {
+        let mut budget = 96;
+        self.format_items(display, &mut budget)
+    }
+
+    fn format_items(&self, display: NumberDisplay, budget: &mut usize) -> String {
+        let mut out = format!("{}×{} [", self.rows, self.cols);
+        for (i, item) in self.items.iter().enumerate() {
+            if i > 0 {
+                out.push_str(if i % self.cols == 0 { "; " } else { ", " });
+            }
+            if *budget == 0 || i == 12 {
+                out.push('…');
+                break;
+            }
+            *budget -= 1;
+            match item {
+                Datum::Matrix(matrix) if !display.expand_nested_arrays => {
+                    out.push_str(&format!("{{{},{}}}", matrix.rows, matrix.cols));
+                }
+                Datum::NestedMatrix(matrix) if display.expand_nested_arrays => {
+                    out.push_str(&matrix.format_items(display, budget));
+                }
+                Datum::NestedMatrix(matrix) => {
+                    out.push_str(&format!("{{{},{}}}", matrix.rows, matrix.cols));
+                }
+                _ => out.push_str(&item.format_result(display)),
+            }
+        }
+        out.push(']');
+        out
     }
 }
 
@@ -549,6 +656,10 @@ impl fmt::Display for Datum {
                 display_number(span.step),
                 span.count
             ),
+            Self::NestedMatrix(array) => f.write_str(&array.format(NumberDisplay {
+                digits: 12,
+                ..NumberDisplay::default()
+            })),
             Self::Matrix(matrix) => {
                 write!(f, "{}×{} [", matrix.rows, matrix.cols)?;
                 for (i, value) in matrix.values.iter().take(12).enumerate() {
@@ -876,11 +987,11 @@ fn index(value: Value, origin: f64) -> Calc<usize> {
     Ok(n as usize)
 }
 
-fn as_indices(array: &Matrix, indices: &[usize]) -> Calc<(usize, usize)> {
+fn as_indices(rows: usize, cols: usize, indices: &[usize]) -> Calc<(usize, usize)> {
     match indices {
         [row, col] => Ok((*row, *col)),
-        [i] if array.cols == 1 => Ok((*i, 0)),
-        [i] if array.rows == 1 => Ok((0, *i)),
+        [i] if cols == 1 => Ok((*i, 0)),
+        [i] if rows == 1 => Ok((0, *i)),
         _ => Err("у матрицы требуются два индекса".into()),
     }
 }
@@ -1194,11 +1305,9 @@ impl Expr {
             Self::Matrix(rows, cols, items) => {
                 let values = items
                     .iter()
-                    .map(|expr| expr.evaluate(ctx)?.scalar())
+                    .map(|expr| expr.evaluate(ctx))
                     .collect::<Calc<_>>()?;
-                Ok(Datum::Matrix(Arc::new(Matrix::from_values(
-                    *rows, *cols, values,
-                )?)))
+                Datum::array(*rows, *cols, values)
             }
             Self::Range(items) => {
                 let values = items
@@ -1217,15 +1326,25 @@ impl Expr {
                 if origin.fract() != 0. {
                     return Err("ORIGIN должен быть целым".into());
                 }
-                let Datum::Matrix(array) = array.evaluate(ctx)? else {
-                    return Err("индексируется только массив".into());
-                };
+                let datum = array.evaluate(ctx)?;
                 let indices = indices
                     .iter()
                     .map(|e| index(e.evaluate(ctx)?.scalar()?, origin))
                     .collect::<Calc<Vec<_>>>()?;
-                let (row, col) = as_indices(&array, &indices)?;
-                Ok(array.get(row, col)?.into())
+                match datum {
+                    Datum::Matrix(array) => {
+                        let (row, col) = as_indices(array.rows, array.cols, &indices)?;
+                        Ok(array.get(row, col)?.into())
+                    }
+                    Datum::NestedMatrix(array) => {
+                        let (row, col) = as_indices(array.rows, array.cols, &indices)?;
+                        if row >= array.rows || col >= array.cols {
+                            return Err("индекс за пределами вложенного массива".into());
+                        }
+                        Ok(array.items[row * array.cols + col].clone())
+                    }
+                    _ => Err("индексируется только массив".into()),
+                }
             }
             Self::Assign(assignment) => assignment.evaluate(ctx),
             Self::Program(stmts) => eval_program(stmts, ctx),
@@ -2339,6 +2458,7 @@ fn eval_block(stmts: &[Stmt], locals: &mut Vec<(String, Datum)>, ctx: &Context<'
                         .map(|v| v.map(Datum::from))
                         .collect::<Calc<_>>()?,
                     Datum::Matrix(m) => m.values.iter().copied().map(Datum::from).collect(),
+                    Datum::NestedMatrix(m) => m.items.clone(),
                     Datum::Scalar(v) => vec![v.into()],
                     Datum::Function(_) | Datum::Symbolic(_) => {
                         return Err("for требует диапазон, вектор или скаляр".into())
@@ -3815,10 +3935,10 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             )?)?
             .into())
         }
-        ("C" | "degC", [Datum::Scalar(t)]) => {
+        ("C" | "degC" | "°C", [Datum::Scalar(t)]) => {
             Ok(crate::engineering::celsius_to_kelvin(t.real_scalar()?)?.into())
         }
-        ("F" | "degF", [Datum::Scalar(t)]) => {
+        ("F" | "degF" | "°F", [Datum::Scalar(t)]) => {
             Ok(crate::engineering::fahrenheit_to_kelvin(t.real_scalar()?)?.into())
         }
         ("toC", [Datum::Scalar(t)]) => Ok(crate::engineering::kelvin_to_celsius(*t)?.into()),
@@ -4126,6 +4246,12 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             };
             Ok(Value::scalar(angle)?.into())
         }
+        ("rows" | "cols" | "length", [Datum::NestedMatrix(a)]) => Value::scalar(match op {
+            "rows" => a.rows,
+            "cols" => a.cols,
+            _ => a.rows.max(a.cols),
+        } as f64)
+        .map(Datum::from),
         ("rows" | "cols" | "length", [Datum::Matrix(a)]) => {
             let size = match op {
                 "rows" => a.rows,

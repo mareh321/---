@@ -15,6 +15,7 @@ pub struct Style {
     pub muted: Color32,
     pub index_color: Color32,
     pub placeholder_bg: Color32,
+    pub partial_derivative: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -854,7 +855,7 @@ fn paint_slot(
                 painter.text(
                     Pos2::new(cx, axis_y - 2.0),
                     egui::Align2::CENTER_BOTTOM,
-                    "d",
+                    if style.partial_derivative { "∂" } else { "d" },
                     FontId::proportional(frac_f),
                     style.ink,
                 );
@@ -868,7 +869,11 @@ fn paint_slot(
                 painter.text(
                     Pos2::new(cx, axis_y + 2.0),
                     egui::Align2::CENTER_TOP,
-                    "dx",
+                    if style.partial_derivative {
+                        "∂x"
+                    } else {
+                        "dx"
+                    },
                     FontId::proportional(frac_f),
                     style.ink,
                 );
@@ -1259,6 +1264,7 @@ mod tests {
         let original = editor.to_source();
         let origin = Pos2::new(28., 23.);
         let style = Style {
+            partial_derivative: false,
             font_size: 24.,
             ink: Color32::BLACK,
             accent: Color32::BLUE,

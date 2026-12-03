@@ -18,7 +18,8 @@ $names = @(
     'mathcad15-tolerances.xmcd',
     'mathcad15-minerr.xmcd',
     'mathcad15-mod-root.xmcd',
-    'mathcad15-result-notation.xmcd'
+    'mathcad15-result-notation.xmcd',
+    'mathcad15-extended-result-format.xmcd'
 )
 
 foreach ($name in $names) {

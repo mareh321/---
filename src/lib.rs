@@ -22,6 +22,7 @@ pub mod rich_text;
 pub mod sheet;
 pub mod symbolic;
 mod value;
+pub use value::UnitSystem;
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;

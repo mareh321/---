@@ -711,11 +711,7 @@ impl Worksheet {
                 Some((
                     index,
                     PlotRegion {
-                        render_options: sheet.resolved_chart_options(
-                            index,
-                            &options,
-                            spec.is_polar(),
-                        ),
+                        render_options: sheet.chart_render_options(index, &options, &spec),
                         spec,
                         options,
                         curves,
@@ -857,7 +853,7 @@ impl Worksheet {
             } else {
                 graph.render_options =
                     self.sheet
-                        .resolved_chart_options(index, &graph.options, graph.spec.is_polar());
+                        .chart_render_options(index, &graph.options, &graph.spec);
                 self.sheet
                     .chart_curves_with_options(index, &graph.spec, &graph.options)
             };
@@ -4964,6 +4960,7 @@ impl Workbench {
                 }
                 ui.add_space(4.);
                 let style = math_view::Style {
+                    partial_derivative: self.document.sheet.derivative_partial,
                     font_size: 16.0,
                     ink: INK,
                     accent: ACCENT,
@@ -5408,6 +5405,12 @@ impl Workbench {
                 }
                 ResultDisplayEdit::ImaginaryUnit(unit) => region.result_imaginary_unit = unit,
                 ResultDisplayEdit::ZeroThreshold(value) => region.result_zero_threshold = value,
+                ResultDisplayEdit::ExpandNestedArrays(value) => region.result_expand_nested = value,
+                ResultDisplayEdit::FractionalUnitExponents(value) => {
+                    region.result_fractional_unit_exponents = value
+                }
+                ResultDisplayEdit::FormatUnits(value) => region.result_format_units = value,
+                ResultDisplayEdit::SimplifyUnits(value) => region.result_simplify_units = value,
                 ResultDisplayEdit::ComplexThreshold(value) => {
                     region.result_complex_threshold = value
                 }
@@ -5436,6 +5439,18 @@ impl Workbench {
                 ResultDisplayEdit::RegionPrecision(_) => {
                     unreachable!("region precision requires a region")
                 }
+                ResultDisplayEdit::ExpandNestedArrays(value) => {
+                    self.document.sheet.result_expand_nested = value
+                }
+                ResultDisplayEdit::FractionalUnitExponents(value) => {
+                    self.document.sheet.result_fractional_unit_exponents = value
+                }
+                ResultDisplayEdit::FormatUnits(value) => {
+                    self.document.sheet.result_format_units = value
+                }
+                ResultDisplayEdit::SimplifyUnits(value) => {
+                    self.document.sheet.result_simplify_units = value
+                }
             }
         }
         self.record_undo(before);
@@ -5444,6 +5459,103 @@ impl Workbench {
         }
         self.error = None;
         self.status = "Формат вывода обновлён".into();
+    }
+
+    fn apply_math_settings(&mut self, xml: Calc<String>) {
+        match xml.and_then(|xml| self.document.rebuild(&xml, None)) {
+            Ok(document) => {
+                let before = self.document.snapshot();
+                self.document = document;
+                self.record_undo(before);
+                if let Some(index) = self.selected {
+                    self.refresh_details(index);
+                }
+                self.error = None;
+                self.status = self
+                    .document
+                    .calculation_status("Настройки математики обновлены");
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn math_settings_menu(&mut self, ui: &mut egui::Ui) {
+        use list_rs::UnitSystem;
+        let systems = [
+            (UnitSystem::Si, "СИ"),
+            (UnitSystem::Mks, "МКС"),
+            (UnitSystem::Cgs, "СГС"),
+            (UnitSystem::Us, "США"),
+            (UnitSystem::None, "Без системы"),
+        ];
+        for (system, label) in systems {
+            let current = self.document.sheet.unit_system;
+            if ui
+                .selectable_label(
+                    current == system
+                        || (current == UnitSystem::Legacy && system == UnitSystem::Si),
+                    label,
+                )
+                .clicked()
+            {
+                let xml = editing::set_unit_system(&self.document.xml, system);
+                self.apply_math_settings(xml);
+                ui.close();
+                return;
+            }
+        }
+        ui.add_enabled_ui(self.document.sheet.unit_system != UnitSystem::None, |ui| {
+            ui.menu_button("Свои базовые единицы", |ui| {
+                let choices: [(&str, &str, &[(&str, &str)]); 3] = [
+                    (
+                        "Длина",
+                        "length",
+                        &[
+                            ("m", "meter"),
+                            ("cm", "centimeter"),
+                            ("mm", "millimeter"),
+                            ("ft", "foot"),
+                            ("in", "inch"),
+                        ],
+                    ),
+                    (
+                        "Масса",
+                        "mass",
+                        &[("kg", "kilogram"), ("g", "gram"), ("lb", "pound")],
+                    ),
+                    (
+                        "Время",
+                        "time",
+                        &[("s", "second"), ("min", "minute"), ("hr", "hour")],
+                    ),
+                ];
+                for (title, quantity, units) in choices {
+                    ui.menu_button(title, |ui| {
+                        for &(label, name) in units {
+                            if ui.button(label).clicked() {
+                                let xml = editing::set_custom_base_unit(
+                                    &self.document.xml,
+                                    self.document.sheet.unit_system,
+                                    quantity,
+                                    name,
+                                );
+                                self.apply_math_settings(xml);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        ui.separator();
+        let mut partial = self.document.sheet.derivative_partial;
+        if ui
+            .checkbox(&mut partial, "Знак частной производной ∂")
+            .changed()
+        {
+            let xml = editing::set_derivative_notation(&self.document.xml, partial);
+            self.apply_math_settings(xml);
+        }
     }
 
     fn apply_palette_action(&mut self, action: math_view::PaletteAction) {
@@ -6167,6 +6279,7 @@ impl Workbench {
                         let available = self.sheet_commands_available(ctx);
                         ui.add_enabled_ui(available, |ui| {
                             ui.menu_button("Вывод результатов листа", |ui| self.result_format_options(ui, None));
+                            ui.menu_button("Единицы и производные", |ui| self.math_settings_menu(ui));
                         });
                         let formula = self.selected.filter(|&index| {
                             self.selected_ids.len() == 1
@@ -6535,6 +6648,44 @@ impl Workbench {
         let complex = region.map_or(sheet.result_complex_threshold, |region| {
             region.result_complex_threshold
         });
+        let flags: [(&str, Option<bool>, fn(Option<bool>) -> ResultDisplayEdit); 4] = [
+            (
+                "Раскрывать вложенные массивы",
+                region.map_or(sheet.result_expand_nested, |r| r.result_expand_nested),
+                ResultDisplayEdit::ExpandNestedArrays,
+            ),
+            (
+                "Дробные показатели единиц",
+                region.map_or(sheet.result_fractional_unit_exponents, |r| {
+                    r.result_fractional_unit_exponents
+                }),
+                ResultDisplayEdit::FractionalUnitExponents,
+            ),
+            (
+                "Единицы в виде дроби",
+                region.map_or(sheet.result_format_units, |r| r.result_format_units),
+                ResultDisplayEdit::FormatUnits,
+            ),
+            (
+                "Упрощать единицы",
+                region.map_or(sheet.result_simplify_units, |r| r.result_simplify_units),
+                ResultDisplayEdit::SimplifyUnits,
+            ),
+        ];
+        for (label, current, action) in flags {
+            ui.menu_button(label, |ui| {
+                for (value, label) in [
+                    (None, "По умолчанию"),
+                    (Some(true), "Да"),
+                    (Some(false), "Нет"),
+                ] {
+                    if ui.selectable_label(current == value, label).clicked() {
+                        self.apply_result_display(index, action(value));
+                        ui.close();
+                    }
+                }
+            });
+        }
         if let Some(value) = Self::result_threshold_option(ui, "Порог нуля", index.is_some(), zero)
         {
             self.apply_result_display(index, ResultDisplayEdit::ZeroThreshold(value));
@@ -8788,6 +8939,7 @@ impl Workbench {
                     ui.painter().rect_filled(hit.expand(3.), 5., PALE);
                 }
                 let style = math_view::Style {
+                    partial_derivative: self.document.sheet.derivative_partial,
                     font_size,
                     ink: INK,
                     accent: ACCENT,
@@ -9191,6 +9343,7 @@ impl Workbench {
                 ui.ctx().request_repaint();
             }
             let style = math_view::Style {
+                partial_derivative: self.document.sheet.derivative_partial,
                 font_size: inline_font_size(zoom),
                 ink: INK,
                 accent: ACCENT,

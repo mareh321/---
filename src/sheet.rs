@@ -6,7 +6,8 @@ use crate::parse::{self, elements, identifier, kind, named, Compiler, WorksheetD
 #[cfg(feature = "mcp")]
 pub use crate::presentation::{RegionProperties, RegionVisual};
 use crate::value::{
-    Calc, NumberDisplay, ResultFormat, ResultNotation, ResultRadix, ResultThreshold, Value,
+    Calc, NumberDisplay, ResultFormat, ResultNotation, ResultRadix, ResultThreshold, UnitDisplay,
+    UnitSystem, Value,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,10 @@ pub struct Region {
     pub result_precision: Option<usize>,
     pub native_result_decimal_places: Option<usize>,
     native_result_notation: Option<ResultNotation>,
+    pub result_expand_nested: Option<bool>,
+    pub result_fractional_unit_exponents: Option<bool>,
+    pub result_format_units: Option<bool>,
+    pub result_simplify_units: Option<bool>,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
@@ -139,6 +144,13 @@ pub struct Sheet {
     stored_result_precision: Option<usize>,
     native_result_decimal_places: Option<usize>,
     native_result_notation: Option<ResultNotation>,
+    pub result_expand_nested: Option<bool>,
+    pub result_fractional_unit_exponents: Option<bool>,
+    pub result_format_units: Option<bool>,
+    pub result_simplify_units: Option<bool>,
+    unit_display: UnitDisplay,
+    pub unit_system: UnitSystem,
+    pub derivative_partial: bool,
     pub result_trailing_zeros: Option<bool>,
     pub result_exponent_threshold: Option<u8>,
     pub result_imaginary_unit: Option<char>,
@@ -885,10 +897,46 @@ impl Sheet {
                 .map_err(|_| format!("некорректное значение {name}"))?;
             Value::scalar(tolerance)
         };
+        let unit_settings = settings
+            .and_then(|settings| ws_child(settings, "calculation"))
+            .and_then(|calculation| ws_child(calculation, "units"));
+        let current_units = unit_settings.and_then(|units| ws_child(units, "currentUnitSystem"));
+        let unit_system = current_units
+            .and_then(|node| node.attribute("name"))
+            .and_then(UnitSystem::from_key)
+            .unwrap_or_default();
+        let mut unit_display = UnitDisplay::new(unit_system);
+        if current_units.is_some_and(|node| xml_bool(node.attribute("customized")) == Some(true)) {
+            if let Some(custom) = unit_settings.and_then(|node| ws_child(node, "customUnitSystem"))
+            {
+                if let Some(base) = custom
+                    .attribute("base-unit-system")
+                    .and_then(UnitSystem::from_key)
+                {
+                    unit_display = UnitDisplay::new(base);
+                }
+                for (branch, derived) in [("baseUnits", false), ("derivedUnits", true)] {
+                    for unit in ws_child(custom, branch).into_iter().flat_map(elements) {
+                        if let (Some(quantity), Some(name)) =
+                            (unit.attribute("quantity-name"), unit.attribute("unit-name"))
+                        {
+                            unit_display.customize(quantity, name, derived);
+                        }
+                    }
+                }
+            }
+        }
+        let math_rendering = settings
+            .and_then(|settings| ws_child(settings, "presentation"))
+            .and_then(|presentation| ws_child(presentation, "mathRendering"));
+        let derivative_partial = math_rendering
+            .and_then(|rendering| ws_child(rendering, "operators"))
+            .is_some_and(|operators| operators.attribute("derivative") == Some("partial"));
         let defaults = WorksheetDefaults {
             origin: Value::scalar(f64::from(origin))?,
             tol: read_tolerance("convergence-tolerance")?,
             ctol: read_tolerance("constraint-tolerance")?,
+            unit_system,
         };
         let size = ordered.len();
         let created_in_list = elements(root)
@@ -896,16 +944,12 @@ impl Sheet {
             .and_then(|metadata| elements(metadata).find(|&node| named(node, WS, "generator")))
             .and_then(|generator| generator.text())
             .is_some_and(|generator| generator.trim() == "List-rs");
+        let result_container = math_rendering.and_then(|rendering| ws_child(rendering, "results"));
         let worksheet_results = if created_in_list {
             // The blank template carries Mathcad defaults for interchange.
             None
         } else {
-            ["settings", "presentation", "mathRendering", "results"]
-                .into_iter()
-                .try_fold(root, |parent, tag| {
-                    elements(parent).find(|&node| named(node, WS, tag))
-                })
-                .and_then(native_result_format)
+            result_container.and_then(native_result_format)
         };
         let worksheet_attribute =
             |extension, native| display_attribute(root, worksheet_results, extension, native);
@@ -922,6 +966,10 @@ impl Sheet {
                     result_precision: None,
                     native_result_decimal_places: None,
                     native_result_notation: None,
+                    result_expand_nested: None,
+                    result_fractional_unit_exponents: None,
+                    result_format_units: None,
+                    result_simplify_units: None,
                     result_trailing_zeros: None,
                     result_exponent_threshold: None,
                     result_imaginary_unit: None,
@@ -957,6 +1005,23 @@ impl Sheet {
             stored_result_precision: stored_result_precision(root),
             native_result_decimal_places: native_decimal_places(worksheet_results),
             native_result_notation: native_result_notation(worksheet_results),
+            result_expand_nested: result_flag(
+                root,
+                result_container,
+                "matrix",
+                "expand-nested-arrays",
+            ),
+            result_fractional_unit_exponents: result_flag(
+                root,
+                result_container,
+                "unit",
+                "fractional-unit-exponent",
+            ),
+            result_format_units: result_flag(root, result_container, "unit", "format-units"),
+            result_simplify_units: result_flag(root, result_container, "unit", "simplify-units"),
+            unit_display,
+            unit_system,
+            derivative_partial,
             result_trailing_zeros: worksheet_attribute(
                 RESULT_ZEROS_ATTRIBUTE,
                 "show-trailing-zeros",
@@ -1050,10 +1115,10 @@ impl Sheet {
         pending_solve: &mut Option<Vec<PendingConstraint<'a, 'input>>>,
     ) -> Calc<()> {
         let content = elements(node).find(|child| !named(*child, WS, "rendering"));
-        let native_format = content
+        let result_container = content
             .filter(|&child| named(child, WS, "math"))
-            .and_then(|math| elements(math).find(|&node| named(node, WS, "resultFormat")))
-            .and_then(native_result_format);
+            .and_then(|math| ws_child(math, "resultFormat"));
+        let native_format = result_container.and_then(native_result_format);
         let region_attribute =
             |extension, native| display_attribute(node, native_format, extension, native);
         let mut region = Region {
@@ -1079,6 +1144,20 @@ impl Sheet {
             result_trailing_zeros: region_attribute(RESULT_ZEROS_ATTRIBUTE, "show-trailing-zeros")
                 .and_then(|value| value.parse().ok()),
             native_result_notation: native_result_notation(native_format),
+            result_expand_nested: result_flag(
+                node,
+                result_container,
+                "matrix",
+                "expand-nested-arrays",
+            ),
+            result_fractional_unit_exponents: result_flag(
+                node,
+                result_container,
+                "unit",
+                "fractional-unit-exponent",
+            ),
+            result_format_units: result_flag(node, result_container, "unit", "format-units"),
+            result_simplify_units: result_flag(node, result_container, "unit", "simplify-units"),
             result_exponent_threshold: region_attribute(
                 RESULT_EXPONENT_ATTRIBUTE,
                 "exponential-threshold",
@@ -1968,6 +2047,84 @@ impl Sheet {
     }
 
     #[cfg(feature = "mcp")]
+    fn chart_vector_units(
+        &self,
+        before: usize,
+        chart: &crate::editing::ChartSpec,
+        options: &crate::editing::ChartOptions,
+    ) -> [Option<(f64, String)>; 3] {
+        let crate::editing::ChartSpec::Vectors { x, y } = chart else {
+            return [None, None, None];
+        };
+        let Ok(names) = self.chart_names(before) else {
+            return [None, None, None];
+        };
+        let x: Vec<_> = x
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let y: Vec<_> = y
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if x.is_empty() || y.is_empty() {
+            return [None, None, None];
+        }
+        let mut sample = [None::<Value>; 3];
+        let mut mixed = [false; 3];
+        for i in 0..x.len().max(y.len()).min(8) {
+            for (axis, name) in [
+                (0, x[i.min(x.len() - 1)]),
+                (
+                    1 + usize::from(options.trace_uses_y2(i, false)),
+                    y[i.min(y.len() - 1)],
+                ),
+            ] {
+                let value = (|| {
+                    let reference = *names.get(name)?;
+                    let cached = self.cache[reference.index()].as_ref()?.as_ref().ok()?;
+                    reference.read(cached).ok()?.first_vector_value()
+                })();
+                if let Some(value) = value {
+                    if sample[axis].is_some_and(|prev| !prev.compatible(value)) {
+                        mixed[axis] = true;
+                    }
+                    sample[axis] = Some(value);
+                }
+            }
+        }
+        let display = self.region_number_display(before, None);
+        std::array::from_fn(|axis| {
+            let first = sample[axis].filter(|value| !mixed[axis] && !value.dimensionless())?;
+            Some(self.unit_display.result_units(&first, display))
+        })
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn chart_render_options(
+        &self,
+        before: usize,
+        options: &crate::editing::ChartOptions,
+        chart: &crate::editing::ChartSpec,
+    ) -> crate::editing::ChartOptions {
+        let mut display = self.resolved_chart_options(before, options, chart.is_polar());
+        let [x, y, secondary] = self.chart_vector_units(before, chart, options);
+        for (label, units) in [(&mut display.x_label, x), (&mut display.y_label, y)] {
+            if let Some((_, unit)) = units.filter(|_| label.is_empty()) {
+                *label = unit.trim().to_owned();
+            }
+        }
+        if let (Some(axis), Some((_, unit))) = (&mut display.y2, secondary) {
+            if axis.label.is_empty() {
+                axis.label = unit.trim().to_owned();
+            }
+        }
+        display
+    }
+
+    #[cfg(feature = "mcp")]
     pub fn chart_curves(
         &self,
         before: usize,
@@ -2034,8 +2191,12 @@ impl Sheet {
                         .iter()
                         .all(|v| v.imaginary == 0. && v.compatible(first) && v.number.abs() < 1e100)
                 };
+                let units = self.chart_vector_units(before, chart, options);
+                let scale = |axis: usize| units[axis].as_ref().map_or(1., |(scale, _)| *scale);
                 let mut curves = Vec::with_capacity(count);
                 for i in 0..count {
+                    let y_axis = 1 + usize::from(options.trace_uses_y2(i, false));
+                    let (x_scale, y_scale) = (scale(0), scale(y_axis));
                     let x_name = x_parts[i.min(x_parts.len() - 1)];
                     let y_name = y_parts[i.min(y_parts.len() - 1)];
                     let x_values = series_values(x_name)?;
@@ -2049,7 +2210,7 @@ impl Sheet {
                     let points = x_values
                         .into_iter()
                         .zip(y_values)
-                        .map(|(a, b)| Some([a.number, b.number]))
+                        .map(|(a, b)| Some([a.number / x_scale, b.number / y_scale]))
                         .collect();
                     curves.push((y_name.into(), points));
                 }
@@ -2550,7 +2711,7 @@ impl Sheet {
                 .and_then(|result| result.as_ref().ok())
                 .map(|entry| &entry.datum);
             match actual {
-                Some(actual) if actual.near(expected) => matched += 1,
+                Some(actual) if actual.near_with_units(expected, self.unit_system) => matched += 1,
                 Some(actual) => {
                     failed += 1;
                     mismatches.push(format!(
@@ -2634,6 +2795,23 @@ impl Sheet {
             complex_threshold: region
                 .result_complex_threshold
                 .or(self.result_complex_threshold),
+            fractional_unit_exponents: region
+                .result_fractional_unit_exponents
+                .or(self.result_fractional_unit_exponents)
+                .unwrap_or_default(),
+            expand_nested_arrays: region
+                .result_expand_nested
+                .or(self.result_expand_nested)
+                .unwrap_or_default(),
+            format_units: region
+                .result_format_units
+                .or(self.result_format_units)
+                .unwrap_or_default(),
+            simplify_units: region
+                .result_simplify_units
+                .or(self.result_simplify_units)
+                .unwrap_or_default(),
+            unit_display: self.unit_display,
         }
     }
 
@@ -2700,6 +2878,34 @@ fn display_attribute<'a, 'input>(
 ) -> Option<&'a str> {
     node.attribute((WORKSHEET_EXTENSION_NS, extension_key))
         .or_else(|| native.and_then(|(_, format)| format.attribute(native_key)))
+}
+
+fn ws_child<'a, 'i>(parent: Xml<'a, 'i>, tag: &str) -> Option<Xml<'a, 'i>> {
+    elements(parent).find(|&node| named(node, WS, tag))
+}
+
+fn xml_bool(value: Option<&str>) -> Option<bool> {
+    match value? {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn result_flag(
+    region: Xml<'_, '_>,
+    settings: Option<Xml<'_, '_>>,
+    group: &str,
+    key: &str,
+) -> Option<bool> {
+    if let Some(override_value) = region.attribute((WORKSHEET_EXTENSION_NS, key)) {
+        return xml_bool(Some(override_value));
+    }
+    xml_bool(
+        settings
+            .and_then(|node| ws_child(node, group))
+            .and_then(|node| node.attribute(key)),
+    )
 }
 
 fn native_decimal_places(native: Option<NativeResultFormat<'_, '_>>) -> Option<usize> {
@@ -3700,6 +3906,151 @@ mod tests {
         assert_eq!(sheet.display(2).unwrap(), "42");
         assert!(sheet.display(3).unwrap_err().contains("#44"));
         assert!(sheet.display(4).unwrap_err().contains("<unknown>"));
+    }
+
+    #[test]
+    fn native_extended_result_formats_preserve_numbers_and_render_radix_units_and_arrays() {
+        let xml = include_str!("../fixtures/mathcad15-extended-result-format.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        for (index, expected) in [
+            (0, "1010.101b"),
+            (1, "-0.01b"),
+            (2, "1010.101b + 10.01bi"),
+            (3, "1b × 10b^1010b"),
+            (4, "1b × 10b^-1010b"),
+            (5, "1000b"),
+            (9, "12.5o + 2.2oi"),
+            (14, "0a.ah"),
+            (16, "0a.ah + 2.4hi"),
+            (19, "7.fd7h"),
+            (21, "2 m^0.5"),
+            (22, "2 m^(1/2)"),
+            (23, "2×1 [7; {2,1}]"),
+            (24, "2×1 [7; 2×1 [1; 2]]"),
+        ] {
+            assert_eq!(sheet.display(index).unwrap(), expected, "index {index}");
+        }
+        assert!(sheet.verify_snapshots());
+        #[cfg(feature = "mcp")]
+        {
+            assert_eq!(sheet.export_csv(0, ',', Some(12)).unwrap(), "10.625\n");
+            let copy = crate::editing::export_xml(xml, true).unwrap();
+            let mut reopened = Sheet::import(&copy).unwrap();
+            reopened.full();
+            for index in 0..sheet.regions.len() {
+                assert_eq!(reopened.display(index), sheet.display(index));
+            }
+        }
+    }
+
+    #[test]
+    fn worksheet_units_keep_fractional_dimensions_in_calculation_and_select_presentation() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+                            xmlns:m="http://schemas.mathsoft.com/math30">
+            <settings><calculation><units>
+              <currentUnitSystem name="si" customized="true"/>
+              <customUnitSystem base-unit-system="si">
+                <baseUnits><unit unit-name="millimeter" quantity-name="length"/></baseUnits>
+                <derivedUnits><unit unit-name="kilonewton" quantity-name="force"/></derivedUnits>
+              </customUnitSystem>
+            </units></calculation></settings>
+            <regions>
+              <region top="1"><math><m:eval><m:id>m</m:id></m:eval></math></region>
+              <region top="2"><math><m:eval><m:id>N</m:id></m:eval>
+                <resultFormat><unit simplify-units="true"/></resultFormat>
+              </math></region>
+              <region top="3"><math><m:eval><m:apply><m:plus/><m:id>m</m:id><m:id>s</m:id></m:apply></m:eval></math></region>
+              <region top="4"><math><m:eval><m:apply><m:plus/>
+                <m:apply fixity="postfix"><m:id>°F</m:id><m:real>32</m:real></m:apply>
+                <m:apply><m:mult/><m:real>18</m:real><m:id>Δ°F</m:id></m:apply>
+                </m:apply><m:unitOverride><m:id>°C</m:id></m:unitOverride>
+              </m:eval></math></region>
+              <region top="5"><math><m:eval><m:apply><m:pow/>
+                <m:apply><m:pow/><m:id>m</m:id><m:real>0.3333333333333333</m:real></m:apply><m:real>3</m:real>
+              </m:apply></m:eval></math></region>
+            </regions>
+          </worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display(0).unwrap(), "1000 mm");
+        assert_eq!(sheet.display(1).unwrap(), "0.001 kN");
+        assert!(sheet.display(2).unwrap_err().contains("размерности"));
+        assert_eq!(sheet.display(3).unwrap(), "10 °C");
+        assert_eq!(sheet.display(4).unwrap(), "1000 mm");
+        #[cfg(feature = "mcp")]
+        for (system, expected) in [
+            (crate::UnitSystem::Si, "1 m"),
+            (crate::UnitSystem::Mks, "1 m"),
+            (crate::UnitSystem::Cgs, "100 cm"),
+            (crate::UnitSystem::Us, "3.28083989501 ft"),
+        ] {
+            let patched = crate::editing::set_unit_system(xml, system).unwrap();
+            let mut sheet = Sheet::import(&patched).unwrap();
+            sheet.full();
+            assert_eq!(sheet.display(0).unwrap(), expected);
+        }
+        #[cfg(feature = "mcp")]
+        {
+            let patched = crate::editing::set_unit_system(xml, crate::UnitSystem::None).unwrap();
+            let mut sheet = Sheet::import(&patched).unwrap();
+            sheet.full();
+            assert!(sheet.display(0).unwrap_err().contains("неизвестное имя m"));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "mcp")]
+    fn worksheet_units_follow_arrays_statistics_integrals_and_graph_axes() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+                            xmlns:m="http://schemas.mathsoft.com/math30">
+            <settings><calculation><units><currentUnitSystem name="cgs"/></units></calculation></settings>
+            <regions>
+              <region region-id="1" top="1"><math><m:define><m:id>x</m:id><m:matrix rows="2" cols="1">
+                <m:id>m</m:id><m:apply><m:mult/><m:real>3</m:real><m:id>m</m:id></m:apply>
+              </m:matrix></m:define></math></region>
+              <region top="2"><math><m:define><m:id>y</m:id><m:matrix rows="2" cols="1">
+                <m:id>kg</m:id><m:apply><m:mult/><m:real>2</m:real><m:id>kg</m:id></m:apply>
+              </m:matrix></m:define></math></region>
+              <region top="3"><math><m:eval><m:apply><m:id>mean</m:id><m:id>x</m:id></m:apply></m:eval></math></region>
+              <region top="4"><math><m:define><m:function><m:id>f</m:id><m:boundVars><m:id>t</m:id></m:boundVars></m:function><m:id>t</m:id></m:define></math></region>
+              <region top="5"><math><m:eval><m:apply><m:id>integ</m:id><m:id>f</m:id>
+                <m:apply><m:mult/><m:real>0</m:real><m:id>m</m:id></m:apply>
+                <m:apply><m:mult/><m:real>2</m:real><m:id>m</m:id></m:apply>
+              </m:apply></m:eval></math></region>
+              <region top="6"><plot/></region>
+            </regions>
+          </worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display(0).unwrap(), "2×1 [100 cm; 300 cm]");
+        assert_eq!(sheet.display(2).unwrap(), "200 cm");
+        assert_eq!(sheet.display(4).unwrap(), "20000 cm^2");
+        let spec = crate::editing::ChartSpec::Vectors {
+            x: "x".into(),
+            y: "y".into(),
+        };
+        let options = crate::editing::ChartOptions::default();
+        let curve = sheet.chart_curves_with_options(5, &spec, &options).unwrap();
+        assert_eq!(curve[0].1, [Some([100., 1000.]), Some([300., 2000.])]);
+        let axes = sheet.chart_render_options(5, &options, &spec);
+        assert_eq!((axes.x_label.as_str(), axes.y_label.as_str()), ("cm", "g"));
+
+        let xml = crate::editing::set_custom_base_unit(
+            xml,
+            crate::UnitSystem::Cgs,
+            "length",
+            "millimeter",
+        )
+        .unwrap();
+        let xml = crate::editing::set_derivative_notation(&xml, true).unwrap();
+        let xml = crate::editing::export_xml(&xml, true).unwrap();
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        assert!(sheet.derivative_partial);
+        assert_eq!(sheet.display(2).unwrap(), "2000 mm");
+        let axes = sheet.chart_render_options(5, &options, &spec);
+        assert_eq!((axes.x_label.as_str(), axes.y_label.as_str()), ("mm", "g"));
     }
 
     #[test]

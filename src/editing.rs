@@ -4108,6 +4108,10 @@ pub enum ResultDisplayEdit {
     ImaginaryUnit(Option<char>),
     ZeroThreshold(Option<crate::ResultThreshold>),
     ComplexThreshold(Option<crate::ResultThreshold>),
+    ExpandNestedArrays(Option<bool>),
+    FractionalUnitExponents(Option<bool>),
+    FormatUnits(Option<bool>),
+    SimplifyUnits(Option<bool>),
 }
 
 pub fn result_display_edit(
@@ -4128,6 +4132,12 @@ pub fn result_display_edit(
         RESULT_COMPLEX_THRESHOLD_ATTRIBUTE, RESULT_EXPONENT_ATTRIBUTE, RESULT_FORMAT_ATTRIBUTE,
         RESULT_IMAGINARY_ATTRIBUTE, RESULT_PRECISION_ATTRIBUTE, RESULT_RADIX_ATTRIBUTE,
         RESULT_ZEROS_ATTRIBUTE, RESULT_ZERO_THRESHOLD_ATTRIBUTE,
+    };
+    let flag = |name, value: Option<bool>| {
+        (
+            name,
+            value.map_or_else(|| "inherit".into(), |flag| flag.to_string()),
+        )
     };
     let (attribute, value) = match *change {
         ResultDisplayEdit::Format(format) => (
@@ -4177,6 +4187,12 @@ pub fn result_display_edit(
             RESULT_COMPLEX_THRESHOLD_ATTRIBUTE,
             result_threshold_key(value)?,
         ),
+        ResultDisplayEdit::ExpandNestedArrays(value) => flag("expand-nested-arrays", value),
+        ResultDisplayEdit::FractionalUnitExponents(value) => {
+            flag("fractional-unit-exponent", value)
+        }
+        ResultDisplayEdit::FormatUnits(value) => flag("format-units", value),
+        ResultDisplayEdit::SimplifyUnits(value) => flag("simplify-units", value),
     };
     let opening = set_region_extension(xml, node, &xml[start..end], attribute, &value);
     Ok((start..end, opening))
@@ -4646,6 +4662,101 @@ pub fn set_automatic_recalculation(xml: &str, automatic: bool) -> Calc<String> {
     let tag =
         format!("<settings xmlns=\"{WS}\"><calculation>{behavior}</calculation></settings>\n");
     patch(xml, vec![(at..at, tag)])
+}
+
+pub fn set_unit_system(xml: &str, system: crate::UnitSystem) -> Calc<String> {
+    set_worksheet_attributes(
+        xml,
+        &["settings", "calculation", "units", "currentUnitSystem"],
+        &[("name", system.key()), ("customized", "false")],
+    )
+}
+
+pub fn set_custom_base_unit(
+    xml: &str,
+    system: crate::UnitSystem,
+    quantity: &str,
+    name: &str,
+) -> Calc<String> {
+    let path = ["settings", "calculation", "units", "currentUnitSystem"];
+    let xml = set_worksheet_attributes(
+        xml,
+        &path,
+        &[("name", system.key()), ("customized", "true")],
+    )?;
+    let doc = document(&xml)?;
+    let units = path[..3]
+        .iter()
+        .try_fold(doc.root_element(), |node, tag| {
+            elements(node).find(|&child| named(child, WS, tag))
+        })
+        .ok_or("лист без блока систем единиц")?;
+    let custom = elements(units).find(|&child| named(child, WS, "customUnitSystem"));
+    let base = custom.and_then(|node| elements(node).find(|&child| named(child, WS, "baseUnits")));
+    let unit = format!(
+        "<unit xmlns=\"{WS}\" quantity-name=\"{}\" unit-name=\"{}\"/>",
+        escape(quantity),
+        escape(name),
+    );
+    if let Some(base) = base {
+        if let Some(previous) = elements(base).find(|&child| {
+            named(child, WS, "unit") && child.attribute("quantity-name") == Some(quantity)
+        }) {
+            return patch(&xml, vec![(previous.range(), unit)]);
+        }
+        return patch(&xml, vec![append_child(&xml, base, &unit)]);
+    }
+    let custom_xml = format!(
+        "<customUnitSystem xmlns=\"{WS}\" base-unit-system=\"{}\"><baseUnits>{unit}</baseUnits><derivedUnits/></customUnitSystem>",
+        system.key()
+    );
+    match custom {
+        Some(previous) => patch(&xml, vec![(previous.range(), custom_xml)]),
+        None => patch(&xml, vec![append_child(&xml, units, &custom_xml)]),
+    }
+}
+
+pub fn set_derivative_notation(xml: &str, partial: bool) -> Calc<String> {
+    set_worksheet_attributes(
+        xml,
+        &["settings", "presentation", "mathRendering", "operators"],
+        &[("derivative", if partial { "partial" } else { "derivative" })],
+    )
+}
+
+fn set_worksheet_attributes(xml: &str, path: &[&str], attrs: &[(&str, &str)]) -> Calc<String> {
+    let doc = document(xml)?;
+    let root = doc.root_element();
+    let mut node = root;
+    for (depth, &tag) in path.iter().enumerate() {
+        if let Some(child) = elements(node).find(|&child| named(child, WS, tag)) {
+            node = child;
+            continue;
+        }
+        let remaining = &path[depth..];
+        let mut content = format!("<{} xmlns=\"{WS}\"/>", remaining[remaining.len() - 1]);
+        for &(name, value) in attrs {
+            content = set_xml_attr(&content, name, value);
+        }
+        for &parent in remaining[..remaining.len() - 1].iter().rev() {
+            content = format!("<{parent} xmlns=\"{WS}\">{content}</{parent}>");
+        }
+        if node == root {
+            let at = elements(root)
+                .find(|&child| named(child, WS, "regions"))
+                .ok_or("лист без блока regions")?
+                .range()
+                .start;
+            return patch(xml, vec![(at..at, content)]);
+        }
+        return patch(xml, vec![append_child(xml, node, &content)]);
+    }
+    let (start, end) = region_open_range(xml, node)?;
+    let mut opening = xml[start..end].to_owned();
+    for &(name, value) in attrs {
+        opening = set_xml_attr(&opening, name, value);
+    }
+    patch(xml, vec![(start..end, opening)])
 }
 
 pub fn read_page_settings(xml: &str) -> Calc<PageSettings> {

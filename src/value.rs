@@ -3,8 +3,10 @@ use std::fmt;
 
 pub type Calc<T> = Result<T, String>;
 pub(crate) const NONFINITE_RESULT: &str = "результат не является конечным числом";
-const ZERO: [i16; 7] = [0; 7];
-const BASE: [&str; 7] = ["m", "kg", "s", "A", "K", "mol", "cd"];
+const ZERO: Dimensions = Dimensions::integer([0; 7]);
+mod units;
+pub use units::UnitSystem;
+pub(crate) use units::{canonical_unit, to_cgs_dimensions, UnitDisplay};
 
 pub fn display_number(number: f64) -> String {
     display_number_precision(number, 12)
@@ -152,27 +154,93 @@ impl ResultRadix {
         Self::ALL.into_iter().find(|mode| mode.key() == key)
     }
 
-    fn integer(self, number: f64) -> Option<String> {
+    fn base(self) -> Option<(u32, char)> {
+        match self {
+            Self::Decimal => None,
+            Self::Binary => Some((2, 'b')),
+            Self::Octal => Some((8, 'o')),
+            Self::Hexadecimal => Some((16, 'h')),
+        }
+    }
+
+    fn digits(self, number: u64) -> String {
+        match self {
+            Self::Binary => format!("{number:b}"),
+            Self::Octal => format!("{number:o}"),
+            Self::Hexadecimal => format!("{number:x}"),
+            Self::Decimal => number.to_string(),
+        }
+    }
+
+    fn fixed(self, number: f64, places: usize, keep_zeros: bool) -> Option<String> {
+        let (base, suffix) = self.base()?;
         let magnitude = number.abs();
-        if self == Self::Decimal || magnitude.fract() != 0. || magnitude > (1_u64 << 53) as f64 {
+        if magnitude > (1_u64 << 53) as f64 {
             return None;
         }
-        let magnitude = magnitude as u64;
-        let sign = if number < 0. { "-" } else { "" };
-        Some(match self {
-            Self::Binary => format!("{sign}{magnitude:b}b"),
-            Self::Octal => format!("{sign}{magnitude:o}o"),
-            Self::Hexadecimal => {
-                let digits = format!("{magnitude:x}");
-                let prefix = if digits.as_bytes()[0].is_ascii_alphabetic() {
-                    "0"
+        let scale = u64::from(base).pow(places as u32);
+        let mut whole = magnitude.trunc() as u64;
+        let mut fraction = (magnitude.fract() * scale as f64).round() as u64;
+        if fraction == scale {
+            whole += 1;
+            fraction = 0;
+        }
+        let sign = if number < 0. && (whole != 0 || fraction != 0) {
+            "-"
+        } else {
+            ""
+        };
+        let whole = self.digits(whole);
+        let prefix = if whole.as_bytes()[0].is_ascii_alphabetic() {
+            "0"
+        } else {
+            ""
+        };
+        let padded = if places == 0 {
+            String::new()
+        } else {
+            let digits = self.digits(fraction);
+            format!("{digits:0>places$}")
+        };
+        let padded = if keep_zeros {
+            &padded
+        } else {
+            padded.trim_end_matches('0')
+        };
+        let point = if padded.is_empty() { "" } else { "." };
+        Some(format!("{sign}{prefix}{whole}{point}{padded}{suffix}"))
+    }
+
+    fn format(self, number: f64, display: NumberDisplay) -> Option<String> {
+        let (base, _) = self.base()?;
+        let places = display
+            .native_decimal_places
+            .unwrap_or(display.digits)
+            .min(15);
+        let zeros = display.trailing_zeros == Some(true);
+        if display.mode == ResultFormat::General && number != 0. {
+            let radix = f64::from(base);
+            let exponent = (number.abs().log2() / radix.log2()).floor() as i32;
+            let bounds = if display.native_decimal_places.is_some() {
+                let edge = i32::from(display.exponent_threshold.unwrap_or(3));
+                -edge..edge
+            } else {
+                decimal_exponents(display.digits, display.exponent_threshold)
+            };
+            if !bounds.contains(&exponent) {
+                let scale = (radix.log2() as i32) * exponent;
+                let normalized = if scale >= -1022 {
+                    number / 2_f64.powi(scale)
                 } else {
-                    ""
+                    number * 2_f64.powi(1022) / 2_f64.powi(scale + 1022)
                 };
-                format!("{sign}{prefix}{digits}h")
+                let mantissa = self.fixed(normalized, places, zeros)?;
+                let base = self.fixed(radix, 0, false)?;
+                let exponent = self.fixed(f64::from(exponent), 0, false)?;
+                return Some(format!("{mantissa} × {base}^{exponent}"));
             }
-            Self::Decimal => unreachable!(),
-        })
+        }
+        self.fixed(number, places, zeros)
     }
 }
 
@@ -214,6 +282,11 @@ pub(crate) struct NumberDisplay {
     pub imaginary_unit: Option<char>,
     pub zero_threshold: Option<ResultThreshold>,
     pub complex_threshold: Option<ResultThreshold>,
+    pub fractional_unit_exponents: bool,
+    pub expand_nested_arrays: bool,
+    pub format_units: bool,
+    pub simplify_units: bool,
+    pub unit_display: UnitDisplay,
 }
 
 impl NumberDisplay {
@@ -234,6 +307,11 @@ impl NumberDisplay {
         }
         let digits = self.digits.clamp(1, 15);
         let number = if number == 0. { 0. } else { number };
+        if matches!(self.mode, ResultFormat::General | ResultFormat::Fixed) {
+            if let Some(radix) = self.radix.format(number, self) {
+                return radix;
+            }
+        }
         let formatted = match self.mode {
             ResultFormat::General => {
                 let keep_zeros = self.trailing_zeros == Some(true);
@@ -246,17 +324,9 @@ impl NumberDisplay {
                     ),
                     None => general_number(number, digits, keep_zeros, self.exponent_threshold),
                 };
-                if !decimal.contains('e') {
-                    if let Some(integer) = self.radix.integer(number) {
-                        return integer;
-                    }
-                }
                 return decimal;
             }
             ResultFormat::Fixed => {
-                if let Some(integer) = self.radix.integer(number) {
-                    return integer;
-                }
                 fixed_number(number, self.native_decimal_places.unwrap_or(digits))
             }
             ResultFormat::Scientific => {
@@ -363,11 +433,125 @@ fn fraction(number: f64, digits: usize, mixed: bool) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dimensions {
+    powers: [i16; 7],
+    denominator: u16,
+}
+
+impl Dimensions {
+    const fn integer(powers: [i16; 7]) -> Self {
+        Self {
+            powers,
+            denominator: 1,
+        }
+    }
+
+    fn reduced(powers: [i64; 7], denominator: i64) -> Calc<Self> {
+        let factor = powers
+            .iter()
+            .fold(denominator, |divisor, &power| gcd(divisor, power.abs()));
+        let mut result = [0; 7];
+        for (out, power) in result.iter_mut().zip(powers) {
+            *out = i16::try_from(power / factor).map_err(|_| "слишком большая степень единицы")?;
+        }
+        let denominator = u16::try_from(denominator / factor)
+            .map_err(|_| "слишком большой знаменатель степени единицы")?;
+        Ok(Self {
+            powers: result,
+            denominator,
+        })
+    }
+
+    fn combine(self, rhs: Self, sign: i64) -> Calc<Self> {
+        if rhs == ZERO {
+            return Ok(self);
+        }
+        if self == ZERO && sign == 1 {
+            return Ok(rhs);
+        }
+        if self.denominator == 1 && rhs.denominator == 1 {
+            let mut powers = [0; 7];
+            for (out, (left, right)) in powers
+                .iter_mut()
+                .zip(self.powers.into_iter().zip(rhs.powers))
+            {
+                let summed = if sign == 1 {
+                    left.checked_add(right)
+                } else {
+                    left.checked_sub(right)
+                };
+                *out = summed.ok_or("слишком большая степень единицы")?;
+            }
+            return Ok(Self::integer(powers));
+        }
+        let left = i64::from(self.denominator);
+        let right = i64::from(rhs.denominator);
+        let powers = std::array::from_fn(|i| {
+            i64::from(self.powers[i]) * right + sign * i64::from(rhs.powers[i]) * left
+        });
+        Self::reduced(powers, left * right)
+    }
+
+    fn raise(self, numerator: i64, denominator: i64) -> Calc<Self> {
+        Self::reduced(
+            self.powers.map(|power| i64::from(power) * numerator),
+            i64::from(self.denominator) * denominator,
+        )
+    }
+
+    fn exponent(self, axis: usize) -> (i64, i64) {
+        let numerator = i64::from(self.powers[axis]);
+        let denominator = i64::from(self.denominator);
+        let factor = gcd(numerator.abs(), denominator);
+        (numerator / factor, denominator / factor)
+    }
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn unit_exponent(number: f64) -> Calc<(i64, i64)> {
+    let magnitude = number.abs();
+    let mut remainder = magnitude;
+    let (mut h0, mut h1, mut k0, mut k1) = (0_i64, 1_i64, 1_i64, 0_i64);
+    for _ in 0..24 {
+        let part = remainder.floor();
+        if part > 1e9 {
+            break;
+        }
+        let part = part as i64;
+        let numerator = part * h1 + h0;
+        let denominator = part * k1 + k0;
+        if denominator > 4096 {
+            break;
+        }
+        if numerator != 0 || magnitude == 0. {
+            let approximation = numerator as f64 / denominator as f64;
+            if (magnitude - approximation).abs() <= 8. * f64::EPSILON * magnitude {
+                let sign = if number.is_sign_negative() { -1 } else { 1 };
+                return Ok((sign * numerator, denominator));
+            }
+        }
+        (h0, h1, k0, k1) = (h1, numerator, k1, denominator);
+        let rest = remainder.fract();
+        if rest == 0. {
+            break;
+        }
+        remainder = rest.recip();
+    }
+    Err("требуется рациональная степень размерной величины".into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Value {
     pub number: f64,
     pub imaginary: f64,
-    dimensions: [i16; 7],
+    dimensions: Dimensions,
 }
 
 impl Value {
@@ -375,7 +559,7 @@ impl Value {
         Self::new(number, ZERO)
     }
 
-    fn new(number: f64, dimensions: [i16; 7]) -> Calc<Self> {
+    fn new(number: f64, dimensions: Dimensions) -> Calc<Self> {
         Self::from_complex(Complex64::new(number, 0.), dimensions)
     }
 
@@ -383,7 +567,7 @@ impl Value {
         Self::from_complex(Complex64::new(real, imaginary), ZERO)
     }
 
-    fn from_complex(z: Complex64, dimensions: [i16; 7]) -> Calc<Self> {
+    fn from_complex(z: Complex64, dimensions: Dimensions) -> Calc<Self> {
         if !z.re.is_finite() || !z.im.is_finite() {
             return Err(NONFINITE_RESULT.into());
         }
@@ -444,10 +628,22 @@ impl Value {
             "mA" => (0.001, [0, 0, 0, 1, 0, 0, 0]),
             "A" => (1., [0, 0, 0, 1, 0, 0, 0]),
             "kA" => (1000., [0, 0, 0, 1, 0, 0, 0]),
-            "K" | "degC" | "°C" => (1., [0, 0, 0, 0, 1, 0, 0]),
-            "degF" | "°F" => (5. / 9., [0, 0, 0, 0, 1, 0, 0]),
+            "K" | "degC" | "°C" | "Δ°C" | "ddegC" => (1., [0, 0, 0, 0, 1, 0, 0]),
+            "degF" | "°F" | "Δ°F" | "ddegF" | "°R" => (5. / 9., [0, 0, 0, 0, 1, 0, 0]),
             "mol" => (1., [0, 0, 0, 0, 0, 1, 0]),
             "cd" => (1., [0, 0, 0, 0, 0, 0, 1]),
+            "C" => (1., [0, 0, 1, 1, 0, 0, 0]),
+            "statA" => (1. / 2_997_924_580., [0, 0, 0, 1, 0, 0, 0]),
+            "statC" => (1. / 2_997_924_580., [0, 0, 1, 1, 0, 0, 0]),
+            "statV" => (299.792_458, [2, 1, -3, -1, 0, 0, 0]),
+            "Ba" => (0.1, [-1, 1, -2, 0, 0, 0, 0]),
+            "dyn" => (1e-5, [1, 1, -2, 0, 0, 0, 0]),
+            "lbf" => (4.448_221_615_260_5, [1, 1, -2, 0, 0, 0, 0]),
+            "erg" => (1e-7, [2, 1, -2, 0, 0, 0, 0]),
+            "m²" => (1., [2, 0, 0, 0, 0, 0, 0]),
+            "m³" => (1., [3, 0, 0, 0, 0, 0, 0]),
+            "m/s" => (1., [1, 0, -1, 0, 0, 0, 0]),
+            "m/s²" => (1., [1, 0, -2, 0, 0, 0, 0]),
             "mN" => (0.001, [1, 1, -2, 0, 0, 0, 0]),
             "N" => (1., [1, 1, -2, 0, 0, 0, 0]),
             "kN" => (1000., [1, 1, -2, 0, 0, 0, 0]),
@@ -486,13 +682,13 @@ impl Value {
             "MΩ" => (1e6, [2, 1, -3, -2, 0, 0, 0]),
             "mL" => (1e-6, [3, 0, 0, 0, 0, 0, 0]),
             "L" => (0.001, [3, 0, 0, 0, 0, 0, 0]),
-            "rad" => (1., ZERO),
-            "deg" => (std::f64::consts::PI / 180., ZERO),
-            "π" => (std::f64::consts::PI, ZERO),
-            "e" => (std::f64::consts::E, ZERO),
+            "rad" => (1., [0; 7]),
+            "deg" => (std::f64::consts::PI / 180., [0; 7]),
+            "π" => (std::f64::consts::PI, [0; 7]),
+            "e" => (std::f64::consts::E, [0; 7]),
             _ => return None,
         };
-        Self::new(number, dimensions).ok()
+        Self::new(number, Dimensions::integer(dimensions)).ok()
     }
 
     pub fn compatible(self, other: Self) -> bool {
@@ -512,6 +708,19 @@ impl Value {
             return Err("несовместимая или нулевая единица результата".into());
         }
         Self::from_complex(self.z() / unit.number, ZERO)
+    }
+
+    pub(crate) fn power_ratio(self, numerator: i16, denominator: u16) -> Calc<Self> {
+        if denominator == 0 {
+            return Err("знаменатель степени единицы равен нулю".into());
+        }
+        let dimensions = self
+            .dimensions
+            .raise(i64::from(numerator), i64::from(denominator))?;
+        let number = self
+            .number
+            .powf(f64::from(numerator) / f64::from(denominator));
+        Self::new(number, dimensions)
     }
 
     pub fn logarithm(self, base: Self) -> Calc<Self> {
@@ -574,18 +783,9 @@ impl Value {
                 if divide && other.number == 0. && other.imaginary == 0. {
                     return Err("деление на ноль".into());
                 }
-                let mut dimensions = ZERO;
-                for (out, (left, right)) in dimensions
-                    .iter_mut()
-                    .zip(self.dimensions.into_iter().zip(other.dimensions))
-                {
-                    *out = if divide {
-                        left.checked_sub(right)
-                    } else {
-                        left.checked_add(right)
-                    }
-                    .ok_or("слишком большая степень единицы")?;
-                }
+                let dimensions = self
+                    .dimensions
+                    .combine(other.dimensions, if divide { -1 } else { 1 })?;
                 let number = if divide && other.imaginary == 0. {
                     self.z() / other.number
                 } else if divide {
@@ -601,16 +801,12 @@ impl Value {
                 if other.dimensions != ZERO || (self.dimensions != ZERO && other.imaginary != 0.) {
                     return Err("показатель степени должен быть безразмерным".into());
                 }
-                let mut dimensions = ZERO;
-                for (out, original) in dimensions.iter_mut().zip(self.dimensions) {
-                    let exponent = f64::from(original) * other.number;
-                    if exponent.fract() != 0. || exponent.abs() > f64::from(i16::MAX) {
-                        return Err(
-                            "результат требует дробных или слишком больших степеней единиц".into(),
-                        );
-                    }
-                    *out = exponent as i16;
-                }
+                let dimensions = if self.dimensionless() {
+                    ZERO
+                } else {
+                    let (numerator, denominator) = unit_exponent(other.number)?;
+                    self.dimensions.raise(numerator, denominator)?
+                };
                 let z = if self.imaginary == 0.
                     && other.imaginary == 0.
                     && (self.number >= 0. || other.number.fract() == 0.)
@@ -725,12 +921,10 @@ impl Value {
         })
     }
 
-    pub(crate) fn format_result(&self, mut display: NumberDisplay) -> String {
-        if self.imaginary != 0. {
-            display.radix = ResultRadix::Decimal;
-        }
-        let mut real = display.zero_small_number(self.number);
-        let mut imaginary = display.zero_small_number(self.imaginary);
+    pub(crate) fn format_result(&self, display: NumberDisplay) -> String {
+        let (scale, suffix) = display.unit_display.result_units(self, display);
+        let mut real = display.zero_small_number(self.number / scale);
+        let mut imaginary = display.zero_small_number(self.imaginary / scale);
         if real != 0. && imaginary != 0. {
             if let Some(cutoff) = display.complex_threshold.and_then(ResultThreshold::cutoff) {
                 let real_abs = real.abs();
@@ -760,21 +954,7 @@ impl Value {
                 number(imaginary.abs())
             )
         };
-        for (unit, exponent) in BASE.into_iter().zip(self.dimensions) {
-            match exponent {
-                0 => {}
-                1 => {
-                    out.push(' ');
-                    out.push_str(unit);
-                }
-                _ => {
-                    out.push(' ');
-                    out.push_str(unit);
-                    out.push('^');
-                    out.push_str(&exponent.to_string());
-                }
-            }
-        }
+        out.push_str(&suffix);
         out
     }
 }
@@ -852,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn result_radix_formats_only_exact_integers_and_respects_output_mode() {
+    fn result_radix_formats_fractions_and_respects_output_mode() {
         let mut display = NumberDisplay {
             mode: ResultFormat::Fixed,
             digits: 2,
@@ -862,7 +1042,7 @@ mod tests {
         assert_eq!(display.number(10.), "0ah");
         assert_eq!(display.number(-31.), "-1fh");
         assert_eq!(display.number(0.), "0h");
-        assert_eq!(display.number(10.5), "10.50");
+        assert_eq!(display.number(10.5), "0a.8h");
         assert_eq!(
             display.number(9_007_199_254_740_994.),
             "9007199254740994.00"
