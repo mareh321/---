@@ -72,7 +72,7 @@ fn tokenize(mut rest: &str) -> Calc<Vec<Token<'_>>> {
                 Token::Number(literal, imaginary),
                 i + usize::from(imaginary),
             )
-        } else if first.is_alphabetic() || first == '_' || first == '°' {
+        } else if first.is_alphabetic() || matches!(first, '_' | '°' | '∞') {
             let length = rest
                 .char_indices()
                 .skip(1)

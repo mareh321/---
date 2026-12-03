@@ -1,6 +1,6 @@
 use crate::eval::{
-    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Matrix, NameRef,
-    RootIntervalExpr, Stmt, MAX_CELLS,
+    CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, IntegralBound,
+    IntegralCall, Matrix, NameRef, RootIntervalExpr, Stmt, MAX_CELLS,
 };
 use crate::value::{Calc, Value};
 use roxmltree::Node;
@@ -384,14 +384,58 @@ impl Compiler<'_> {
             .ok_or_else(|| format!("неизвестное имя {name}"))
     }
 
+    fn integral_bound(
+        &mut self,
+        node: Xml<'_, '_>,
+        params: &[String],
+        locals: &mut Vec<String>,
+        depth: usize,
+    ) -> Calc<IntegralBound<Expr>> {
+        let mut candidate = node;
+        let mut negative = false;
+        for _ in depth..64 {
+            if named(candidate, ML, "parens") {
+                if let Some(inner) = elements(candidate).next() {
+                    candidate = inner;
+                    continue;
+                }
+            }
+            if named(candidate, ML, "apply") {
+                let mut parts = elements(candidate);
+                if let (Some(op), Some(inner), None) = (parts.next(), parts.next(), parts.next()) {
+                    if named(op, ML, "neg") || named(op, ML, "minus") {
+                        negative = !negative;
+                        candidate = inner;
+                        continue;
+                    }
+                }
+            }
+            if named(candidate, ML, "id") {
+                let name = identifier(candidate)?;
+                if name == "∞"
+                    || (name == "inf"
+                        && !self.names.contains_key("inf")
+                        && !params.iter().chain(locals.iter()).any(|name| name == "inf"))
+                {
+                    return Ok(IntegralBound::Infinite { negative });
+                }
+            }
+            break;
+        }
+        Ok(IntegralBound::Finite(
+            self.compile(node, params, locals, depth)?,
+        ))
+    }
+
     fn compile_calculus(
         &mut self,
-        operator: &str,
+        operator_node: Xml<'_, '_>,
         args: &[Xml<'_, '_>],
         params: &[String],
         locals: &mut Vec<String>,
         depth: usize,
     ) -> Calc<Expr> {
+        let operator = kind(operator_node);
         let (lambda, limit) = match args {
             [lambda] => (*lambda, None),
             [lambda, limit] => (*lambda, Some(*limit)),
@@ -451,15 +495,24 @@ impl Compiler<'_> {
             if limits.next().is_some() {
                 return Err("ожидаются две границы оператора".into());
             }
-            let interval = [
-                self.compile(first, params, locals, depth + 1)?,
-                self.compile(second, params, locals, depth + 1)?,
-            ];
-            match operator {
-                "integral" => CalculusDomain::Integral(interval),
-                "summation" => CalculusDomain::Sum(interval),
-                "product" => CalculusDomain::Product(interval),
-                _ => unreachable!("unknown calculus operator"),
+            if operator == "integral" {
+                CalculusDomain::Integral {
+                    bounds: [
+                        self.integral_bound(first, params, locals, depth + 1)?,
+                        self.integral_bound(second, params, locals, depth + 1)?,
+                    ],
+                    singular: operator_node.attribute("algorithm") == Some("limit-end-points"),
+                }
+            } else {
+                let interval = [
+                    self.compile(first, params, locals, depth + 1)?,
+                    self.compile(second, params, locals, depth + 1)?,
+                ];
+                if operator == "summation" {
+                    CalculusDomain::Sum(interval)
+                } else {
+                    CalculusDomain::Product(interval)
+                }
             }
         };
 
@@ -747,7 +800,7 @@ impl Compiler<'_> {
                 }
                 let tag = kind(operator);
                 if matches!(tag, "derivative" | "integral" | "summation" | "product") {
-                    return self.compile_calculus(tag, &args, params, locals, depth);
+                    return self.compile_calculus(operator, &args, params, locals, depth);
                 }
                 if named(operator, ML, "indexer") {
                     let (array, indices) = args.split_first().ok_or("нет массива")?;
@@ -784,6 +837,21 @@ impl Compiler<'_> {
                             body,
                             bounds,
                             tolerance,
+                        })));
+                    }
+                }
+                if is_call
+                    && matches!(name.as_str(), "integ" | "integ_singular")
+                    && !self.names.contains_key(&name)
+                {
+                    if let [function, first, second] = args.as_slice() {
+                        return Ok(Expr::IntegralCall(Box::new(IntegralCall {
+                            function: self.compile(*function, params, locals, depth + 1)?,
+                            bounds: [
+                                self.integral_bound(*first, params, locals, depth + 1)?,
+                                self.integral_bound(*second, params, locals, depth + 1)?,
+                            ],
+                            singular: name == "integ_singular",
                         })));
                     }
                 }

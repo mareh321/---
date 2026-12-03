@@ -2563,6 +2563,80 @@ mod tests {
     }
 
     #[test]
+    fn native_calculus_vector_sum_preserves_units() {
+        let xml = r#"
+          <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:eval><m:apply><m:vectorSum/>
+              <m:matrix rows="2" cols="1">
+                <m:apply><m:mult/><m:real>2</m:real><m:id>m</m:id></m:apply>
+                <m:apply><m:mult/><m:real>3</m:real><m:id>m</m:id></m:apply>
+              </m:matrix>
+            </m:apply></m:eval></math></region>
+            <region top="2"><math><m:eval><m:apply><m:vectorSum/>
+              <m:matrix rows="2" cols="2"><m:real>1</m:real><m:real>2</m:real>
+                <m:real>3</m:real><m:real>4</m:real></m:matrix>
+            </m:apply></m:eval></math></region>
+          </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display(0).unwrap(), "5 m");
+        assert!(sheet.display(1).unwrap_err().contains("требует вектор"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn improper_integrals_survive_formula_round_trip() {
+        let formulas = [
+            "f(x) := 1/sqrt(x)",
+            "g(x) := 1/sqrt(x*(1-x))",
+            "h(x) := 1/(1+x^2)",
+            "q(x) := x/(1+x^2)",
+            "endpoint := integ_singular(f, 0, 4)",
+            "both := integ_singular(g, 1, 0)",
+            "left := integ(h, -inf, 0)",
+            "right := integ(h, ∞, 0)",
+            "whole := integ(h, -∞, inf)",
+            "diverges := integ(q, -inf, inf)",
+            "same := integ(h, inf, inf)",
+            "inf := 1",
+            "finite := integ(h, 0, inf)",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        for (index, expected) in [
+            (4, 4.),
+            (5, -PI),
+            (6, FRAC_PI_2),
+            (7, -FRAC_PI_2),
+            (8, PI),
+            (12, FRAC_PI_4),
+        ] {
+            let actual = sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number;
+            assert!((actual - expected).abs() < 1e-8, "{index}: {actual}");
+        }
+        assert!(sheet.display(9).unwrap_err().contains("не сошёлся"));
+        assert!(sheet.display(10).unwrap_err().contains("пределы совпадают"));
+    }
+
+    #[test]
     fn sorts_aligned_regions_and_keeps_prior_bindings() {
         let mut sheet = Sheet::import(r#"
             <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"

@@ -676,6 +676,7 @@ pub enum Expr {
     Program(Vec<Stmt>),
     Calculus(Box<CalculusExpr>),
     RootInterval(Box<RootIntervalExpr>),
+    IntegralCall(Box<IntegralCall>),
     Symbolic(Box<crate::symbolic::SymbolicProgram>, Vec<(String, usize)>),
     SolveBlock(Box<SolveBlockExpr>),
 }
@@ -689,6 +690,36 @@ pub struct RootIntervalExpr {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct IntegralCall {
+    pub function: Expr,
+    pub bounds: [IntegralBound<Expr>; 2],
+    pub singular: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum IntegralBound<T> {
+    Finite(T),
+    Infinite { negative: bool },
+}
+
+impl IntegralBound<Expr> {
+    fn shift_refs(&mut self, offset: usize) {
+        if let Self::Finite(expr) = self {
+            expr.shift_refs(offset);
+        }
+    }
+
+    fn evaluate(&self, ctx: &Context<'_>) -> Calc<IntegralBound<Value>> {
+        Ok(match self {
+            Self::Finite(expr) => IntegralBound::Finite(expr.evaluate(ctx)?.scalar()?),
+            Self::Infinite { negative } => IntegralBound::Infinite {
+                negative: *negative,
+            },
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
 pub struct CalculusExpr {
     pub variable: String,
     pub body: Expr,
@@ -697,11 +728,20 @@ pub struct CalculusExpr {
 
 #[derive(Debug, PartialEq)]
 pub enum CalculusDomain {
-    Derivative { point: Expr, order: Option<Expr> },
-    Integral([Expr; 2]),
+    Derivative {
+        point: Expr,
+        order: Option<Expr>,
+    },
+    Integral {
+        bounds: [IntegralBound<Expr>; 2],
+        singular: bool,
+    },
     Sum([Expr; 2]),
     Product([Expr; 2]),
-    RangeFold { range: Expr, op: &'static str },
+    RangeFold {
+        range: Expr,
+        op: &'static str,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -933,13 +973,22 @@ impl Expr {
                         }
                     }
                     CalculusDomain::RangeFold { range, .. } => range.shift_refs(offset),
-                    CalculusDomain::Integral(limits)
-                    | CalculusDomain::Sum(limits)
-                    | CalculusDomain::Product(limits) => {
+                    CalculusDomain::Integral { bounds, .. } => {
+                        for bound in bounds {
+                            bound.shift_refs(offset);
+                        }
+                    }
+                    CalculusDomain::Sum(limits) | CalculusDomain::Product(limits) => {
                         for limit in limits {
                             limit.shift_refs(offset);
                         }
                     }
+                }
+            }
+            Self::IntegralCall(call) => {
+                call.function.shift_refs(offset);
+                for bound in &mut call.bounds {
+                    bound.shift_refs(offset);
                 }
             }
             Self::RootInterval(root) => {
@@ -1110,6 +1159,18 @@ impl Expr {
                 Ok(Datum::Symbolic(Arc::new(result)))
             }
             Self::Calculus(calc) => Ok(calc.evaluate(ctx)?.into()),
+            Self::IntegralCall(call) => {
+                let Datum::Function(function) = call.function.evaluate(ctx)? else {
+                    return Err("integ требует функцию одного аргумента".into());
+                };
+                Ok(evaluate_integral(
+                    &mut |x| call_unary(&function, x, ctx),
+                    &call.bounds,
+                    call.singular,
+                    ctx,
+                )?
+                .into())
+            }
             Self::RootInterval(root) => {
                 let [a, b] = &root.bounds;
                 let tolerance = root.tolerance.evaluate(ctx)?.scalar()?.real_scalar()?;
@@ -1168,8 +1229,8 @@ impl CalculusExpr {
                 };
                 fold_range(&mut sample, span, op, ctx)
             }
-            CalculusDomain::Integral([start, end]) => {
-                numeric_integ(&mut sample, scalar(start)?, scalar(end)?, ctx)
+            CalculusDomain::Integral { bounds, singular } => {
+                evaluate_integral(&mut sample, bounds, *singular, ctx)
             }
             CalculusDomain::Sum([start, end]) => {
                 indexed_fold(&mut sample, scalar(start)?, scalar(end)?, "plus", ctx)
@@ -1269,23 +1330,161 @@ fn first_derivative(sample: &mut impl FnMut(Value) -> Calc<Value>, x0: Value) ->
         .multiply_number(1. / 3.)
 }
 
+fn evaluate_integral(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    [start, end]: &[IntegralBound<Expr>; 2],
+    singular: bool,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    use IntegralBound::{Finite, Infinite};
+
+    let start = start.evaluate(ctx)?;
+    let end = end.evaluate(ctx)?;
+    let from_finite = matches!(&start, Finite(_));
+    match (start, end) {
+        (Finite(a), Finite(b)) => {
+            if singular && a.number != b.number {
+                singular_endpoints(sample, a, b, ctx)
+            } else {
+                numeric_integ(sample, a, b, ctx)
+            }
+        }
+        (Finite(a), Infinite { negative }) | (Infinite { negative }, Finite(a)) => {
+            let value = infinite_half(sample, a, negative, ctx)?;
+            if from_finite == negative {
+                value.unary("neg")
+            } else {
+                Ok(value)
+            }
+        }
+        (Infinite { negative: left }, Infinite { negative: right }) if left != right => {
+            let zero = Value::scalar(0.)?;
+            let negative = infinite_half(sample, zero, true, ctx)?;
+            let positive = infinite_half(sample, zero, false, ctx)?;
+            let value = negative.binary("plus", positive)?;
+            if left {
+                Ok(value)
+            } else {
+                value.unary("neg")
+            }
+        }
+        _ => Err("integ: бесконечные пределы совпадают".into()),
+    }
+}
+
+fn singular_endpoints(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    a: Value,
+    b: Value,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    check_finite_bounds(a, b)?;
+    let half = (b.number - a.number) * 0.5;
+    let left = transformed_integral(
+        &mut |t| {
+            let x = a.with_number(a.number + half * t * t)?;
+            sample(x)?.binary("mult", a.with_number(2. * half * t)?)
+        },
+        ctx,
+    )?;
+    let right = transformed_integral(
+        &mut |t| {
+            let x = b.with_number(b.number - half * t * t)?;
+            sample(x)?.binary("mult", b.with_number(2. * half * t)?)
+        },
+        ctx,
+    )?;
+    left.binary("plus", right)
+}
+
+fn infinite_half(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    lower: Value,
+    negative: bool,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    if lower.imaginary != 0. {
+        return Err("integ: конечная граница должна быть действительной".into());
+    }
+    let direction = if negative { -1. } else { 1. };
+    // Rational map from (0, 1) to a half-line. The Jacobian uses the
+    // dimensions of the integration variable even when the anchor is zero.
+    transformed_integral(
+        &mut |t| {
+            let tail = 1. - t;
+            let x = lower.with_number(lower.number + direction * t / tail)?;
+            let value = sample(x)?;
+            if value.imaginary != 0. {
+                return Err(
+                    "integ: на бесконечном интервале требуется действительная функция".into(),
+                );
+            }
+            value.binary("mult", lower.with_number(1. / (tail * tail))?)
+        },
+        ctx,
+    )
+}
+
+fn transformed_integral(
+    sample: &mut impl FnMut(f64) -> Calc<Value>,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    let a = Value::scalar(0.)?;
+    let b = Value::scalar(1.)?;
+    let mut previous: Option<Value> = None;
+    let mut stable = 0;
+    for level in 0..=9 {
+        let (estimate, scale) = gauss_integral(&mut |t| sample(t.number), a, b, 4 << level, ctx)?;
+        if !scale.is_finite() {
+            return Err("integ: численная оценка интеграла вышла за пределы представления".into());
+        }
+        if let Some(prior) = previous {
+            let delta = estimate.binary("minus", prior)?;
+            if delta.number.hypot(delta.imaginary) <= 1e-8 * scale {
+                stable += 1;
+                if stable == 2 {
+                    return Ok(estimate);
+                }
+            } else {
+                stable = 0;
+            }
+        }
+        previous = Some(estimate);
+    }
+    Err("integ: несобственный интеграл не сошёлся".into())
+}
+
 fn numeric_integ(
     sample: &mut impl FnMut(Value) -> Calc<Value>,
     a: Value,
     b: Value,
     ctx: &Context<'_>,
 ) -> Calc<Value> {
-    if a.imaginary != 0. || b.imaginary != 0. || !a.compatible(b) {
-        return Err(
-            "integ: пределы интегрирования должны быть действительными величинами одной размерности"
-                .into(),
-        );
-    }
+    check_finite_bounds(a, b)?;
     if a.number == b.number {
         let fa = sample(a)?;
         return fa.binary("mult", b.binary("minus", a)?);
     }
-    // Composite 4-point Gauss-Legendre quadrature over 32 subintervals (128 evaluations)
+    Ok(gauss_integral(sample, a, b, 32, ctx)?.0)
+}
+
+fn check_finite_bounds(a: Value, b: Value) -> Calc<()> {
+    if a.imaginary != 0. || b.imaginary != 0. || !a.compatible(b) {
+        return Err(
+            "integ: пределы должны быть действительными величинами одной размерности".into(),
+        );
+    }
+    Ok(())
+}
+
+fn gauss_integral(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    a: Value,
+    b: Value,
+    panels: usize,
+    ctx: &Context<'_>,
+) -> Calc<(Value, f64)> {
+    // Composite four-point Gauss–Legendre quadrature.
     const NODES: [f64; 4] = [
         -0.8611363115940526,
         -0.33998104358485626,
@@ -1298,24 +1497,26 @@ fn numeric_integ(
         0.6521451548625461,
         0.34785484513745385,
     ];
-    const PANELS: usize = 32;
-    ctx.spend(PANELS * NODES.len())?;
-    let step = (b.number - a.number) / PANELS as f64;
+    ctx.spend(panels * NODES.len())?;
+    let step = (b.number - a.number) / panels as f64;
     let half = 0.5 * step;
     let mut acc: Option<Value> = None;
-    for panel in 0..PANELS {
+    let mut scale = 0.;
+    for panel in 0..panels {
         let mid = a.number + (panel as f64 + 0.5) * step;
         for (&node, &weight) in NODES.iter().zip(&WEIGHTS) {
             let x = a.with_number(mid + half * node)?;
             let fx = sample(x)?;
             let term = fx.binary("mult", a.with_number(half * weight)?)?;
+            scale += term.number.hypot(term.imaginary);
             acc = Some(match acc {
                 Some(sum) => sum.binary("plus", term)?,
                 None => term,
             });
         }
     }
-    acc.ok_or_else(|| "integ: пустой интервал".into())
+    let integral = acc.ok_or("integ: пустой интервал")?;
+    Ok((integral, scale))
 }
 
 fn indexed_fold(
@@ -2958,6 +3159,10 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             Ok(Value::scalar(size as f64)?.into())
         }
         ("transpose", [Datum::Matrix(a)]) => Ok(Datum::Matrix(Arc::new(a.transpose()))),
+        ("vectorSum", [Datum::Matrix(a)]) if a.rows == 1 || a.cols == 1 => {
+            Ok(sum(a.values.iter().copied().map(Ok))?.into())
+        }
+        ("vectorSum", [_]) => Err("оператор суммы элементов требует вектор".into()),
         ("sum", [Datum::Matrix(a)]) => Ok(sum(a.values.iter().copied().map(Ok))?.into()),
         ("sum", [Datum::Range(span)]) => Ok(sum(span.values())?.into()),
         ("plus" | "minus", [Datum::Matrix(a), Datum::Matrix(b)]) => {
