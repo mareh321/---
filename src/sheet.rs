@@ -3420,6 +3420,96 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn radau_uses_jacobian_and_mass_for_index_one_constraints() {
+        let formulas = [
+            "D(t,Y) := [-Y[0]; Y[1]-Y[0]^2]",
+            "J(t,Y) := [-1,0; -2*Y[0],1]",
+            "M := [1,0; 0,0]",
+            "sol := Radau([1;1], 0, 1, 10, D, J, M, 0.00000001)",
+            "x := sol[10,1]",
+            "z := sol[10,2]",
+            "bad := Radau([1;0], 0, 1, 10, D, J, M)",
+            "Jbad(t,Y) := [1]",
+            "invalid := Radau([1;1], 0, 1, 10, D, Jbad, M)",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let value = |index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        assert!((value(4) - (-1_f64).exp()).abs() < 1e-8);
+        assert!((value(5) - value(4).powi(2)).abs() < 1e-9);
+        assert!(sheet
+            .display(6)
+            .unwrap_err()
+            .contains("алгебраическим ограничениям"));
+        assert!(sheet
+            .display(8)
+            .unwrap_err()
+            .contains("размер матрицы Якоби"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn radau_handles_coupled_mass_and_dependent_nonzero_rows() {
+        let formulas = [
+            "F(t,Y) := [-Y[0]; -Y[1]]",
+            "coupled := Radau([1;1], 0, 1, 10, F, [2,1;1,2], 0.00000001)",
+            "a := coupled[10,1]",
+            "G(t,Y) := [-Y[0]-Y[1]; -3*Y[0]-Y[1]]",
+            "singular := Radau([1;1], 0, 1, 10, G, [1,1;2,2], 0.00000001)",
+            "b := singular[10,1]",
+            "c := singular[10,2]",
+            "bad := Radau([1;0], 0, 1, 10, G, [1,1;2,2])",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let value = |index| {
+            sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number
+        };
+        assert!((value(2) - (-1_f64 / 3.).exp()).abs() < 1e-8);
+        assert!((value(5) - (-1_f64).exp()).abs() < 1e-8);
+        assert!((value(5) - value(6)).abs() < 1e-9);
+        assert!(sheet
+            .display(7)
+            .unwrap_err()
+            .contains("алгебраическим ограничениям"));
+    }
+
     #[test]
     fn sorts_aligned_regions_and_keeps_prior_bindings() {
         let mut sheet = Sheet::import(r#"

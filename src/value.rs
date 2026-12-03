@@ -2,6 +2,7 @@ use num_complex::Complex64;
 use std::fmt;
 
 pub type Calc<T> = Result<T, String>;
+pub(crate) const NONFINITE_RESULT: &str = "результат не является конечным числом";
 const ZERO: [i16; 7] = [0; 7];
 const BASE: [&str; 7] = ["m", "kg", "s", "A", "K", "mol", "cd"];
 
@@ -384,7 +385,7 @@ impl Value {
 
     fn from_complex(z: Complex64, dimensions: [i16; 7]) -> Calc<Self> {
         if !z.re.is_finite() || !z.im.is_finite() {
-            return Err("результат не является конечным числом".into());
+            return Err(NONFINITE_RESULT.into());
         }
         Ok(Self {
             number: z.re,
