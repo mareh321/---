@@ -2129,18 +2129,33 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn decode_mathcad_plot_item(raw: &[u8], gzipped: bool) -> Option<ChartSpec> {
+mod native_chart;
+
+fn decode_mathcad_plot_item(
+    raw: &[u8],
+    gzipped: bool,
+) -> Option<(ChartSpec, Option<ChartOptions>)> {
     let decoded = if gzipped {
         use std::io::Read;
         let mut bytes = Vec::new();
         flate2::read::MultiGzDecoder::new(raw)
-            .take(2 * 1024 * 1024)
+            .take(2 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
         bytes
     } else {
         raw.to_vec()
     };
+    if decoded.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    if let Some((spec, options)) = native_chart::decode(&decoded) {
+        return Some((spec, Some(options)));
+    }
+    legacy_mathcad_plot(&decoded).map(|spec| (spec, None))
+}
+
+fn legacy_mathcad_plot(decoded: &[u8]) -> Option<ChartSpec> {
     let tree_pos = decoded.windows(5).position(|w| w == b"\x04tree")?;
     let mut found: Vec<(usize, String)> = Vec::new();
     let mut pos = tree_pos;
@@ -2198,15 +2213,25 @@ fn decode_mathcad_plot_item(raw: &[u8], gzipped: bool) -> Option<ChartSpec> {
     })
 }
 
-pub fn charts(xml: &str) -> Calc<std::collections::HashMap<String, ChartSpec>> {
+type ChartSpecs = std::collections::HashMap<String, ChartSpec>;
+type ChartSettings = std::collections::HashMap<String, ChartOptions>;
+
+pub fn charts(xml: &str) -> Calc<ChartSpecs> {
+    chart_models(xml).map(|(specs, _)| specs)
+}
+
+/// Load chart expressions and settings together so native plot records are decoded once.
+pub fn chart_models(xml: &str) -> Calc<(ChartSpecs, ChartSettings)> {
     let doc = document(xml)?;
     let root = doc.root_element();
     let mut result = std::collections::HashMap::new();
+    let mut options = std::collections::HashMap::new();
     if let Some(point) = elements(root).find(|&n| named(n, WS, "pointReleaseData")) {
         for node in elements(point).filter(|&n| named(n, LIST_NS, "chart")) {
             let Some(id) = node.attribute("region") else {
                 continue;
             };
+            options.insert(id.to_owned(), ChartOptions::from_node(node));
             let data = |attr| node.attribute(attr).unwrap_or_default();
             let chart = match data("mode") {
                 "function" => {
@@ -2278,13 +2303,16 @@ pub fn charts(xml: &str) -> Calc<std::collections::HashMap<String, ChartSpec>> {
                 continue;
             };
             if let Some(raw) = decode_base64(encoded) {
-                if let Some(spec) = decode_mathcad_plot_item(&raw, gzipped) {
+                if let Some((spec, settings)) = decode_mathcad_plot_item(&raw, gzipped) {
                     result.insert(region_id.into(), spec);
+                    if let Some(settings) = settings {
+                        options.entry(region_id.into()).or_insert(settings);
+                    }
                 }
             }
         }
     }
-    Ok(result)
+    Ok((result, options))
 }
 
 pub fn chart_defaults(xml: &str) -> Calc<Option<ChartOptions>> {
@@ -2326,20 +2354,8 @@ pub fn set_chart_defaults(xml: &str, options: &ChartOptions) -> Calc<String> {
     )
 }
 
-pub fn chart_options(xml: &str) -> Calc<std::collections::HashMap<String, ChartOptions>> {
-    let doc = document(xml)?;
-    let mut result = std::collections::HashMap::new();
-    let Some(point) = elements(doc.root_element()).find(|&n| named(n, WS, "pointReleaseData"))
-    else {
-        return Ok(result);
-    };
-    for node in elements(point).filter(|&n| named(n, LIST_NS, "chart")) {
-        let Some(id) = node.attribute("region") else {
-            continue;
-        };
-        result.insert(id.into(), ChartOptions::from_node(node));
-    }
-    Ok(result)
+pub fn chart_options(xml: &str) -> Calc<ChartSettings> {
+    chart_models(xml).map(|(_, options)| options)
 }
 
 pub fn plots3d(xml: &str) -> Calc<std::collections::HashMap<String, Plot3dSpec>> {
@@ -3888,8 +3904,7 @@ pub fn copy_regions(xml: &str, ids: &[String]) -> Calc<Vec<ClipboardRegion>> {
     let container = elements(doc.root_element())
         .find(|&node| named(node, WS, "regions"))
         .ok_or("лист без блока regions")?;
-    let chart_map = charts(xml)?;
-    let options_map = chart_options(xml)?;
+    let (chart_map, options_map) = chart_models(xml)?;
     let plot3d_map = plots3d(xml)?;
     let image_map = images(xml)?;
     let styles = text_styles(doc.root_element());
@@ -4849,6 +4864,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chart_imports_native_mathcad_secondary_axis() {
+        let fixtures = [
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/00-primary.xmcd"),
+                "x",
+                "y",
+                false,
+                None,
+                false,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/01-enabled.xmcd"),
+                "x",
+                "y",
+                true,
+                None,
+                false,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/02-row.xmcd"),
+                "x",
+                "y; y",
+                true,
+                None,
+                false,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/08-fixed-limit.xmcd"),
+                "x",
+                "y; y",
+                true,
+                Some(0.06),
+                false,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/03-log-label.xmcd"),
+                "x",
+                "y; y",
+                true,
+                None,
+                true,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/09-multi-x.xmcd"),
+                "x; y",
+                "y; y",
+                true,
+                Some(0.06),
+                false,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/11-scaled-native.xmcd"),
+                "x; y",
+                "y; y",
+                true,
+                Some(0.06),
+                false,
+            ),
+        ];
+        for (xml, x, y, enabled, max, log) in fixtures {
+            let specs = charts(xml).unwrap();
+            let spec = specs.get("3").expect("expected chart in region 3");
+            let expected = ChartSpec::Vectors {
+                x: x.into(),
+                y: y.into(),
+            };
+            assert_eq!(spec, &expected);
+            let options = &chart_options(xml).unwrap()["3"];
+            assert_eq!(options.y2_enabled, enabled);
+            assert!(!options.trace_uses_y2(0, false));
+            assert_eq!(options.trace_uses_y2(1, false), y.contains(';'));
+            if enabled {
+                let axis = options.secondary_axis(false).unwrap();
+                assert_eq!(axis.max, max);
+                assert_eq!(axis.logarithmic, log);
+                assert_eq!(axis.label, if log { "A08-Y2-Control" } else { "" });
+            }
+        }
+
+        let xml = include_str!("../fixtures/mathcad15-charts-2d/11-scaled-native.xmcd");
+        let (specs, settings) = chart_models(xml).unwrap();
+        let spec = &specs["3"];
+        let options = &settings["3"];
+        let mut sheet = crate::sheet::Sheet::import(xml).unwrap();
+        sheet.full();
+        let index = sheet
+            .regions
+            .iter()
+            .position(|r| r.source_id == "3")
+            .unwrap();
+        let curves = sheet
+            .chart_curves_with_options(index, spec, options)
+            .unwrap();
+        assert_eq!(curves[0].1.last(), Some(&Some([0.03, 0.005])));
+        assert_eq!(curves[1].1.last(), Some(&Some([0.005, 0.005])));
+
+        let mut override_options = options.clone();
+        override_options.y2.as_mut().unwrap().max = Some(0.1);
+        let edited = replace_chart_with_options(xml, "3", spec, &override_options).unwrap();
+        let native_payload = |doc: &str| {
+            let xml = document(doc).unwrap();
+            let binary = xml
+                .descendants()
+                .find(|&n| named(n, WS, "binaryContent"))
+                .unwrap();
+            doc[binary.range()].to_owned()
+        };
+        assert_eq!(native_payload(&edited), native_payload(xml));
+        assert_eq!(chart_options(&edited).unwrap()["3"], override_options);
+    }
+
+    #[test]
     fn secondary_axis_and_trace_role_roundtrip_in_chart_and_document_defaults() {
         let blank = include_str!("../examples/blank.xmcd");
         let spec = ChartSpec::Function {
@@ -5227,7 +5354,7 @@ mod tests {
     }
 
     #[test]
-    fn imports_native_mathcad_xy_plots_from_binary_content() {
+    fn chart_imports_native_mathcad_xy_plots_from_binary_content() {
         let xml = include_str!("../fixtures/Complex_numbers_variant_24_calculations.xmcd");
         let parsed = charts(xml).unwrap();
         assert_eq!(parsed.len(), 3);

@@ -295,8 +295,7 @@ impl ActiveSheet {
         range: Option<std::ops::RangeInclusive<usize>>,
         rtf: bool,
     ) -> Calc<String> {
-        let specs = editing::charts(&self.xml)?;
-        let opts = editing::chart_options(&self.xml)?;
+        let (specs, opts) = editing::chart_models(&self.xml)?;
         let specs3d = editing::plots3d(&self.xml)?;
         let img_specs = editing::images(&self.xml)?;
 
@@ -736,9 +735,8 @@ impl McpServer {
         let candidate = self.doc.rebuild(&xml, None)?;
         let idx = candidate.by_id(&region_id)?;
         let eval_note = if kind == "chart" {
-            let specs = editing::charts(&candidate.xml)?;
+            let (specs, options) = editing::chart_models(&candidate.xml)?;
             if let Some(spec) = specs.get(&region_id) {
-                let options = editing::chart_options(&candidate.xml)?;
                 candidate.sheet.chart_curves_with_options(
                     idx,
                     spec,

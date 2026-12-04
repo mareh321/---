@@ -691,8 +691,7 @@ impl Worksheet {
                 }
             }
         }
-        let specs = editing::charts(xml)?;
-        let opts = editing::chart_options(xml)?;
+        let (specs, opts) = editing::chart_models(xml)?;
         let plots: HashMap<usize, PlotRegion> = sheet
             .regions
             .iter()
