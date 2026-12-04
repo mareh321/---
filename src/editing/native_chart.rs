@@ -1,4 +1,7 @@
-use super::{ChartOptions, ChartSpec, SecondaryAxis};
+use super::{
+    ChartLine, ChartMarker, ChartOptions, ChartSpec, ChartTraceStyle, LegendPlacement,
+    SecondaryAxis,
+};
 
 const FORMAT: &[u8] = b"\x0fd2_graph_format";
 const TREE_END: &[u8] = b"\0\x02\0\0\0";
@@ -145,6 +148,53 @@ fn axis_format(bytes: &mut &[u8]) -> Option<AxisFormat> {
     })
 }
 
+fn trace_format(bytes: &mut &[u8], next_index: usize, style: &mut ChartTraceStyle) -> Option<()> {
+    let [0x1b, line, r, g, b, flags, tail @ ..] = *bytes else {
+        return None;
+    };
+    // Bits 0 and 3 omit the marker and its width. An unknown layout ends
+    // the trace scan so that the next trace cannot inherit the wrong data.
+    if flags & !0x09 != 0x16 {
+        return None;
+    }
+    let mut tail = tail;
+    let marker = if flags & 1 == 0 {
+        let (&value, rest) = tail.split_first()?;
+        tail = rest;
+        match value {
+            1 => ChartMarker::Cross,
+            _ => ChartMarker::Auto,
+        }
+    } else {
+        ChartMarker::None
+    };
+    let width = if flags & 8 == 0 {
+        let (&value, rest) = tail.split_first()?;
+        tail = rest;
+        value
+    } else {
+        1
+    };
+    let [frequency, index, 1, rest @ ..] = tail else {
+        return None;
+    };
+    if usize::from(*index) != next_index {
+        return None;
+    }
+    *bytes = rest;
+    style.color = Some([*r, *g, *b]);
+    if *line == 3 {
+        style.line = ChartLine::Dashed;
+    }
+    style.marker = marker;
+    style.marker_every = u16::from(*frequency);
+    if (1..=9).contains(&width) {
+        // The size control is a native scale, while List stores a diameter.
+        style.marker_size = (5 + 2 * width).min(16);
+    }
+    Some(())
+}
+
 pub(super) fn decode(decoded: &[u8]) -> Option<(ChartSpec, ChartOptions)> {
     let tree = decoded.get(offset(decoded, b"\x04tree")? + 5..)?;
     let end = offset(tree, FORMAT)?;
@@ -231,21 +281,24 @@ pub(super) fn decode(decoded: &[u8]) -> Option<(ChartSpec, ChartOptions)> {
     for trace in &mut options.appearance.traces[primary_count..y_names.len()] {
         trace.secondary_y = true;
     }
-    // This trace table stores RGB before the trailer with the one-based index.
-    // Other record layouts can still import the axis settings.
-    if let Some(colors) = formatting.get(trace + 8 + 19..) {
-        for (index, (style, record)) in options
+    if let Some(graph) = offset(formatting, b"\x09graphData") {
+        match formatting.get(graph + 24..graph + 26) {
+            Some([2, 0x20]) => options.show_legend = false,
+            Some([0, 0x21]) => options.appearance.legend_placement = LegendPlacement::Below,
+            Some([0, 0x05]) => options.appearance.legend_placement = LegendPlacement::UpperRight,
+            _ => {}
+        }
+    }
+    if let Some(mut rows) = formatting.get(trace + 8 + 19..) {
+        for (index, style) in options
             .appearance
             .traces
             .iter_mut()
-            .zip(colors.chunks_exact(9))
             .take(y_names.len())
             .enumerate()
         {
-            if let [0x1b, _, r, g, b, 0x1f, _, stored_index, _] = record {
-                if usize::from(*stored_index) == index + 1 {
-                    style.color = Some([*r, *g, *b]);
-                }
+            if trace_format(&mut rows, index + 1, style).is_none() {
+                break;
             }
         }
     }

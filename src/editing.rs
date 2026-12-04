@@ -4914,6 +4914,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chart_imports_native_trace_options_without_losing_following_rows() {
+        let fixtures = [
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/13-trace-style.xmcd"),
+                LegendPlacement::Below,
+                ChartMarker::Cross,
+                7,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/14-trace-width-legend.xmcd"),
+                LegendPlacement::UpperRight,
+                ChartMarker::Cross,
+                15,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-charts-2d/15-trace-no-marker.xmcd"),
+                LegendPlacement::UpperRight,
+                ChartMarker::None,
+                15,
+            ),
+        ];
+        let baseline = include_str!("../fixtures/mathcad15-charts-2d/09-multi-x.xmcd");
+        assert!(!chart_options(baseline).unwrap()["3"].show_legend);
+        for (xml, placement, marker, size) in fixtures {
+            let (specs, settings) = chart_models(xml).unwrap();
+            let options = &settings["3"];
+            assert!(options.show_legend);
+            assert_eq!(options.appearance.legend_placement, placement);
+            let [first, second, ..] = &options.appearance.traces;
+            assert_eq!(first.line, ChartLine::Dashed);
+            assert_eq!(first.color, Some([255, 0, 0]));
+            assert_eq!(first.marker, marker);
+            assert_eq!(first.marker_every, 13);
+            assert_eq!(first.marker_size, size);
+            assert_eq!(second.color, Some([0, 0, 255]));
+            assert_eq!(second.line, ChartLine::Solid);
+            assert!(second.secondary_y);
+            let copy = replace_chart_with_options(xml, "3", &specs["3"], options).unwrap();
+            assert_eq!(&chart_options(&copy).unwrap()["3"], options);
+        }
+    }
+
+    #[test]
     fn chart_imports_native_mathcad_secondary_axis() {
         let fixtures = [
             (
