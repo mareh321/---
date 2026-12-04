@@ -1,5 +1,6 @@
 use crate::editing::{
-    ChartLine, ChartMarker, ChartOptions, ChartTraceStyle, LegendPlacement, PageSettings,
+    stem_base_fraction, ChartLine, ChartMarker, ChartOptions, ChartTraceStyle, LegendPlacement,
+    PageSettings,
 };
 use crate::sheet::Sheet;
 use crate::value::Calc;
@@ -525,12 +526,25 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
         );
     }
     let default_style = ChartTraceStyle::default();
-    if secondary.is_some() {
+    let clip_traces = secondary.is_some()
+        || format
+            .traces
+            .iter()
+            .take(curves.len())
+            .any(|style| matches!(style.line, ChartLine::Steps | ChartLine::Stems));
+    if clip_traces {
         let _ = write!(svg, "<svg x=\"{left:.1}\" y=\"{top:.1}\" width=\"{gw:.1}\" height=\"{gh:.1}\" viewBox=\"{left:.1} {top:.1} {gw:.1} {gh:.1}\" overflow=\"hidden\">");
     }
     for (s_idx, (name, pts)) in curves.iter().enumerate() {
         let style = format.traces.get(s_idx).unwrap_or(&default_style);
         let uses_y2 = options.trace_uses_y2(s_idx, chart.is_polar);
+        let (stem_bounds, stem_log) = if uses_y2 {
+            (y2, log_y2)
+        } else {
+            (bounds[1], log_y)
+        };
+        let baseline = bottom - gh * stem_base_fraction(stem_bounds, stem_log);
+        let polar_origin = chart.is_polar.then(|| project([0., 0.], false)).flatten();
         let marker = style.marker_shape(options.markers);
         let diameter = f64::from(style.marker_diameter(4.8));
         let legacy =
@@ -568,7 +582,11 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
         };
         if let Some((lx, ly, width)) = legend_row {
             let swatch = ly + 6.;
-            if style.line != ChartLine::Points {
+            if style.line == ChartLine::Steps {
+                let _ = write!(legend, "<path d=\"M{lx:.1},{} h7 v-6 h7\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{}\"/>", swatch + 3., style.line_width(1.8));
+            } else if style.line == ChartLine::Stems {
+                let _ = write!(legend, "<path d=\"M{:.1},{} v-7 m6,7 v-7\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{}\"/>", lx + 3., swatch + 4., style.line_width(1.8));
+            } else if style.line != ChartLine::Points {
                 let width = style.line_width(2.);
                 let _ = write!(legend,
                     "<line x1=\"{lx:.1}\" y1=\"{swatch}\" x2=\"{:.1}\" y2=\"{swatch}\" stroke=\"{color}\" stroke-width=\"{width}\"{dash}/>",
@@ -599,10 +617,18 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
                 run.push(val);
                 continue;
             }
-            if run.len() > 1 && style.line != ChartLine::Points {
+            if style.line == ChartLine::Stems {
+                for &(x, y) in &run {
+                    let (base_x, base_y) = polar_origin.unwrap_or((x, baseline));
+                    let _ = write!(svg, "<line x1=\"{base_x:.1}\" y1=\"{base_y:.1}\" x2=\"{x:.1}\" y2=\"{y:.1}\" stroke=\"{color}\" stroke-width=\"{}\"/>", style.line_width(1.8));
+                }
+            } else if run.len() > 1 && style.line != ChartLine::Points {
                 let mut poly = String::new();
                 for (i, &(x, y)) in run.iter().enumerate() {
                     if i > 0 {
+                        if style.line == ChartLine::Steps {
+                            let _ = write!(poly, " {x:.1},{:.1}", run[i - 1].1);
+                        }
                         poly.push(' ');
                     }
                     let _ = write!(poly, "{x:.1},{y:.1}");
@@ -613,7 +639,11 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
                 );
             }
             let skip = (stride - point_index % stride) % stride;
-            if legacy && run.len() == 1 && (marker.is_none() || skip != 0) {
+            if legacy
+                && style.line != ChartLine::Stems
+                && run.len() == 1
+                && (marker.is_none() || skip != 0)
+            {
                 write_chart_marker(&mut svg, ChartMarker::Circle, run[0], 3., color);
             } else if let Some(marker) = marker {
                 for &point in run.iter().skip(skip).step_by(stride) {
@@ -624,7 +654,7 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
             run.clear();
         }
     }
-    if secondary.is_some() {
+    if clip_traces {
         svg.push_str("</svg>");
     }
     svg.push_str(&legend);
@@ -1755,4 +1785,79 @@ mod tests {
         assert!(!html.contains("→ <span class=\"res\">= "));
         assert!(html.contains("5·x"));
     }
+}
+#[test]
+fn chart_steps_keep_gaps_and_stems_start_on_their_own_axis() {
+    use crate::editing::{ChartSpec, SecondaryAxis};
+    let mut options = ChartOptions {
+        show_legend: false,
+        y2_enabled: true,
+        y2: Some(SecondaryAxis {
+            logarithmic: true,
+            min: Some(10.),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    options.appearance.traces[0].line = ChartLine::Steps;
+    options.appearance.traces[1].line = ChartLine::Stems;
+    options.appearance.traces[0].color = Some([255, 0, 0]);
+    options.appearance.traces[1].color = Some([0, 0, 255]);
+    let spec = ChartSpec::Vectors {
+        x: "x".into(),
+        y: "a; b".into(),
+    };
+    options.appearance.traces[1].secondary_y = true;
+    let (xml, id) = crate::editing::insert_region(
+        include_str!("../examples/blank.xmcd"),
+        12.,
+        20.,
+        crate::editing::NewRegion::ChartConfigured(&spec, &options),
+    )
+    .unwrap();
+    assert_eq!(crate::editing::chart_options(&xml).unwrap()[&id], options);
+    let curves = Ok(vec![
+        (
+            "a".into(),
+            vec![
+                Some([0., 1.]),
+                Some([1., 2.]),
+                None,
+                Some([2., 4.]),
+                Some([3., 2.]),
+            ],
+        ),
+        ("b".into(), vec![Some([1., 30.]), None, Some([2., 100.])]),
+    ]);
+    let svg = render_chart_svg(&ChartReport {
+        curves: &curves,
+        options: &options,
+        is_polar: false,
+        title: "",
+    });
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let steps: Vec<_> = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("polyline") && n.attribute("stroke") == Some("#ff0000"))
+        .collect();
+    assert_eq!(steps.len(), 2);
+    for step in steps {
+        let coords: Vec<_> = step
+            .attribute("points")
+            .unwrap()
+            .split_whitespace()
+            .map(|p| p.split_once(',').unwrap())
+            .collect();
+        assert_eq!(coords.len(), 3);
+        assert_eq!(coords[0].1, coords[1].1);
+        assert_eq!(coords[1].0, coords[2].0);
+    }
+    let stems: Vec<_> = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("line") && n.attribute("stroke") == Some("#0000ff"))
+        .collect();
+    assert_eq!(stems.len(), 2);
+    assert!(stems
+        .iter()
+        .all(|n| n.attribute("x1") == n.attribute("x2") && n.attribute("y1") == Some("268.0")));
 }

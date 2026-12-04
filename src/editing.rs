@@ -994,14 +994,27 @@ pub enum ChartLine {
     Solid,
     Dashed,
     Points,
+    Steps,
+    Stems,
 }
 
 impl ChartLine {
-    pub const ALL: [(Self, &'static str); 3] = [
+    pub const ALL: [(Self, &'static str); 5] = [
         (Self::Solid, "Сплошная"),
         (Self::Dashed, "Штриховая"),
         (Self::Points, "Точки"),
+        (Self::Steps, "Ступени"),
+        (Self::Stems, "Стержни"),
     ];
+}
+
+/// Fraction from the lower edge for a stem's zero or visible baseline.
+pub fn stem_base_fraction([min, max]: [f64; 2], logarithmic: bool) -> f64 {
+    if logarithmic {
+        0.
+    } else {
+        ((-min) / (max - min)).clamp(0., 1.)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1388,6 +1401,8 @@ impl ChartAppearance {
                 ChartLine::Solid => continue,
                 ChartLine::Dashed => "dashed",
                 ChartLine::Points => "points",
+                ChartLine::Steps => "steps",
+                ChartLine::Stems => "stems",
             };
             out.push_str(&format!(" trace-{i}-line=\"{line}\""));
         }
@@ -1463,6 +1478,8 @@ impl ChartAppearance {
             trace.line = match attr("line") {
                 Some("dashed") => ChartLine::Dashed,
                 Some("points") => ChartLine::Points,
+                Some("steps") => ChartLine::Steps,
+                Some("stems") => ChartLine::Stems,
                 _ => ChartLine::Solid,
             };
         }
@@ -1654,11 +1671,26 @@ impl ChartOptions {
         let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
         for (series, points) in curves {
             let y_axis = 1 + usize::from(self.trace_uses_y2(series, is_polar));
+            let include_zero = self
+                .appearance
+                .traces
+                .get(series)
+                .is_some_and(|style| style.line == ChartLine::Stems);
+            let mut has_samples = false;
             for &[x, y] in points.iter().flatten() {
                 if let (Some(x), Some(y)) = (map(x, log[0]), map(y, log[y_axis])) {
+                    has_samples = true;
                     for (axis, value) in [(0, x), (y_axis, y)] {
                         bounds[axis][0] = bounds[axis][0].min(value);
                         bounds[axis][1] = bounds[axis][1].max(value);
+                    }
+                }
+            }
+            if include_zero && has_samples {
+                for axis in (if is_polar { 0 } else { y_axis })..=y_axis {
+                    if !log[axis] {
+                        bounds[axis][0] = bounds[axis][0].min(0.);
+                        bounds[axis][1] = bounds[axis][1].max(0.);
                     }
                 }
             }

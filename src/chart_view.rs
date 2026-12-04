@@ -3,8 +3,8 @@ use eframe::egui::{
 };
 use list_rs::{
     editing::{
-        AxisNumber, AxisPlacement, ChartAppearance, ChartLine, ChartMarker, ChartOptions,
-        ChartSpec, ChartTraceStyle, LegendPlacement, SecondaryAxis,
+        stem_base_fraction, AxisNumber, AxisPlacement, ChartAppearance, ChartLine, ChartMarker,
+        ChartOptions, ChartSpec, ChartTraceStyle, LegendPlacement, SecondaryAxis,
     },
     number, Calc,
 };
@@ -1352,11 +1352,12 @@ pub fn draw(
     for (series, (_, points)) in curves.iter().enumerate() {
         let style = appearance.traces.get(series).unwrap_or(&default_style);
         let secondary = options.trace_uses_y2(series, is_polar);
+        let y_axis = if secondary { 2 } else { 1 };
         let color = style
             .color
             .map(|[r, g, b]| Color32::from_rgb(r, g, b))
             .unwrap_or(COLORS[series % COLORS.len()]);
-        let mut run = Vec::new();
+        let mut run: Vec<Pos2> = Vec::new();
         let mut markers = Vec::new();
         let marker = style.marker_shape(options.markers);
         let diameter = style.marker_diameter(5.6);
@@ -1366,6 +1367,12 @@ pub fn draw(
         let legacy_marker =
             style.marker == ChartMarker::Auto && style.marker_size == 0 && style.marker_every == 0;
         let mut drawn_pts = 0usize;
+        let stroke = Stroke::new(style.line_width(1.7), color);
+        let baseline = grid.bottom()
+            - grid.height() * stem_base_fraction(bounds[y_axis], logarithmic[y_axis]) as f32;
+        let polar_origin = is_polar
+            .then(|| transform.project([0., 0.], false))
+            .flatten();
         for point in points.iter().copied().chain(std::iter::once(None)) {
             if let Some(values) = point {
                 if let Some(pixel) = transform.project(values, secondary) {
@@ -1388,8 +1395,20 @@ pub fn draw(
                         markers.push((pixel, diameter, shape));
                     }
                     drawn_pts += 1;
-                    if style.line != ChartLine::Points {
-                        run.push(pixel);
+                    match style.line {
+                        ChartLine::Stems => {
+                            let base = polar_origin.unwrap_or(Pos2::new(pixel.x, baseline));
+                            canvas.line_segment([base, pixel], stroke);
+                        }
+                        ChartLine::Points => {}
+                        _ => {
+                            if style.line == ChartLine::Steps {
+                                if let Some(previous) = run.last() {
+                                    run.push(Pos2::new(pixel.x, previous.y));
+                                }
+                            }
+                            run.push(pixel);
+                        }
                     }
                     continue;
                 }
@@ -1530,6 +1549,26 @@ pub fn draw(
                 ChartLine::Dashed => {
                     swatch_painter.extend(Shape::dashed_line(&swatch, stroke, 4., 3.));
                 }
+                ChartLine::Steps => {
+                    let mid = label_at.x + 6.;
+                    swatch_painter.add(Shape::line(
+                        vec![
+                            swatch[0] + vec2(0., 3.),
+                            Pos2::new(mid, swatch_y + 3.),
+                            Pos2::new(mid, swatch_y - 3.),
+                            swatch[1] - vec2(0., 3.),
+                        ],
+                        stroke,
+                    ));
+                }
+                ChartLine::Stems => {
+                    for x in [label_at.x + 3., label_at.x + 9.] {
+                        swatch_painter.line_segment(
+                            [Pos2::new(x, swatch_y + 4.), Pos2::new(x, swatch_y - 3.)],
+                            stroke,
+                        );
+                    }
+                }
                 ChartLine::Solid => {
                     swatch_painter.line_segment(swatch, stroke);
                 }
@@ -1561,6 +1600,78 @@ pub fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_draws_steps_and_radial_stems() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(430., 320.));
+        let curves = Ok(vec![(
+            "Ряд".into(),
+            vec![
+                Some([1., 1.]),
+                Some([2., 2.]),
+                None,
+                Some([3., 3.]),
+                Some([4., 1.]),
+            ],
+        )]);
+        let color = Color32::from_rgb(15, 25, 30);
+        for line in [ChartLine::Steps, ChartLine::Stems] {
+            let mut options = ChartOptions {
+                show_legend: false,
+                ..Default::default()
+            };
+            options.appearance.traces[0] = ChartTraceStyle {
+                line,
+                color: Some([15, 25, 30]),
+                ..Default::default()
+            };
+            let mut origin = None;
+            let is_polar = line == ChartLine::Stems;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                let plot = draw(
+                    &ctx.layer_painter(egui::LayerId::background()),
+                    rect,
+                    &curves,
+                    &options,
+                    is_polar,
+                    Viewport::default(),
+                    None,
+                    false,
+                    TraceMode::Hover,
+                    None,
+                );
+                origin = plot.transform.and_then(|t| t.project([0., 0.], false));
+            });
+            if is_polar {
+                let stems: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::LineSegment { points, stroke } if stroke.color == color => {
+                            Some(points)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(stems.len(), 4);
+                assert!(stems.iter().all(|pts| Some(pts[0]) == origin));
+            } else {
+                let paths: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Path(path) if path.points.len() == 3 => Some(&path.points),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(paths.len(), 2);
+                assert!(paths
+                    .iter()
+                    .all(|pts| pts[0].y == pts[1].y && pts[1].x == pts[2].x));
+            }
+        }
+    }
 
     #[test]
     fn chart_paints_trace_markers_with_independent_size_and_stride() {
