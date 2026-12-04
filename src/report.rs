@@ -593,12 +593,7 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
         }
         let mut run = Vec::new();
         let mut point_index = 0;
-        let auto_stride = if marker.is_some() && !legacy && style.marker_every == 0 {
-            pts.iter().flatten().count() / 60
-        } else {
-            1
-        };
-        let stride = style.marker_stride(auto_stride);
+        let stride = style.marker_stride(pts.iter().flatten().count() / 60);
         for pt in pts.iter().copied().chain(std::iter::once(None)) {
             if let Some(val) = pt.and_then(|point| project(point, uses_y2)) {
                 run.push(val);
@@ -617,15 +612,11 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
                     "<polyline fill=\"none\" stroke=\"{color}\" stroke-width=\"{}\"{dash} points=\"{poly}\"/>", style.line_width(1.8)
                 );
             }
-            if legacy && run.len() == 1 {
+            let skip = (stride - point_index % stride) % stride;
+            if legacy && run.len() == 1 && (marker.is_none() || skip != 0) {
                 write_chart_marker(&mut svg, ChartMarker::Circle, run[0], 3., color);
             } else if let Some(marker) = marker {
-                let (skip, step) = if legacy {
-                    (0, style.marker_stride(run.len() / 40))
-                } else {
-                    ((stride - point_index % stride) % stride, stride)
-                };
-                for &point in run.iter().skip(skip).step_by(step) {
+                for &point in run.iter().skip(skip).step_by(stride) {
                     write_chart_marker(&mut svg, marker, point, diameter / 2., color);
                 }
             }
@@ -1562,6 +1553,42 @@ mod tests {
         assert!(!render(&options, true).contains("chart-y2"));
         options.y2_enabled = false;
         assert!(!render(&options, false).contains("chart-y2"));
+    }
+
+    #[test]
+    fn chart_auto_markers_keep_phase_across_gaps() {
+        let mut points: Vec<_> = (0..121).map(|i| Some([f64::from(i), 1.])).collect();
+        points.insert(61, None);
+        let curves = Ok(vec![("Ряд".into(), points)]);
+        let options = ChartOptions {
+            markers: true,
+            show_legend: false,
+            ..Default::default()
+        };
+        let svg = render_chart_svg(&ChartReport {
+            curves: &curves,
+            options: &options,
+            is_polar: false,
+            title: "",
+        });
+        let document = roxmltree::Document::parse(&svg).unwrap();
+        let segments: Vec<_> = document
+            .descendants()
+            .filter(|n| n.has_tag_name("polyline"))
+            .collect();
+        assert_eq!(segments.len(), 2);
+        let expected: Vec<_> = segments
+            .iter()
+            .flat_map(|n| n.attribute("points").unwrap().split_whitespace())
+            .step_by(2)
+            .map(|xy| xy.split_once(',').unwrap().0)
+            .collect();
+        let markers: Vec<_> = document
+            .descendants()
+            .filter(|n| n.has_tag_name("circle"))
+            .map(|n| n.attribute("cx").unwrap())
+            .collect();
+        assert_eq!(markers, expected);
     }
 
     #[test]

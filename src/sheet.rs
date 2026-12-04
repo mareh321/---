@@ -776,6 +776,50 @@ fn compile_solve_block<'a, 'input>(
     })))
 }
 
+#[cfg(feature = "mcp")]
+fn vector_trace_pairs<'a>(
+    x: &'a str,
+    y: &'a str,
+    options: &crate::editing::ChartOptions,
+) -> Calc<Vec<(&'a str, &'a str)>> {
+    fn names(axis: &str) -> Vec<&str> {
+        axis.split(';')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+    let xs = names(x);
+    let ys = names(y);
+    if xs.is_empty() || ys.is_empty() {
+        return Err("укажите массивы X и Y для графика".into());
+    }
+    if ys.len() == 1 {
+        return Ok(xs.into_iter().take(8).map(|x| (x, ys[0])).collect());
+    }
+    if xs.len() > ys.len() {
+        return Err("число серий по X и Y должно совпадать".into());
+    }
+    let count = ys.len().min(8);
+    // Primary-axis traces consume their X slots before secondary-axis traces.
+    let mut next_x = [
+        0,
+        (0..count)
+            .filter(|&i| !options.trace_uses_y2(i, false))
+            .count(),
+    ];
+    Ok(ys
+        .into_iter()
+        .take(count)
+        .enumerate()
+        .map(|(i, y)| {
+            let slot = &mut next_x[usize::from(options.trace_uses_y2(i, false))];
+            let x = xs[(*slot).min(xs.len() - 1)];
+            *slot += 1;
+            (x, y)
+        })
+        .collect())
+}
+
 impl Sheet {
     pub fn import(xml: &str) -> Calc<Self> {
         Self::import_with_base(xml, None)
@@ -2002,11 +2046,12 @@ impl Sheet {
     }
 
     #[cfg(feature = "mcp")]
-    pub fn resolved_chart_options(
+    fn resolve_chart_markers(
         &self,
         before: usize,
         options: &crate::editing::ChartOptions,
         polar: bool,
+        secondary_unit: Option<Value>,
     ) -> crate::editing::ChartOptions {
         let mut resolved = options.clone();
         let Some(axis) = resolved.y2.as_mut().filter(|axis| {
@@ -2040,6 +2085,14 @@ impl Sheet {
                 .expression(operand)
                 .ok()?;
                 let value = expression.eval(&self.cache).ok()?.scalar().ok()?;
+                let value = if value.dimensionless() {
+                    value
+                } else if let Some(unit) = secondary_unit {
+                    value.in_units(unit).ok()?
+                } else {
+                    // Without a known common axis unit there is no safe conversion.
+                    return None;
+                };
                 (value.imaginary == 0. && value.number.is_finite()).then_some(value.number)
             })();
         }
@@ -2050,37 +2103,18 @@ impl Sheet {
     fn chart_vector_units(
         &self,
         before: usize,
-        chart: &crate::editing::ChartSpec,
+        pairs: &[(&str, &str)],
         options: &crate::editing::ChartOptions,
-    ) -> [Option<(f64, String)>; 3] {
-        let crate::editing::ChartSpec::Vectors { x, y } = chart else {
-            return [None, None, None];
-        };
+    ) -> [Option<(Value, String)>; 3] {
         let Ok(names) = self.chart_names(before) else {
             return [None, None, None];
         };
-        let x: Vec<_> = x
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let y: Vec<_> = y
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if x.is_empty() || y.is_empty() {
-            return [None, None, None];
-        }
         let mut sample = [None::<Value>; 3];
         let mut mixed = [false; 3];
-        for i in 0..x.len().max(y.len()).min(8) {
+        for (i, &(x, y)) in pairs.iter().enumerate() {
             for (axis, name) in [
-                (0, x[i.min(x.len() - 1)]),
-                (
-                    1 + usize::from(options.trace_uses_y2(i, false)),
-                    y[i.min(y.len() - 1)],
-                ),
+                (0, x),
+                (1 + usize::from(options.trace_uses_y2(i, false)), y),
             ] {
                 let value = (|| {
                     let reference = *names.get(name)?;
@@ -2097,8 +2131,9 @@ impl Sheet {
         }
         let display = self.region_number_display(before, None);
         std::array::from_fn(|axis| {
-            let first = sample[axis].filter(|value| !mixed[axis] && !value.dimensionless())?;
-            Some(self.unit_display.result_units(&first, display))
+            let first = sample[axis].filter(|_| !mixed[axis])?;
+            let (scale, label) = self.unit_display.result_units(&first, display);
+            Some((first.with_number(scale).ok()?, label))
         })
     }
 
@@ -2109,8 +2144,18 @@ impl Sheet {
         options: &crate::editing::ChartOptions,
         chart: &crate::editing::ChartSpec,
     ) -> crate::editing::ChartOptions {
-        let mut display = self.resolved_chart_options(before, options, chart.is_polar());
-        let [x, y, secondary] = self.chart_vector_units(before, chart, options);
+        let [x, y, secondary] = match chart {
+            crate::editing::ChartSpec::Vectors { x, y } => vector_trace_pairs(x, y, options)
+                .map(|pairs| self.chart_vector_units(before, &pairs, options))
+                .unwrap_or_default(),
+            _ => [None, None, None],
+        };
+        let mut display = self.resolve_chart_markers(
+            before,
+            options,
+            chart.is_polar(),
+            secondary.as_ref().map(|(unit, _)| *unit),
+        );
         for (label, units) in [(&mut display.x_label, x), (&mut display.y_label, y)] {
             if let Some((_, unit)) = units.filter(|_| label.is_empty()) {
                 *label = unit.trim().to_owned();
@@ -2168,37 +2213,19 @@ impl Sheet {
         };
         match chart {
             ChartSpec::Vectors { x, y } => {
-                let x_parts: Vec<_> = x
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let y_parts: Vec<_> = y
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if x_parts.is_empty() || y_parts.is_empty() {
-                    return Err("укажите массивы X и Y для графика".into());
-                }
-                if x_parts.len() != y_parts.len() && x_parts.len() != 1 && y_parts.len() != 1 {
-                    return Err("число серий по X и Y должно совпадать".into());
-                }
-                let count = x_parts.len().max(y_parts.len()).min(8);
+                let pairs = vector_trace_pairs(x, y, options)?;
                 let valid = |values: &[Value]| {
                     let first = values[0];
                     values
                         .iter()
                         .all(|v| v.imaginary == 0. && v.compatible(first) && v.number.abs() < 1e100)
                 };
-                let units = self.chart_vector_units(before, chart, options);
-                let scale = |axis: usize| units[axis].as_ref().map_or(1., |(scale, _)| *scale);
-                let mut curves = Vec::with_capacity(count);
-                for i in 0..count {
+                let units = self.chart_vector_units(before, &pairs, options);
+                let scale = |axis: usize| units[axis].as_ref().map_or(1., |(unit, _)| unit.number);
+                let mut curves = Vec::with_capacity(pairs.len());
+                for (i, (x_name, y_name)) in pairs.into_iter().enumerate() {
                     let y_axis = 1 + usize::from(options.trace_uses_y2(i, false));
                     let (x_scale, y_scale) = (scale(0), scale(y_axis));
-                    let x_name = x_parts[i.min(x_parts.len() - 1)];
-                    let y_name = y_parts[i.min(y_parts.len() - 1)];
                     let x_values = series_values(x_name)?;
                     let y_values = series_values(y_name)?;
                     if x_values.len() != y_values.len() || x_values.is_empty() {
@@ -4001,6 +4028,31 @@ mod tests {
 
     #[test]
     #[cfg(feature = "mcp")]
+    fn chart_vector_trace_pairs_follow_primary_then_secondary_axis() {
+        use crate::editing::{ChartOptions, SecondaryAxis};
+        let mut options = ChartOptions {
+            y2_enabled: true,
+            y2: Some(SecondaryAxis::default()),
+            ..Default::default()
+        };
+        options.appearance.traces[0].secondary_y = true;
+        assert_eq!(
+            vector_trace_pairs("a;b", "u;v;w", &options).unwrap(),
+            [("b", "u"), ("a", "v"), ("b", "w")]
+        );
+        assert_eq!(
+            vector_trace_pairs("a;b", "u", &options).unwrap(),
+            [("a", "u"), ("b", "u")]
+        );
+        options.y2_enabled = false;
+        assert_eq!(
+            vector_trace_pairs("a;b", "u;v;w", &options).unwrap(),
+            [("a", "u"), ("b", "v"), ("b", "w")]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "mcp")]
     fn worksheet_units_follow_arrays_statistics_integrals_and_graph_axes() {
         let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
                             xmlns:m="http://schemas.mathsoft.com/math30">
@@ -4035,6 +4087,24 @@ mod tests {
         assert_eq!(curve[0].1, [Some([100., 1000.]), Some([300., 2000.])]);
         let axes = sheet.chart_render_options(5, &options, &spec);
         assert_eq!((axes.x_label.as_str(), axes.y_label.as_str()), ("cm", "g"));
+
+        let mut secondary = crate::editing::ChartOptions {
+            y2_enabled: true,
+            y2: Some(crate::editing::SecondaryAxis {
+                show_markers: true,
+                marker_expressions: ["2*kg".into(), "2*m".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        secondary.appearance.traces[0].secondary_y = true;
+        let axes = sheet.chart_render_options(5, &secondary, &spec);
+        let axis = axes.y2.unwrap();
+        assert_eq!(axis.label, "g");
+        assert_eq!(axis.marker_values, [Some(2000.), None]);
+        secondary.y2.as_mut().unwrap().marker_expressions[1] = "2+1".into();
+        let axes = sheet.chart_render_options(5, &secondary, &spec);
+        assert_eq!(axes.y2.unwrap().marker_values, [Some(2000.), Some(3.)]);
 
         let xml = crate::editing::set_custom_base_unit(
             xml,
