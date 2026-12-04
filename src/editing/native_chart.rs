@@ -152,29 +152,29 @@ fn trace_format(bytes: &mut &[u8], next_index: usize, style: &mut ChartTraceStyl
     let [0x1b, line, r, g, b, flags, tail @ ..] = *bytes else {
         return None;
     };
-    // Bits 0 and 3 omit the marker and its width. An unknown layout ends
-    // the trace scan so that the next trace cannot inherit the wrong data.
-    if flags & !0x09 != 0x16 {
+    // Bits 0–3 omit the marker, trace type, line width and marker width.
+    // An unknown layout ends the scan before the next record can be misread.
+    if flags & 0xf0 != 0x10 {
         return None;
     }
     let mut tail = tail;
-    let marker = if flags & 1 == 0 {
-        let (&value, rest) = tail.split_first()?;
-        tail = rest;
-        match value {
-            1 => ChartMarker::Cross,
-            _ => ChartMarker::Auto,
+    let mut field = |mask, default| {
+        if flags & mask != 0 {
+            return Some(default);
         }
-    } else {
-        ChartMarker::None
-    };
-    let width = if flags & 8 == 0 {
         let (&value, rest) = tail.split_first()?;
         tail = rest;
-        value
-    } else {
-        1
+        Some(value)
     };
+    let marker = match field(1, 0)? {
+        0 => ChartMarker::None,
+        1 => ChartMarker::Cross,
+        5 => ChartMarker::Circle,
+        _ => ChartMarker::Auto,
+    };
+    let trace_type = field(2, 0)?;
+    let line_width = field(4, 0)?;
+    let width = field(8, 1)?;
     let [frequency, index, 1, rest @ ..] = tail else {
         return None;
     };
@@ -183,9 +183,13 @@ fn trace_format(bytes: &mut &[u8], next_index: usize, style: &mut ChartTraceStyl
     }
     *bytes = rest;
     style.color = Some([*r, *g, *b]);
-    if *line == 3 {
-        style.line = ChartLine::Dashed;
-    }
+    style.line = match (trace_type, line) {
+        (4, _) => ChartLine::Steps,
+        (6, _) => ChartLine::Stems,
+        (_, 3) => ChartLine::Dashed,
+        _ => ChartLine::Solid,
+    };
+    style.width = line_width.min(8);
     style.marker = marker;
     style.marker_every = u16::from(*frequency);
     if (1..=9).contains(&width) {

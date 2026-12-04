@@ -4946,6 +4946,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chart_imports_native_steps_and_marked_stems_on_separate_axes() {
+        let xml = include_str!("../fixtures/mathcad15-charts-2d/16-special-runs.xmcd");
+        let (specs, settings) = chart_models(xml).unwrap();
+        let options = &settings["3"];
+        assert_eq!(options.appearance.traces[0].line, ChartLine::Steps);
+        assert_eq!(options.appearance.traces[0].color, Some([255, 0, 0]));
+        assert!(!options.trace_uses_y2(0, false));
+        let stems = &options.appearance.traces[1];
+        assert_eq!(stems.line, ChartLine::Stems);
+        assert_eq!(stems.marker, ChartMarker::Circle);
+        assert_eq!(stems.color, Some([0, 0, 255]));
+        assert!(options.trace_uses_y2(1, false));
+        let copy = replace_chart_with_options(xml, "3", &specs["3"], options).unwrap();
+        assert_eq!(chart_options(&copy).unwrap()["3"], *options);
+    }
+
+    #[test]
     fn chart_imports_native_trace_options_without_losing_following_rows() {
         let fixtures = [
             (
