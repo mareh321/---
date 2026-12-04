@@ -146,6 +146,33 @@ enum Expression {
     Program(Vec<Expression>),
 }
 
+// Region dimensions for literal matrices inserted without the graphical editor.
+// The canvas uses roughly 18 points per numeric row at its normal zoom.
+fn matrix_region_size(expression: &Expression) -> Option<(usize, usize)> {
+    let Expression::Matrix(rows, cols, cells) = expression else {
+        return None;
+    };
+    fn cell_chars(cell: &Expression) -> usize {
+        match cell {
+            Expression::Real(text) | Expression::Id(text) => text.chars().count(),
+            Expression::Imaginary(text) => text.len() + 1,
+            Expression::Operation(_, args) if args.len() == 1 => cell_chars(&args[0]) + 1,
+            _ => 12,
+        }
+    }
+
+    let mut widths = vec![12; *cols];
+    for cells in cells.chunks(*cols) {
+        for (width, cell) in widths.iter_mut().zip(cells) {
+            *width = (*width).max(cell_chars(cell) * 8);
+        }
+    }
+    Some((
+        180 + widths.iter().sum::<usize>() + 10 * cols,
+        12 + 19 * rows,
+    ))
+}
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     index: usize,
@@ -604,6 +631,16 @@ impl FormulaSource {
     }
 
     pub fn replacement(&self, xml: &str, source: &str) -> Calc<String> {
+        self.replacement_with_matrix_size(xml, source)
+            .map(|(xml, _)| xml)
+    }
+
+    /// Also returns the minimum worksheet size for a top-level matrix literal.
+    pub fn replacement_with_matrix_size(
+        &self,
+        xml: &str,
+        source: &str,
+    ) -> Calc<(String, Option<(usize, usize)>)> {
         if self.native_symbolic_commands {
             return Err("правка импортированных символьных команд пока не поддерживается".into());
         }
@@ -619,9 +656,12 @@ impl FormulaSource {
             .unit_override
             .as_ref()
             .map_or("", |range| &xml[range.clone()]);
-        let (name, body) = if matches!(parser.current(), Token::Assign | Token::GlobalAssign) {
+        let (name, body, size) = if matches!(parser.current(), Token::Assign | Token::GlobalAssign)
+        {
             let is_global = parser.take() == Token::GlobalAssign;
-            let rhs = parser.expr(0, 0)?.xml()?;
+            let rhs = parser.expr(0, 0)?;
+            let size = matrix_region_size(&rhs);
+            let rhs = rhs.xml()?;
             let show_value = parser.current() == Token::Mark('=') || self.eval_in_definition;
             if parser.current() == Token::Mark('=') {
                 parser.take();
@@ -634,20 +674,24 @@ impl FormulaSource {
             (
                 if is_global { "globalDefine" } else { "define" },
                 left.target()? + &body,
+                size,
             )
         } else if parser.current() == Token::SymEval {
             parser.take();
-            ("symEval", left.xml()?)
+            ("symEval", left.xml()?, matrix_region_size(&left))
         } else {
             if parser.current() == Token::Mark('=') {
                 parser.take();
             }
-            ("eval", left.xml()? + unit)
+            ("eval", left.xml()? + unit, matrix_region_size(&left))
         };
         parser.expect(Token::End)?;
-        Ok(format!(
-            "<ml:{name} xmlns:ml=\"{ML}\"{}>{body}</ml:{name}>",
-            self.namespaces
+        Ok((
+            format!(
+                "<ml:{name} xmlns:ml=\"{ML}\"{}>{body}</ml:{name}>",
+                self.namespaces
+            ),
+            size,
         ))
     }
 }
@@ -3074,8 +3118,14 @@ pub fn insert_region(
     let mut extras = Vec::new();
     let (content, width, height) = match region {
         NewRegion::Formula(text) => {
-            let statement = FormulaSource::default().replacement(xml, text)?;
-            (format!("<math>{statement}</math>"), 350, 34)
+            let (statement, size) =
+                FormulaSource::default().replacement_with_matrix_size(xml, text)?;
+            let (width, height) = size.unwrap_or_default();
+            (
+                format!("<math>{statement}</math>"),
+                width.max(350),
+                height.max(34),
+            )
         }
         NewRegion::Text(text) => {
             if text.trim().is_empty() || text.len() > 24_000 {
@@ -4947,6 +4997,8 @@ mod tests {
         let (specs, settings) = chart_models(xml).unwrap();
         let spec = &specs["3"];
         let options = &settings["3"];
+        assert_eq!(options.appearance.traces[0].color, Some([255, 0, 0]));
+        assert_eq!(options.appearance.traces[1].color, Some([0, 0, 255]));
         let mut sheet = crate::sheet::Sheet::import(xml).unwrap();
         sheet.full();
         let index = sheet
@@ -5115,15 +5167,13 @@ mod tests {
         original.full();
         let mut pasted = crate::sheet::Sheet::import(&destination).unwrap();
         pasted.full();
-        assert_eq!(original.display(0).unwrap(), pasted.display(0).unwrap());
+        let value = original.export_csv(0, ';', Some(15)).unwrap();
+        assert_eq!(value, pasted.export_csv(0, ';', Some(15)).unwrap());
         let copied_again = copy_regions(&destination, &["1".into()]).unwrap();
         let (destination, _) = paste_regions(blank, &copied_again, 36., 36.).unwrap();
         let mut pasted_again = crate::sheet::Sheet::import(&destination).unwrap();
         pasted_again.full();
-        assert_eq!(
-            original.display(0).unwrap(),
-            pasted_again.display(0).unwrap()
-        );
+        assert_eq!(value, pasted_again.export_csv(0, ';', Some(15)).unwrap());
     }
 
     #[test]

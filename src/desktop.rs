@@ -1066,8 +1066,15 @@ impl Worksheet {
         if edit.source.as_deref() == Some(source.trim()) && !self.sheet.edited(index) {
             return Ok(());
         }
-        let edited = edit.replacement(&self.xml, source)?;
+        let (edited, matrix_size) = edit.replacement_with_matrix_size(&self.xml, source)?;
         let xml = editing::patch(&self.xml, vec![(edit.statement.clone(), edited)])?;
+        let size = match (size, matrix_size) {
+            (Some(measured), Some((width, height))) => {
+                Some(measured.max(vec2(width as f32, height as f32)))
+            }
+            (None, Some((width, height))) => Some(vec2(width as f32, height as f32)),
+            (measured, None) => measured,
+        };
         let xml = match size {
             Some(size) => editing::grow_formula_region(
                 &xml,
@@ -1480,7 +1487,11 @@ struct TableEditor {
 
 impl TableEditor {
     fn from_csv(name: String, table: data_io::CsvTable, replace_region: Option<usize>) -> Self {
-        let cells = table.values.into_iter().map(display_number).collect();
+        let cells = table
+            .values
+            .into_iter()
+            .map(|value| value.to_string())
+            .collect();
         Self {
             name,
             headers: table.headers,
@@ -12547,6 +12558,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(doc.sheet.display(med).unwrap(), "10");
+    }
+
+    #[test]
+    fn table_editor_keeps_cell_precision_and_geometry_after_reopen() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let values = vec![
+            1.2345678901234567,
+            9.87654321098765e-19,
+            3.,
+            4.,
+            5.,
+            6.,
+            7.,
+            8.,
+            9.,
+            10.,
+            11.,
+            12.,
+        ];
+        let table = data_io::CsvTable {
+            headers: Vec::new(),
+            rows: 6,
+            cols: 2,
+            values: values.clone(),
+        };
+        let editor = TableEditor::from_csv("Data".into(), table, None);
+        app.commit_table(&editor).unwrap();
+        app.commit_table(&TableEditor::empty("Data2", 6, 2))
+            .unwrap();
+        let copy = app.document.export().unwrap();
+        let reopened = Worksheet::load(&copy, "Копия".into(), None).unwrap();
+        assert_eq!(reopened.sheet.region_real_matrix(0), Some((6, 2, values)));
+        let first = &reopened.sheet.regions[0].visual;
+        let next = &reopened.sheet.regions[1].visual;
+        assert!(first.height >= 115.);
+        assert!(next.top >= first.top + first.height);
+        assert!(copy.contains("<ml:matrix rows=\"6\" cols=\"2\">"));
+
+        app.open_table_for_region(1);
+        let mut edit = app.table_editor.take().unwrap();
+        edit.resize(9, 2);
+        edit.cells[17] = "2.345678901234567".into();
+        app.commit_table(&edit).unwrap();
+        let changed = app.document.export().unwrap();
+        let reopened = Worksheet::load(&changed, "Копия".into(), None).unwrap();
+        let (rows, cols, values) = reopened.sheet.region_real_matrix(1).unwrap();
+        assert_eq!((rows, cols, values[17]), (9, 2, 2.345678901234567));
+        assert!(reopened.sheet.regions[1].visual.height > next.height);
     }
 
     #[test]

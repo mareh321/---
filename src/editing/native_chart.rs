@@ -231,6 +231,24 @@ pub(super) fn decode(decoded: &[u8]) -> Option<(ChartSpec, ChartOptions)> {
     for trace in &mut options.appearance.traces[primary_count..y_names.len()] {
         trace.secondary_y = true;
     }
+    // This trace table stores RGB before the trailer with the one-based index.
+    // Other record layouts can still import the axis settings.
+    if let Some(colors) = formatting.get(trace + 8 + 19..) {
+        for (index, (style, record)) in options
+            .appearance
+            .traces
+            .iter_mut()
+            .zip(colors.chunks_exact(9))
+            .take(y_names.len())
+            .enumerate()
+        {
+            if let [0x1b, _, r, g, b, 0x1f, _, stored_index, _] = record {
+                if usize::from(*stored_index) == index + 1 {
+                    style.color = Some([*r, *g, *b]);
+                }
+            }
+        }
+    }
     let spec = ChartSpec::Vectors {
         x: x_names.join("; "),
         y: y_names.join("; "),
