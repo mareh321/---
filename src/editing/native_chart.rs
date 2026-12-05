@@ -169,7 +169,7 @@ fn trace_format(bytes: &mut &[u8], next_index: usize, style: &mut ChartTraceStyl
     let marker = match field(1, 0)? {
         0 => ChartMarker::None,
         1 => ChartMarker::Cross,
-        5 => ChartMarker::Circle,
+        5 => ChartMarker::CircleOutline,
         _ => ChartMarker::Auto,
     };
     let trace_type = field(2, 0)?;

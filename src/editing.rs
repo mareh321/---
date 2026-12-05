@@ -1023,6 +1023,7 @@ pub enum ChartMarker {
     Auto,
     None,
     Circle,
+    CircleOutline,
     Square,
     Diamond,
     Triangle,
@@ -1030,10 +1031,11 @@ pub enum ChartMarker {
 }
 
 impl ChartMarker {
-    pub const ALL: [(Self, &'static str); 7] = [
+    pub const ALL: [(Self, &'static str); 8] = [
         (Self::Auto, "Авто"),
         (Self::None, "Без символа"),
         (Self::Circle, "Круг"),
+        (Self::CircleOutline, "Окружность"),
         (Self::Square, "Квадрат"),
         (Self::Diamond, "Ромб"),
         (Self::Triangle, "Треугольник"),
@@ -1045,6 +1047,7 @@ impl ChartMarker {
             Self::Auto => "auto",
             Self::None => "none",
             Self::Circle => "circle",
+            Self::CircleOutline => "circle-outline",
             Self::Square => "square",
             Self::Diamond => "diamond",
             Self::Triangle => "triangle",
@@ -4955,7 +4958,7 @@ mod tests {
         assert!(!options.trace_uses_y2(0, false));
         let stems = &options.appearance.traces[1];
         assert_eq!(stems.line, ChartLine::Stems);
-        assert_eq!(stems.marker, ChartMarker::Circle);
+        assert_eq!(stems.marker, ChartMarker::CircleOutline);
         assert_eq!(stems.color, Some([0, 0, 255]));
         assert!(options.trace_uses_y2(1, false));
         let copy = replace_chart_with_options(xml, "3", &specs["3"], options).unwrap();

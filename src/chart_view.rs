@@ -961,6 +961,9 @@ fn paint_marker(
         ChartMarker::Circle => {
             painter.circle_filled(center, r, color);
         }
+        ChartMarker::CircleOutline => {
+            painter.circle_stroke(center, r, Stroke::new(1.5_f32, color));
+        }
         ChartMarker::Square => {
             painter.rect_filled(Rect::from_min_max(upper_left, lower_right), 0., color);
         }
@@ -1623,6 +1626,7 @@ mod tests {
             };
             options.appearance.traces[0] = ChartTraceStyle {
                 line,
+                marker: ChartMarker::CircleOutline,
                 color: Some([15, 25, 30]),
                 ..Default::default()
             };
@@ -1643,6 +1647,18 @@ mod tests {
                 );
                 origin = plot.transform.and_then(|t| t.project([0., 0.], false));
             });
+            let markers: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Circle(circle) if circle.stroke.color == color => Some(circle),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(markers.len(), 4);
+            assert!(markers
+                .iter()
+                .all(|circle| circle.fill == Color32::TRANSPARENT));
             if is_polar {
                 let stems: Vec<_> = output
                     .shapes

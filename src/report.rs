@@ -234,6 +234,12 @@ fn write_chart_marker(
                 r#"<circle cx="{x:.1}" cy="{y:.1}" r="{radius:.1}" fill="{color}"/>"#
             );
         }
+        ChartMarker::CircleOutline => {
+            let _ = write!(
+                svg,
+                r#"<circle cx="{x:.1}" cy="{y:.1}" r="{radius:.1}" fill="none" stroke="{color}" stroke-width="1.5"/>"#
+            );
+        }
         ChartMarker::Square => {
             let size = radius * 2.;
             let _ = write!(
@@ -1801,6 +1807,8 @@ fn chart_steps_keep_gaps_and_stems_start_on_their_own_axis() {
     };
     options.appearance.traces[0].line = ChartLine::Steps;
     options.appearance.traces[1].line = ChartLine::Stems;
+    options.appearance.traces[0].marker = ChartMarker::Circle;
+    options.appearance.traces[1].marker = ChartMarker::CircleOutline;
     options.appearance.traces[0].color = Some([255, 0, 0]);
     options.appearance.traces[1].color = Some([0, 0, 255]);
     let spec = ChartSpec::Vectors {
@@ -1860,4 +1868,24 @@ fn chart_steps_keep_gaps_and_stems_start_on_their_own_axis() {
     assert!(stems
         .iter()
         .all(|n| n.attribute("x1") == n.attribute("x2") && n.attribute("y1") == Some("268.0")));
+    let circles: Vec<_> = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("circle"))
+        .collect();
+    assert_eq!(
+        circles
+            .iter()
+            .filter(|n| n.attribute("fill") == Some("#ff0000"))
+            .count(),
+        4
+    );
+    assert_eq!(
+        circles
+            .iter()
+            .filter(
+                |n| n.attribute("fill") == Some("none") && n.attribute("stroke") == Some("#0000ff")
+            )
+            .count(),
+        2
+    );
 }
