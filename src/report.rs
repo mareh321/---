@@ -533,6 +533,10 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
     }
     let default_style = ChartTraceStyle::default();
     let clip_traces = secondary.is_some()
+        || options
+            .error_margins
+            .iter()
+            .any(|margins| !margins.is_empty())
         || format.traces.iter().take(curves.len()).any(|style| {
             matches!(
                 style.line,
@@ -634,6 +638,31 @@ fn render_chart_svg(chart: &ChartReport<'_>) -> String {
         let mut run = Vec::new();
         let mut point_index = 0;
         let stride = style.marker_stride(pts.iter().flatten().count() / 60);
+        for (index, pt) in pts.iter().enumerate() {
+            let Some([x, y]) = *pt else { continue };
+            let Some([lo, hi]) = options.y_error_bounds(s_idx, index, y) else {
+                continue;
+            };
+            if project([x, y], uses_y2).is_none() {
+                continue;
+            }
+            if let Some((x_pos, top)) = project([x, hi], uses_y2) {
+                let base = project([x, lo], uses_y2).map(|p| p.1);
+                let _ = write!(
+                    svg,
+                    "<path class=\"chart-error-bar\" d=\"M{x_pos:.1},{top:.1} V{:.1}",
+                    base.unwrap_or(bottom)
+                );
+                for end in [Some(top), base].into_iter().flatten() {
+                    let _ = write!(svg, " M{:.1},{end:.1} h6", x_pos - 3.);
+                }
+                let _ = write!(
+                    svg,
+                    "\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{}\"/>",
+                    style.line_width(1.7)
+                );
+            }
+        }
         for pt in pts.iter().copied().chain(std::iter::once(None)) {
             if let Some(val) = pt.and_then(|point| project(point, uses_y2)) {
                 run.push(val);
@@ -1914,6 +1943,44 @@ fn chart_steps_keep_gaps_and_stems_start_on_their_own_axis() {
             .count(),
         2
     );
+}
+
+#[test]
+fn chart_error_bars_use_original_indices_and_clip_nonpositive_log_end() {
+    use crate::editing::SecondaryAxis;
+    let mut options = ChartOptions {
+        show_legend: false,
+        y2_enabled: true,
+        y2: Some(SecondaryAxis {
+            logarithmic: true,
+            min: Some(1.),
+            max: Some(100.),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    options.appearance.traces[0].secondary_y = true;
+    options.error_margins[0] = vec![3., 40., 1., 0.];
+    let curves = Ok(vec![(
+        "a".into(),
+        vec![Some([0., 2.]), None, Some([2., 10.]), Some([3., 20.])],
+    )]);
+    let svg = render_chart_svg(&ChartReport {
+        curves: &curves,
+        options: &options,
+        is_polar: false,
+        title: "",
+    });
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let paths: Vec<_> = xml
+        .descendants()
+        .filter(|node| node.attribute("class") == Some("chart-error-bar"))
+        .map(|node| node.attribute("d").unwrap())
+        .collect();
+    assert_eq!(paths.len(), 2);
+    assert!(paths[0].contains("V268.0"));
+    assert_eq!(paths[0].matches(" h6").count(), 1);
+    assert_eq!(paths[1].matches(" h6").count(), 2);
 }
 
 #[test]

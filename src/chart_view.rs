@@ -512,6 +512,7 @@ impl Draft {
             }
             ChartTab::Traces => {
                 let is_polar = self.mode == DraftMode::Polar;
+                let show_errors = self.mode == DraftMode::Vectors;
                 let show_y2 = self.show_y2 && !is_polar;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.show_legend, "Показывать легенду");
@@ -617,10 +618,19 @@ impl Draft {
                                 {
                                     ui.strong(heading);
                                 }
+                                if show_errors {
+                                    ui.strong("Погрешность Y");
+                                }
                                 ui.end_row();
                                 for (i, trace) in self.appearance.traces.iter_mut().enumerate() {
                                     ui.label((i + 1).to_string());
                                     marker_fields(ui, i, trace);
+                                    if show_errors {
+                                        ui.add(egui::TextEdit::singleline(&mut trace.y_error)
+                                            .desired_width(112.)
+                                            .hint_text("Переменная"))
+                                            .on_hover_text("Имя скаляра или вектора выше графика. Погрешность откладывается в обе стороны по оси ряда.");
+                                    }
                                     ui.end_row();
                                 }
                             });
@@ -672,7 +682,15 @@ impl Draft {
             }
             ChartTab::Defaults => {
                 if ui.button("Использовать умолчания").clicked() {
+                    let errors = self
+                        .appearance
+                        .traces
+                        .each_mut()
+                        .map(|trace| std::mem::take(&mut trace.y_error));
                     self.set_format(defaults.unwrap_or(&ChartOptions::default()));
+                    for (trace, error) in self.appearance.traces.iter_mut().zip(errors) {
+                        trace.y_error = error;
+                    }
                 }
                 if editing {
                     ui.checkbox(
@@ -873,6 +891,7 @@ impl Draft {
             y2_enabled: self.show_y2 && y2.is_some(),
             y2,
             appearance: self.appearance.clone(),
+            error_margins: Default::default(),
         })
     }
 }
@@ -1396,9 +1415,28 @@ pub fn draw(
         let polar_origin = is_polar
             .then(|| transform.project([0., 0.], false))
             .flatten();
-        for point in points.iter().copied().chain(std::iter::once(None)) {
+        for (index, point) in points
+            .iter()
+            .copied()
+            .chain(std::iter::once(None))
+            .enumerate()
+        {
             if let Some(values) = point {
                 if let Some(pixel) = transform.project(values, secondary) {
+                    let [x, y] = values;
+                    if let Some([lo, hi]) = options.y_error_bounds(series, index, y) {
+                        if let Some(top) = transform.project([x, hi], secondary) {
+                            let base = transform.project([x, lo], secondary);
+                            canvas.line_segment(
+                                [top, base.unwrap_or(Pos2::new(top.x, grid.bottom()))],
+                                stroke,
+                            );
+                            for end in [Some(top), base].into_iter().flatten() {
+                                canvas
+                                    .line_segment([end - vec2(3., 0.), end + vec2(3., 0.)], stroke);
+                            }
+                        }
+                    }
                     let point_marker = marker.filter(|_| drawn_pts % marker_step == 0);
                     if let Some(mouse) = snap.filter(|_| {
                         grid.contains(pixel)

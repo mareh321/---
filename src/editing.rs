@@ -1119,6 +1119,8 @@ pub struct ChartTraceStyle {
     /// One marker per this many valid points. Zero uses automatic spacing.
     pub marker_every: u16,
     pub secondary_y: bool,
+    /// Worksheet variable containing the symmetric vertical uncertainty.
+    pub y_error: String,
 }
 
 impl ChartTraceStyle {
@@ -1422,6 +1424,12 @@ impl ChartAppearance {
             if trace.secondary_y {
                 out.push_str(&format!(" trace-{i}-y2=\"true\""));
             }
+            if !trace.y_error.trim().is_empty() {
+                out.push_str(&format!(
+                    " trace-{i}-y-error=\"{}\"",
+                    escape(trace.y_error.trim())
+                ));
+            }
             let line = match trace.line {
                 ChartLine::Solid => continue,
                 ChartLine::Dashed => "dashed",
@@ -1501,6 +1509,7 @@ impl ChartAppearance {
                 .unwrap_or(0)
                 .min(1000);
             trace.secondary_y = attr("y2") == Some("true");
+            trace.y_error = attr("y-error").unwrap_or_default().into();
             trace.line = match attr("line") {
                 Some("dashed") => ChartLine::Dashed,
                 Some("points") => ChartLine::Points,
@@ -1591,6 +1600,8 @@ pub struct ChartOptions {
     /// Retained when the right-hand axis is hidden.
     pub y2: Option<SecondaryAxis>,
     pub appearance: ChartAppearance,
+    /// Resolved half-widths in display units. They are never stored in XMCD.
+    pub error_margins: [Vec<f64>; 4],
 }
 
 impl Default for ChartOptions {
@@ -1613,11 +1624,17 @@ impl Default for ChartOptions {
             polar_clockwise: false,
             y2: None,
             appearance: ChartAppearance::default(),
+            error_margins: Default::default(),
         }
     }
 }
 
 impl ChartOptions {
+    pub fn y_error_bounds(&self, series: usize, index: usize, y: f64) -> Option<[f64; 2]> {
+        let margin = *self.error_margins.get(series)?.get(index)?;
+        (margin > 0.).then_some([y - margin, y + margin])
+    }
+
     pub fn polar_coordinates(&self, x: f64, y: f64) -> (f64, f64) {
         let angle = if self.polar_clockwise { -y } else { y }.atan2(x);
         let angle = if self.polar_degrees {
@@ -1703,12 +1720,19 @@ impl ChartOptions {
                     matches!(style.line, ChartLine::Stems | ChartLine::Columns)
                 });
             let mut has_samples = false;
-            for &[x, y] in points.iter().flatten() {
-                if let (Some(x), Some(y)) = (map(x, log[0]), map(y, log[y_axis])) {
+            for (index, point) in points.iter().enumerate() {
+                let Some([x, center]) = *point else { continue };
+                if let (Some(x), Some(y)) = (map(x, log[0]), map(center, log[y_axis])) {
                     has_samples = true;
                     for (axis, value) in [(0, x), (y_axis, y)] {
                         bounds[axis][0] = bounds[axis][0].min(value);
                         bounds[axis][1] = bounds[axis][1].max(value);
+                    }
+                    if let Some(ends) = self.y_error_bounds(series, index, center) {
+                        for end in ends.into_iter().filter_map(|v| map(v, log[y_axis])) {
+                            bounds[y_axis][0] = bounds[y_axis][0].min(end);
+                            bounds[y_axis][1] = bounds[y_axis][1].max(end);
+                        }
                     }
                 }
             }
@@ -1941,6 +1965,7 @@ impl ChartOptions {
                 label: node.attribute("y2-label").unwrap_or_default().into(),
             }),
             appearance: ChartAppearance::from_node(node),
+            error_margins: Default::default(),
         }
     }
 }
@@ -2429,9 +2454,13 @@ pub fn chart_defaults(xml: &str) -> Calc<Option<ChartOptions>> {
 pub fn set_chart_defaults(xml: &str, options: &ChartOptions) -> Calc<String> {
     let doc = document(xml)?;
     let root = doc.root_element();
+    let mut defaults = options.clone();
+    for trace in &mut defaults.appearance.traces {
+        trace.y_error.clear();
+    }
     let data = format!(
         "<ls:chartDefaults xmlns:ls=\"{LIST_NS}\"{}/>",
-        options.xml_attrs()
+        defaults.xml_attrs()
     );
     if let Some(point) = elements(root).find(|&n| named(n, WS, "pointReleaseData")) {
         let update = elements(point)

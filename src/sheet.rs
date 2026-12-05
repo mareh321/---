@@ -2185,6 +2185,32 @@ impl Sheet {
         chart: &crate::editing::ChartSpec,
         options: &crate::editing::ChartOptions,
     ) -> Calc<Vec<(String, Vec<Option<[f64; 2]>>)>> {
+        self.compute_chart_curves(before, chart, options, &mut Default::default())
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn chart_data(
+        &self,
+        before: usize,
+        chart: &crate::editing::ChartSpec,
+        options: &crate::editing::ChartOptions,
+    ) -> (
+        Calc<Vec<(String, Vec<Option<[f64; 2]>>)>>,
+        crate::editing::ChartOptions,
+    ) {
+        let mut display = self.chart_render_options(before, options, chart);
+        let curves = self.compute_chart_curves(before, chart, options, &mut display.error_margins);
+        (curves, display)
+    }
+
+    #[cfg(feature = "mcp")]
+    fn compute_chart_curves(
+        &self,
+        before: usize,
+        chart: &crate::editing::ChartSpec,
+        options: &crate::editing::ChartOptions,
+        error_margins: &mut [Vec<f64>; 4],
+    ) -> Calc<Vec<(String, Vec<Option<[f64; 2]>>)>> {
         use crate::editing::{ChartSpec, FormulaSource};
         if self
             .regions
@@ -2194,19 +2220,21 @@ impl Sheet {
             return Err(DISABLED_PLOT.into());
         }
         let names = self.chart_names(before)?;
-        let series_values = |name: &str| -> Calc<Vec<Value>> {
+        let series_datum = |name: &str| -> Calc<Datum> {
             let trimmed = name.trim();
             let index = names
                 .get(trimmed)
                 .ok_or_else(|| format!("Определите {trimmed} выше графика"))?;
-            let datum = index.read(
+            index.read(
                 self.cache[index.index()]
                     .as_ref()
                     .ok_or("нет значения для графика")?
                     .as_ref()
                     .map_err(Clone::clone)?,
-            )?;
-            match datum {
+            )
+        };
+        let series_values = |name: &str| -> Calc<Vec<Value>> {
+            match series_datum(name)? {
                 Datum::Scalar(value) => Ok(vec![value]),
                 other => other.vector_values(),
             }
@@ -2233,6 +2261,28 @@ impl Sheet {
                     }
                     if !valid(&x_values) || !valid(&y_values) {
                         return Err("ось требует действительных значений одной размерности".into());
+                    }
+                    if let Some(style) = options.appearance.traces.get(i) {
+                        let error = style.y_error.trim();
+                        if !error.is_empty() {
+                            let values = match series_datum(error)? {
+                                Datum::Scalar(value) => vec![value; y_values.len()],
+                                datum => datum.vector_values()?,
+                            };
+                            if values.len() != y_values.len() {
+                                return Err(format!(
+                                    "Длина {error} должна совпадать с длиной {y_name}"
+                                ));
+                            }
+                            let margins = values.into_iter().map(|value| {
+                                let scaled = value.number / y_scale;
+                                (value.compatible(y_values[0]) && value.imaginary == 0.
+                                    && scaled.is_finite() && scaled >= 0. && scaled < 1e100)
+                                    .then_some(scaled)
+                                    .ok_or_else(|| format!("{error} требует неотрицательных действительных значений в размерности {y_name}"))
+                            }).collect::<Calc<Vec<_>>>()?;
+                            error_margins[i] = margins;
+                        }
                     }
                     let points = x_values
                         .into_iter()
@@ -4105,6 +4155,20 @@ mod tests {
         secondary.y2.as_mut().unwrap().marker_expressions[1] = "2+1".into();
         let axes = sheet.chart_render_options(5, &secondary, &spec);
         assert_eq!(axes.y2.unwrap().marker_values, [Some(2000.), Some(3.)]);
+        secondary.appearance.traces[0].y_error = "y".into();
+        let (curve, display) = sheet.chart_data(5, &spec, &secondary);
+        assert_eq!(display.error_margins[0], [1000., 2000.]);
+        let curve = curve.unwrap();
+        let [_, _, y2] = display
+            .mapped_bounds([(0, curve[0].1.as_slice())], false)
+            .unwrap();
+        assert!(y2[0] < 0. && y2[1] > 4000.);
+        secondary.appearance.traces[0].y_error = "x".into();
+        assert!(sheet
+            .chart_data(5, &spec, &secondary)
+            .0
+            .unwrap_err()
+            .contains("размерности y"));
 
         let xml = crate::editing::set_custom_base_unit(
             xml,

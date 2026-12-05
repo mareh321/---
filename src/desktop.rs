@@ -702,15 +702,16 @@ impl Worksheet {
                 }
                 let spec = specs.get(&region.source_id)?.clone();
                 let options = opts.get(&region.source_id).cloned().unwrap_or_default();
-                let curves = if automatic_recalculation || region.visual.plot_calculation_disabled {
-                    sheet.chart_curves_with_options(index, &spec, &options)
-                } else {
-                    Err(CALCULATION_PENDING.into())
-                };
+                let (curves, render_options) =
+                    if automatic_recalculation || region.visual.plot_calculation_disabled {
+                        sheet.chart_data(index, &spec, &options)
+                    } else {
+                        (Err(CALCULATION_PENDING.into()), options.clone())
+                    };
                 Some((
                     index,
                     PlotRegion {
-                        render_options: sheet.chart_render_options(index, &options, &spec),
+                        render_options,
                         spec,
                         options,
                         curves,
@@ -850,11 +851,9 @@ impl Worksheet {
                 self.plots_pending = true;
                 Err(CALCULATION_PENDING.into())
             } else {
-                graph.render_options =
-                    self.sheet
-                        .chart_render_options(index, &graph.options, &graph.spec);
-                self.sheet
-                    .chart_curves_with_options(index, &graph.spec, &graph.options)
+                let (curves, options) = self.sheet.chart_data(index, &graph.spec, &graph.options);
+                graph.render_options = options;
+                curves
             };
         }
         for (&index, graph) in &mut self.plots3d {
