@@ -73,6 +73,7 @@ impl NameRef {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Datum {
     Scalar(Value),
+    Text(Arc<str>),
     Matrix(Arc<Matrix>),
     NestedMatrix(Arc<NestedMatrix>),
     Range(Span),
@@ -104,9 +105,9 @@ impl Datum {
         let mut depth = 1;
         for item in &items {
             match item {
-                Self::Scalar(_) | Self::Matrix(_) => {}
+                Self::Scalar(_) | Self::Text(_) | Self::Matrix(_) => {}
                 Self::NestedMatrix(array) => depth = depth.max(array.depth + 1),
-                _ => return Err("ячейка массива должна содержать число или массив".into()),
+                _ => return Err("ячейка массива должна содержать число, строку или массив".into()),
             }
         }
         if depth > 16 {
@@ -164,6 +165,7 @@ impl Datum {
     pub(crate) fn format_result(&self, display: NumberDisplay) -> String {
         match self {
             Self::Scalar(value) => value.format_result(display),
+            Self::Text(text) => crate::data_io::quote_formula_text(text),
             Self::Function(function) => format!("функция ({})", function.params.join(", ")),
             Self::Symbolic(sym) => sym.to_string(),
             Self::Range(span) => format!(
@@ -214,6 +216,9 @@ impl Datum {
             Self::Matrix(matrix) if matrix.rows == 1 || matrix.cols == 1 => {
                 matrix.values.first().copied()
             }
+            Self::NestedMatrix(matrix) if matrix.rows == 1 || matrix.cols == 1 => {
+                matrix.items.iter().find_map(|cell| cell.scalar().ok())
+            }
             Self::Range(range) => Value::scalar(range.start).ok(),
             _ => None,
         }
@@ -229,10 +234,67 @@ impl Datum {
         }
     }
 
+    #[cfg(feature = "mcp")]
+    pub(crate) fn chart_vector_values(&self) -> Calc<Vec<Option<Value>>> {
+        match self {
+            Self::Scalar(value) => Ok(vec![Some(*value)]),
+            Self::NestedMatrix(matrix) if matrix.rows == 1 || matrix.cols == 1 => matrix
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, cell)| match cell {
+                    Self::Text(text) if text.is_empty() => Ok(None),
+                    Self::Scalar(value) => Ok(Some(*value)),
+                    _ => Err(format!(
+                        "Точка {} графика должна содержать число или пустую ячейку",
+                        index + 1
+                    )),
+                })
+                .collect(),
+            _ => self
+                .vector_values()
+                .map(|values| values.into_iter().map(Some).collect()),
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) fn matrix_columns(&self) -> Option<usize> {
+        match self {
+            Self::Matrix(matrix) => Some(matrix.cols),
+            Self::NestedMatrix(matrix) => Some(matrix.cols),
+            _ => None,
+        }
+    }
+
     pub fn to_csv(&self, delimiter: char, digits: usize) -> Calc<String> {
         match self {
             Self::Function(_) => Err("функцию нельзя выгрузить в CSV".into()),
             Self::Symbolic(sym) => Ok(format!("{sym}\n")),
+            Self::Text(text) => {
+                let mut out = String::new();
+                crate::data_io::push_csv_text(&mut out, text);
+                out.push('\n');
+                Ok(out)
+            }
+            Self::NestedMatrix(matrix) => {
+                let mut out = String::new();
+                for row in matrix.items.chunks_exact(matrix.cols) {
+                    for (col, cell) in row.iter().enumerate() {
+                        if col != 0 {
+                            out.push(delimiter);
+                        }
+                        match cell {
+                            Self::Text(text) => crate::data_io::push_csv_text(&mut out, text),
+                            Self::Scalar(value) => out.push_str(&value.format_precision(digits)),
+                            _ => {
+                                return Err("CSV не поддерживает вложенные массивы в ячейках".into())
+                            }
+                        }
+                    }
+                    out.push('\n');
+                }
+                Ok(out)
+            }
             _ => self.to_delimited(delimiter, |value| Ok(value.format_precision(digits))),
         }
     }
@@ -299,6 +361,35 @@ impl Datum {
             .map(|v| (v.dimensionless() && v.imaginary == 0.).then_some(v.number))
             .collect();
         Some((matrix.rows, matrix.cols, nums?))
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) fn as_table(&self) -> Option<(usize, usize, bool, Vec<crate::data_io::TableCell>)> {
+        use crate::data_io::TableCell;
+        if let Self::NestedMatrix(matrix) = self {
+            if matrix.rows > 64 || matrix.cols > 32 {
+                return None;
+            }
+            let cells = matrix
+                .items
+                .iter()
+                .map(|cell| match cell {
+                    Self::Scalar(value) if value.dimensionless() && value.imaginary == 0. => {
+                        Some(TableCell::Number(value.number))
+                    }
+                    Self::Text(text) => Some(TableCell::Text(text.to_string())),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            return Some((matrix.rows, matrix.cols, true, cells));
+        }
+        let (rows, cols, values) = self.as_real_matrix()?;
+        Some((
+            rows,
+            cols,
+            false,
+            values.into_iter().map(TableCell::Number).collect(),
+        ))
     }
 
     #[cfg(feature = "mcp")]
@@ -646,6 +737,7 @@ impl fmt::Display for Datum {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Scalar(value) => write!(f, "{value}"),
+            Self::Text(text) => f.write_str(&crate::data_io::quote_formula_text(text)),
             Self::Function(function) => write!(f, "функция ({})", function.params.join(", ")),
             Self::Symbolic(sym) => write!(f, "{sym}"),
             Self::Range(span) => write!(
@@ -789,6 +881,7 @@ impl Stmt {
 
 #[derive(Debug, PartialEq)]
 pub enum Expr {
+    Text(Arc<str>),
     Literal(Value),
     Ref(usize),
     Projected(usize, usize),
@@ -1083,7 +1176,7 @@ impl Expr {
             return;
         }
         match self {
-            Self::Literal(_) | Self::Param(_) | Self::Local(_) => {}
+            Self::Literal(_) | Self::Text(_) | Self::Param(_) | Self::Local(_) => {}
             Self::Ref(idx) | Self::SolverError(idx) => *idx += offset,
             Self::Builtin(_, args) | Self::Matrix(_, _, args) | Self::Range(args) => {
                 for arg in args {
@@ -1222,6 +1315,7 @@ impl Expr {
         ctx.spend(1)?;
         match self {
             Self::Literal(value) => Ok((*value).into()),
+            Self::Text(text) => Ok(Datum::Text(text.clone())),
             Self::Ref(index) => ctx.get(*index),
             Self::Projected(index, slot) => {
                 NameRef::Projected(*index, *slot).read(ctx.entry(*index)?)
@@ -2460,7 +2554,7 @@ fn eval_block(stmts: &[Stmt], locals: &mut Vec<(String, Datum)>, ctx: &Context<'
                     Datum::Matrix(m) => m.values.iter().copied().map(Datum::from).collect(),
                     Datum::NestedMatrix(m) => m.items.clone(),
                     Datum::Scalar(v) => vec![v.into()],
-                    Datum::Function(_) | Datum::Symbolic(_) => {
+                    Datum::Function(_) | Datum::Symbolic(_) | Datum::Text(_) => {
                         return Err("for требует диапазон, вектор или скаляр".into())
                     }
                 };
@@ -4090,6 +4184,41 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
         ("row", [Datum::Matrix(m), Datum::Scalar(i)]) => {
             let row_idx = index(*i, 0.)?;
             Ok(Datum::Matrix(Arc::new(m.row_vec(row_idx)?)))
+        }
+        ("col" | "matcol", [Datum::NestedMatrix(m), Datum::Scalar(j), origin @ ..])
+            if matches!((op, origin), ("col", []) | ("matcol", [Datum::Scalar(_)])) =>
+        {
+            let origin = origin
+                .first()
+                .map_or(Ok(0.), |value| value.scalar()?.real_scalar())?;
+            let col = index(*j, origin)?;
+            if col >= m.cols {
+                return Err("номер столбца за пределами массива".into());
+            }
+            Datum::array(
+                m.rows,
+                1,
+                m.items
+                    .chunks_exact(m.cols)
+                    .map(|row| row[col].clone())
+                    .collect(),
+            )
+        }
+        ("row" | "matrow", [Datum::NestedMatrix(m), Datum::Scalar(i), origin @ ..])
+            if matches!((op, origin), ("row", []) | ("matrow", [Datum::Scalar(_)])) =>
+        {
+            let origin = origin
+                .first()
+                .map_or(Ok(0.), |value| value.scalar()?.real_scalar())?;
+            let row = index(*i, origin)?;
+            if row >= m.rows {
+                return Err("номер строки за пределами массива".into());
+            }
+            Datum::array(
+                1,
+                m.cols,
+                m.items[row * m.cols..(row + 1) * m.cols].to_vec(),
+            )
         }
         ("augment", [Datum::Matrix(a), Datum::Matrix(b)]) => {
             Ok(Datum::Matrix(Arc::new(a.augment(b)?)))

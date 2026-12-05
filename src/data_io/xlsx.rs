@@ -1,4 +1,4 @@
-use super::{CsvTable, MAX_CELLS, TABLE_FILE_LIMIT};
+use super::{DataTable, TableCell, MAX_CELLS, TABLE_FILE_LIMIT};
 use crate::value::Calc;
 use calamine::{DataRef, Reader, SheetType, Xlsx};
 use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
@@ -8,6 +8,7 @@ pub struct XlsxImportOptions<'a> {
     pub sheet: &'a str,
     pub range: &'a str,
     pub headers: bool,
+    pub mixed: bool,
 }
 
 pub fn is_xlsx_path(path: &Path) -> bool {
@@ -68,7 +69,7 @@ fn size((first, last): (Position, Position)) -> Calc<(usize, usize)> {
     Ok((rows, cols))
 }
 
-pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<CsvTable> {
+pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<DataTable> {
     let open_error = |error| format!("{}: {error}", path.display());
     let file = File::open(path).map_err(open_error)?;
     if file.metadata().map_err(open_error)?.len() > TABLE_FILE_LIMIT {
@@ -106,14 +107,22 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<CsvTa
     let mut first = (u32::MAX, u32::MAX);
     let mut last = (0, 0);
     while let Some(cell) = source
-        .next_cell()
+        .next_cell_with_formula_metadata()
         .map_err(|error| format!("Лист «{worksheet}»: {error}"))?
     {
-        let pos = cell.get_position();
+        let pos = cell.pos;
         if range
             .is_some_and(|(lo, hi)| pos.0 < lo.0 || pos.0 > hi.0 || pos.1 < lo.1 || pos.1 > hi.1)
-            || *cell.get_value() == DataRef::Empty
         {
+            continue;
+        }
+        if cell.value == DataRef::Empty {
+            if cell.formula.is_some() {
+                return Err(format!(
+                    "Лист «{worksheet}», ячейка {}: у формулы нет сохранённого результата",
+                    cell_name(pos)
+                ));
+            }
             continue;
         }
         if range.is_none() {
@@ -121,9 +130,9 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<CsvTa
             last = (last.0.max(pos.0), last.1.max(pos.1));
             size((first, last))?;
         }
-        cells.insert(pos, cell);
+        cells.insert(pos, cell.value);
     }
-    if cells.is_empty() {
+    if cells.is_empty() && !(options.mixed && range.is_some()) {
         return Err(format!("Лист «{worksheet}»: выбранный диапазон пуст"));
     }
     let (first, last) = range.unwrap_or((first, last));
@@ -133,13 +142,11 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<CsvTa
         return Err("В выбранном диапазоне за заголовками нет строк данных".into());
     }
     let mut headers = Vec::new();
-    let mut values = Vec::with_capacity(rows * cols);
+    let mut output = Vec::with_capacity(rows * cols);
     for row in first.0..=last.0 {
         for col in first.1..=last.1 {
             let pos = (row, col);
-            let value = cells
-                .get(&pos)
-                .map_or(&DataRef::Empty, |cell| cell.get_value());
+            let value = cells.get(&pos).unwrap_or(&DataRef::Empty);
             let invalid =
                 |reason| format!("Лист «{worksheet}», ячейка {}: {reason}", cell_name(pos));
             if options.headers && row == first.0 {
@@ -150,22 +157,28 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<CsvTa
                     _ => return Err(invalid("ожидался текстовый заголовок")),
                 });
             } else {
-                values.push(match value {
-                    DataRef::Int(n) => *n as f64,
-                    DataRef::Float(n) if n.is_finite() => *n,
+                output.push(match value {
+                    DataRef::Int(n) => TableCell::Number(*n as f64),
+                    DataRef::Float(n) if n.is_finite() => TableCell::Number(*n),
+                    DataRef::String(s) if options.mixed => TableCell::Text(s.clone()),
+                    DataRef::SharedString(s) if options.mixed => TableCell::Text((*s).into()),
+                    DataRef::Empty if options.mixed => TableCell::Text(String::new()),
                     DataRef::Empty => {
                         return Err(invalid("пуста или у формулы нет сохранённого результата"))
+                    }
+                    _ if options.mixed => {
+                        return Err(invalid("ожидалось число, текст или пустая ячейка"))
                     }
                     _ => return Err(invalid("ожидалось конечное число Excel")),
                 });
             }
         }
     }
-    Ok(CsvTable {
+    Ok(DataTable {
         headers,
         rows,
         cols,
-        values,
+        cells: output,
     })
 }
 
@@ -177,17 +190,17 @@ mod tests {
     fn xlsx_reads_named_range_and_preserves_numbers_and_headers() {
         let workbook = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/table-import.xlsx");
         let table = read_xlsx_file(&workbook, XlsxImportOptions::default()).unwrap();
-        assert_eq!(table.values, [99.]);
+        assert_eq!(table.cells, [TableCell::Number(99.)]);
         let selected = XlsxImportOptions {
             sheet: "Data Set",
             range: "$B$2:$c$4",
             headers: true,
+            mixed: false,
         };
         let table = read_xlsx_file(&workbook, selected).unwrap();
         assert_eq!(table.headers, ["Time", "Signal"]);
         assert_eq!((table.rows, table.cols), (2, 2));
-        assert_eq!(table.values, [1., 4.5, 2., 7.5]);
-        assert_eq!(table.to_csv_string(',', 15), "Time,Signal\n1,4.5\n2,7.5\n");
+        assert_eq!(table.cells, [1., 4.5, 2., 7.5].map(TableCell::Number));
 
         for (range, error) in [
             ("B3:D4", "D3"),
@@ -211,5 +224,35 @@ mod tests {
                 "unexpected diagnostic for {range}"
             );
         }
+        let mixed = read_xlsx_file(
+            &workbook,
+            XlsxImportOptions {
+                headers: false,
+                range: "C4:D5",
+                mixed: true,
+                ..selected
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mixed.cells,
+            [
+                TableCell::Number(7.5),
+                TableCell::Text("memo".into()),
+                TableCell::Text(String::new()),
+                TableCell::Text(String::new()),
+            ]
+        );
+        let blank = read_xlsx_file(
+            &workbook,
+            XlsxImportOptions {
+                headers: false,
+                range: "E4:E5",
+                mixed: true,
+                ..selected
+            },
+        )
+        .unwrap();
+        assert_eq!(blank.cells, vec![TableCell::Text(String::new()); 2]);
     }
 }

@@ -16,6 +16,7 @@ pub struct RegionVisual {
     pub plot_calculation_disabled: bool,
     pub function: bool,
     pub editor: Option<FormulaSource>,
+    pub table_headers: Vec<String>,
     pub properties: RegionProperties,
 }
 
@@ -99,6 +100,11 @@ impl RegionVisual {
             width: number("width", 220.).max(minimum),
             height: number("height", 26.).max(minimum),
             properties: RegionProperties::read(region),
+            table_headers: crate::data_io::read_table_headers(
+                region
+                    .attribute((LIST_NS, "table-headers"))
+                    .unwrap_or_default(),
+            ),
             plot_calculation_disabled: region
                 .attribute((LIST_NS, "plot-calculation-disabled"))
                 .map_or_else(
@@ -222,6 +228,10 @@ fn notation<'a, 'input>(node: Xml<'a, 'input>, depth: usize) -> (String, u8) {
         }
     };
     let tag = kind(node);
+    if tag == "str" {
+        let text: String = node.text().unwrap_or_default().chars().take(140).collect();
+        return (crate::data_io::quote_formula_text(&text), 9);
+    }
     if matches!(tag, "id" | "real" | "imag") {
         let text: String = node
             .text()

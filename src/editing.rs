@@ -21,6 +21,7 @@ fn column_major_indices(rows: usize, cols: usize) -> impl Iterator<Item = usize>
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Token<'a> {
     Number(&'a str, bool),
+    Text(&'a str),
     Id(&'a str),
     Op(&'static str),
     Mark(char),
@@ -72,6 +73,16 @@ fn tokenize(mut rest: &str) -> Calc<Vec<Token<'_>>> {
                 Token::Number(literal, imaginary),
                 i + usize::from(imaginary),
             )
+        } else if first == '"' {
+            let mut end = 1;
+            loop {
+                end += rest[end..].find('"').ok_or("незакрытая строка в формуле")?;
+                if rest.as_bytes().get(end + 1) != Some(&b'"') {
+                    break;
+                }
+                end += 2;
+            }
+            (Token::Text(&rest[1..end]), end + 1)
         } else if first.is_alphabetic() || matches!(first, '_' | '°' | '∞') {
             let length = rest
                 .char_indices()
@@ -133,6 +144,7 @@ fn identifier_character(c: char) -> bool {
 
 enum Expression {
     Real(String),
+    Text(String),
     Imaginary(String),
     Id(String),
     Parenthesized(Box<Expression>),
@@ -155,6 +167,14 @@ fn matrix_region_size(expression: &Expression) -> Option<(usize, usize)> {
     fn cell_chars(cell: &Expression) -> usize {
         match cell {
             Expression::Real(text) | Expression::Id(text) => text.chars().count(),
+            Expression::Text(text) => {
+                text.lines()
+                    .map(|line| line.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .min(60)
+                    + 2
+            }
             Expression::Imaginary(text) => text.len() + 1,
             Expression::Operation(_, args) if args.len() == 1 => cell_chars(&args[0]) + 1,
             _ => 12,
@@ -284,6 +304,7 @@ impl Parser<'_> {
         let mut left = match self.take() {
             Token::Number(value, false) => Expression::Real(value.into()),
             Token::Number(value, true) => Expression::Imaginary(value.into()),
+            Token::Text(value) => Expression::Text(value.replace("\"\"", "\"")),
             Token::Id(name) if !name.ends_with('.') => Expression::Id(name.into()),
             Token::Mark('(') => {
                 let inner = self.expr(0, depth + 1)?;
@@ -435,6 +456,15 @@ impl Expression {
     fn xml(&self) -> Calc<String> {
         Ok(match self {
             Self::Real(v) => tag("real", v),
+            Self::Text(text) => {
+                if text.chars().any(|c| matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}')) {
+                    return Err("недопустимый символ XML в строке формулы".into());
+                }
+                format!(
+                    "<ml:str xml:space=\"preserve\">{}</ml:str>",
+                    escape(text).replace('\r', "&#13;")
+                )
+            }
             Self::Imaginary(v) => format!("<ml:imag symbol=\"i\">{v}</ml:imag>"),
             Self::Id(name) => id(name),
             Self::Parenthesized(value) => tag("parens", &value.xml()?),
@@ -566,6 +596,7 @@ impl FormulaSource {
                 | "eval"
                 | "symEval"
                 | "real"
+                | "str"
                 | "imag"
                 | "complex"
                 | "apply"
@@ -758,6 +789,7 @@ fn print_formula(node: Xml<'_, '_>, level: usize) -> Calc<String> {
         }
         ("id", _) => identifier(node)?,
         ("real", _) => node.text().unwrap_or_default().trim().into(),
+        ("str", _) => crate::data_io::quote_formula_text(node.text().unwrap_or_default()),
         ("imag", _) => format!("{}i", node.text().unwrap_or_default().trim()),
         ("complex", [real, imaginary]) => format!("({} + {})", print(*real)?, print(*imaginary)?),
         ("parens", [value]) => format!("({})", print(*value)?),
@@ -3167,6 +3199,7 @@ impl Default for PageSettings {
 
 pub enum NewRegion<'a> {
     Formula(&'a str),
+    Table(&'a str, &'a [String]),
     Text(&'a str),
     StyledText(&'a str, TextStyle),
     Chart(&'a ChartSpec),
@@ -3203,8 +3236,21 @@ pub fn insert_region(
     let left = left.clamp(0., 1_000_000.);
     let top = top.clamp(0., 1_000_000.);
     let mut extras = Vec::new();
+    let header_property = match &region {
+        NewRegion::Table(_, headers) if !headers.is_empty() => {
+            let value = table_header_record(headers);
+            format!(
+                " xmlns:ls=\"{LIST_NS}\" ls:table-headers=\"{}\"",
+                escape(&value)
+                    .replace('\t', "&#9;")
+                    .replace('\r', "&#13;")
+                    .replace('\n', "&#10;")
+            )
+        }
+        _ => String::new(),
+    };
     let (content, width, height) = match region {
-        NewRegion::Formula(text) => {
+        NewRegion::Formula(text) | NewRegion::Table(text, _) => {
             let (statement, size) =
                 FormulaSource::default().replacement_with_matrix_size(xml, text)?;
             let (width, height) = size.unwrap_or_default();
@@ -3327,7 +3373,7 @@ pub fn insert_region(
         }
     };
     let align = top + 10.;
-    let node = format!("<region xmlns=\"{WS}\" region-id=\"{id}\" left=\"{left}\" top=\"{top}\" align-y=\"{align}\" width=\"{width}\" height=\"{height}\">{content}</region>");
+    let node = format!("<region xmlns=\"{WS}\" region-id=\"{id}\" left=\"{left}\" top=\"{top}\" align-y=\"{align}\" width=\"{width}\" height=\"{height}\"{header_property}>{content}</region>");
     extras.push(append_child(xml, container, &node));
     Ok((patch(xml, extras)?, id))
 }
@@ -3525,6 +3571,28 @@ fn require_unprotected(region: Xml<'_, '_>) -> Calc<()> {
         ));
     }
     Ok(())
+}
+
+fn table_header_record(headers: &[String]) -> String {
+    crate::data_io::csv_header_record(headers, ',')
+}
+
+pub fn set_table_headers(xml: &str, id: &str, headers: &[String]) -> Calc<String> {
+    let doc = document(xml)?;
+    let region = unique_region(&doc, id)?;
+    require_unprotected(region)?;
+    if headers.is_empty() && region.attribute((LIST_NS, "table-headers")).is_none() {
+        return Ok(xml.to_owned());
+    }
+    let (start, end) = region_open_range(xml, region)?;
+    let opening = set_region_extension(
+        xml,
+        region,
+        &xml[start..end],
+        "table-headers",
+        &table_header_record(headers),
+    );
+    patch(xml, vec![(start..end, opening)])
 }
 
 pub fn set_formula_calculation_disabled(xml: &str, id: &str, disabled: bool) -> Calc<String> {

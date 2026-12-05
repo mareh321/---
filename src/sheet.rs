@@ -1631,7 +1631,7 @@ impl Sheet {
                         });
                     }
                     (
-                        "apply" | "parens" | "id" | "real" | "imag" | "complex" | "matrix"
+                        "apply" | "parens" | "id" | "real" | "str" | "imag" | "complex" | "matrix"
                         | "range" | "program",
                         _,
                     ) => {
@@ -2233,20 +2233,22 @@ impl Sheet {
                     .map_err(Clone::clone)?,
             )
         };
-        let series_values = |name: &str| -> Calc<Vec<Value>> {
-            match series_datum(name)? {
-                Datum::Scalar(value) => Ok(vec![value]),
-                other => other.vector_values(),
-            }
-        };
         match chart {
             ChartSpec::Vectors { x, y } => {
                 let pairs = vector_trace_pairs(x, y, options)?;
-                let valid = |values: &[Value]| {
-                    let first = values[0];
-                    values
+                let validate = |values: &[Option<Value>]| {
+                    let first = values
                         .iter()
-                        .all(|v| v.imaginary == 0. && v.compatible(first) && v.number.abs() < 1e100)
+                        .flatten()
+                        .copied()
+                        .next()
+                        .ok_or("ось не содержит чисел")?;
+                    if values.iter().flatten().any(|v| {
+                        v.imaginary != 0. || !v.compatible(first) || v.number.abs() >= 1e100
+                    }) {
+                        return Err("ось требует действительных значений одной размерности");
+                    }
+                    Ok(first)
                 };
                 let units = self.chart_vector_units(before, &pairs, options);
                 let scale = |axis: usize| units[axis].as_ref().map_or(1., |(unit, _)| unit.number);
@@ -2254,14 +2256,13 @@ impl Sheet {
                 for (i, (x_name, y_name)) in pairs.into_iter().enumerate() {
                     let y_axis = 1 + usize::from(options.trace_uses_y2(i, false));
                     let (x_scale, y_scale) = (scale(0), scale(y_axis));
-                    let x_values = series_values(x_name)?;
-                    let y_values = series_values(y_name)?;
+                    let x_values = series_datum(x_name)?.chart_vector_values()?;
+                    let y_values = series_datum(y_name)?.chart_vector_values()?;
                     if x_values.len() != y_values.len() || x_values.is_empty() {
                         return Err("массивы X и Y должны иметь одинаковую ненулевую длину".into());
                     }
-                    if !valid(&x_values) || !valid(&y_values) {
-                        return Err("ось требует действительных значений одной размерности".into());
-                    }
+                    validate(&x_values)?;
+                    let y_unit = validate(&y_values)?;
                     if let Some(style) = options.appearance.traces.get(i) {
                         let error = style.y_error.trim();
                         if !error.is_empty() {
@@ -2276,7 +2277,7 @@ impl Sheet {
                             }
                             let margins = values.into_iter().map(|value| {
                                 let scaled = value.number / y_scale;
-                                (value.compatible(y_values[0]) && value.imaginary == 0.
+                                (value.compatible(y_unit) && value.imaginary == 0.
                                     && scaled.is_finite() && scaled >= 0. && scaled < 1e100)
                                     .then_some(scaled)
                                     .ok_or_else(|| format!("{error} требует неотрицательных действительных значений в размерности {y_name}"))
@@ -2284,11 +2285,16 @@ impl Sheet {
                             error_margins[i] = margins;
                         }
                     }
-                    let points = x_values
+                    let points: Vec<_> = x_values
                         .into_iter()
                         .zip(y_values)
-                        .map(|(a, b)| Some([a.number / x_scale, b.number / y_scale]))
+                        .map(|(a, b)| Some([a?.number / x_scale, b?.number / y_scale]))
                         .collect();
+                    if points.iter().all(Option::is_none) {
+                        return Err(format!(
+                            "У рядов {x_name} и {y_name} нет общих числовых точек"
+                        ));
+                    }
                     curves.push((y_name.into(), points));
                 }
                 Ok(curves)
@@ -2720,6 +2726,25 @@ impl Sheet {
             .to_csv(delimiter, precision.unwrap_or(12))
     }
 
+    #[cfg(feature = "mcp")]
+    pub fn export_csv_with_headers(
+        &self,
+        index: usize,
+        delimiter: char,
+        precision: Option<usize>,
+    ) -> Calc<String> {
+        let datum = self.datum_for_export(index)?;
+        let values = datum.to_csv(delimiter, precision.unwrap_or(12))?;
+        let headers = &self.regions[index].visual.table_headers;
+        if headers.is_empty() || datum.matrix_columns() != Some(headers.len()) {
+            return Ok(values);
+        }
+        let mut csv = crate::data_io::csv_header_record(headers, delimiter);
+        csv.push('\n');
+        csv.push_str(&values);
+        Ok(csv)
+    }
+
     pub fn export_prn(&self, index: usize) -> Calc<String> {
         self.datum_for_export(index)?.to_prn()
     }
@@ -2744,6 +2769,14 @@ impl Sheet {
             .ok()?
             .datum
             .as_real_matrix()
+    }
+
+    #[cfg(feature = "mcp")]
+    pub fn region_table(
+        &self,
+        index: usize,
+    ) -> Option<(usize, usize, bool, Vec<crate::data_io::TableCell>)> {
+        self.datum_for_export(index).ok()?.as_table()
     }
 
     pub fn plot_series(&self, token: &str) -> Calc<(&str, Vec<Value>)> {

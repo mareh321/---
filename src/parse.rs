@@ -910,6 +910,7 @@ impl Compiler<'_> {
         }
         match kind(node) {
             "real" | "imag" | "complex" => Ok(Expr::Literal(scalar(node)?)),
+            "str" => Ok(Expr::Text(node.text().unwrap_or_default().into())),
             "id" => self.resolve_name(identifier(node)?, params, locals),
             "parens" | "eval" => {
                 let child = elements(node).next().ok_or("пустое выражение")?;

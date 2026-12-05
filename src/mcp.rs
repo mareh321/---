@@ -957,6 +957,18 @@ impl McpServer {
             }
         };
         let path = args.get("path").and_then(Json::as_str).map(Path::new);
+        let flag = |key| match args.get(key) {
+            None => Ok(false),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("{key} должен быть логическим значением")),
+        };
+        let mixed = flag("mixed")?;
+        let headers = flag("headers")?;
+        let options = data_io::TableImportOptions {
+            encoding,
+            delimiter,
+        };
         let table = if let Some(path) = path.filter(|path| data_io::is_xlsx_path(path)) {
             if encoding != Auto || delimiter.is_some() {
                 return Err("Для XLSX кодировка и разделитель не задаются".into());
@@ -967,38 +979,34 @@ impl McpServer {
                     .as_str()
                     .ok_or_else(|| format!("{key} должен быть строкой")),
             };
-            let headers = match args.get("headers") {
-                None => false,
-                Some(value) => value
-                    .as_bool()
-                    .ok_or("headers должен быть логическим значением")?,
-            };
             data_io::read_xlsx_file(
                 path,
                 data_io::XlsxImportOptions {
                     sheet: text("sheet")?,
                     range: text("range")?,
                     headers,
+                    mixed,
                 },
             )?
-        } else if ["sheet", "range", "headers"]
-            .iter()
-            .any(|key| args.get(key).is_some())
-        {
-            return Err("sheet, range и headers применяются только к файлу XLSX".into());
+        } else if ["sheet", "range"].iter().any(|key| args.get(key).is_some()) {
+            return Err("sheet и range применяются только к файлу XLSX".into());
+        } else if !mixed && args.get("headers").is_some() {
+            return Err("Для CSV/TSV аргумент headers применяется в смешанном режиме".into());
         } else if let Some(path) = path {
-            data_io::read_table_file(
-                path,
-                data_io::TableImportOptions {
-                    encoding,
-                    delimiter,
-                },
-            )?
+            if mixed {
+                data_io::read_mixed_csv_file(path, options, headers)?
+            } else {
+                data_io::read_table_file(path, options)?.into()
+            }
         } else if let Some(csv_text) = args.get("csv_text").and_then(Json::as_str) {
             if encoding != Auto {
                 return Err("encoding применяется только к файлу (path)".into());
             }
-            data_io::parse_csv_with_delimiter(csv_text, delimiter)?
+            if mixed {
+                data_io::parse_mixed_csv(csv_text, delimiter, headers)?
+            } else {
+                data_io::parse_csv_with_delimiter(csv_text, delimiter)?.into()
+            }
         } else {
             return Err("укажите path или csv_text для импорта CSV".into());
         };
@@ -1012,8 +1020,12 @@ impl McpServer {
             .get("top")
             .and_then(Json::as_f64)
             .map_or(auto_top, |v| v as f32);
-        let (xml, id) =
-            editing::insert_region(&self.doc.xml, left, top, NewRegion::Formula(&formula))?;
+        let (xml, id) = editing::insert_region(
+            &self.doc.xml,
+            left,
+            top,
+            NewRegion::Table(&formula, &table.headers),
+        )?;
         let candidate = self.doc.rebuild(&xml, None)?;
         let idx = candidate.by_id(&id)?;
         self.doc = candidate;
@@ -1049,9 +1061,21 @@ impl McpServer {
                 .and_then(Json::as_str)
                 .and_then(|s| s.chars().next())
                 .unwrap_or(',');
-            self.doc
-                .sheet
-                .export_csv(idx, delimiter, self.doc.precision)?
+            let include_headers = match args.get("include_headers") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or("include_headers должен быть логическим значением")?,
+            };
+            if include_headers {
+                self.doc
+                    .sheet
+                    .export_csv_with_headers(idx, delimiter, self.doc.precision)?
+            } else {
+                self.doc
+                    .sheet
+                    .export_csv(idx, delimiter, self.doc.precision)?
+            }
         };
         let written = if let Some(path) = path {
             data_io::write_csv_file(Path::new(path), &csv)?;
@@ -1556,7 +1580,8 @@ fn tools_schema() -> Json {
                 ("csv_text", prop("string", "Содержимое CSV строкой (если не задан path)")),
                 ("sheet", prop("string", "Лист XLSX. По умолчанию первый лист данных")),
                 ("range", prop("string", "Диапазон XLSX в нотации A1, например B2:D10")),
-                ("headers", prop("boolean", "Использовать первую строку диапазона XLSX как заголовки")),
+                ("headers", prop("boolean", "Первая строка содержит заголовки. Для XLSX или смешанного CSV/TSV")),
+                ("mixed", prop("boolean", "Разрешить текст и пустые ячейки в XLSX или CSV/TSV")),
                 ("encoding", prop("string", "Кодировка файла: auto, utf-8, utf-16 (с BOM), windows-1251")),
                 ("delimiter", prop("string", "Разделитель CSV/TSV: auto, запятая, точка с запятой или табуляция")),
                 ("left", prop("number", "Координата X")),
@@ -1571,6 +1596,7 @@ fn tools_schema() -> Json {
                 ("index", prop("integer", "Номер региона (начиная с 1)")),
                 ("region_id", prop("string", "Идентификатор region-id")),
                 ("delimiter", prop("string", "Разделитель (по умолчанию ',')")),
+                ("include_headers", prop("boolean", "Включить сохранённые заголовки таблицы в CSV")),
                 ("format", prop("string", "Формат csv или prn (по умолчанию определяется по расширению path)")),
                 ("path", prop("string", "Опциональный путь для сохранения CSV или PRN")),
             ],

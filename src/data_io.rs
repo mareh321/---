@@ -37,6 +37,148 @@ pub struct CsvTable {
     pub values: Vec<f64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum TableCell {
+    Number(f64),
+    Text(String),
+}
+
+impl TableCell {
+    pub fn from_editor(text: &str) -> Self {
+        if let Some(inner) = text.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return Self::Text(inner.replace("\"\"", "\""));
+        }
+        parse_cell(text, false).map_or_else(|| Self::Text(text.to_owned()), Self::Number)
+    }
+
+    pub fn editor_text(&self) -> String {
+        match self {
+            Self::Number(value) => value.to_string(),
+            Self::Text(text) if text.is_empty() => String::new(),
+            Self::Text(text) => quote_formula_text(text),
+        }
+    }
+
+    fn literal(&self) -> Calc<String> {
+        match self {
+            Self::Number(value) => number_literal(*value),
+            Self::Text(text) => Ok(quote_formula_text(text)),
+        }
+    }
+}
+
+pub(crate) fn quote_formula_text(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
+}
+
+pub(crate) fn push_csv_text(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        if c == '"' {
+            out.push('"');
+        }
+        out.push(c);
+    }
+    out.push('"');
+}
+
+#[cfg(feature = "mcp")]
+pub(crate) fn csv_header_record(headers: &[String], delimiter: char) -> String {
+    let mut out = String::new();
+    for (index, label) in headers.iter().enumerate() {
+        if index != 0 {
+            out.push(delimiter);
+        }
+        push_csv_text(&mut out, label);
+    }
+    out
+}
+
+#[cfg(feature = "mcp")]
+pub(crate) fn read_table_headers(record: &str) -> Vec<String> {
+    if record.is_empty() {
+        return Vec::new();
+    }
+    split_fields(record, ',').unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataTable {
+    pub headers: Vec<String>,
+    pub rows: usize,
+    pub cols: usize,
+    pub cells: Vec<TableCell>,
+}
+
+impl From<CsvTable> for DataTable {
+    fn from(table: CsvTable) -> Self {
+        Self {
+            headers: table.headers,
+            rows: table.rows,
+            cols: table.cols,
+            cells: table.values.into_iter().map(TableCell::Number).collect(),
+        }
+    }
+}
+
+impl DataTable {
+    pub fn to_formula(&self, name: &str) -> Calc<String> {
+        let name = table_name(name)?;
+        let matrix = matrix_literal(
+            self.rows,
+            self.cols,
+            self.cells.iter().map(TableCell::literal),
+        )?;
+        Ok(format!("{name} := {matrix}"))
+    }
+}
+
+fn table_name(name: &str) -> Calc<&str> {
+    let name = name.trim();
+    if !name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_')
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    {
+        return Err("укажите корректное имя переменной для таблицы (например Data)".into());
+    }
+    Ok(name)
+}
+
+fn number_literal(value: f64) -> Calc<String> {
+    if !value.is_finite() {
+        return Err("таблица содержит неконечное число".into());
+    }
+    let compact = display_number_precision(value, 15);
+    if compact.parse::<f64>() == Ok(value) {
+        Ok(compact)
+    } else {
+        Ok(format!("{value:e}"))
+    }
+}
+
+fn matrix_literal(
+    rows: usize,
+    cols: usize,
+    values: impl ExactSizeIterator<Item = Calc<String>>,
+) -> Calc<String> {
+    if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(values.len()) {
+        return Err("таблица пуста или имеет неверные размеры".into());
+    }
+    let mut out = String::from("[");
+    for (i, value) in values.enumerate() {
+        if i > 0 {
+            out.push_str(if i % cols == 0 { "; " } else { ", " });
+        }
+        out.push_str(&value?);
+    }
+    out.push(']');
+    Ok(out)
+}
+
 impl CsvTable {
     pub fn empty(rows: usize, cols: usize) -> Self {
         let rows = rows.clamp(1, 64);
@@ -50,50 +192,17 @@ impl CsvTable {
     }
 
     pub fn to_formula(&self, name: &str) -> Calc<String> {
-        let name = name.trim();
-        if name.is_empty()
-            || !name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphabetic() || c == '_')
-            || !name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-        {
-            return Err("укажите корректное имя переменной для таблицы (например Data)".into());
-        }
+        let name = table_name(name)?;
         let matrix = self.matrix_literal()?;
         Ok(format!("{name} := {matrix}"))
     }
 
     pub fn matrix_literal(&self) -> Calc<String> {
-        if self.rows == 0 || self.cols == 0 || self.rows * self.cols != self.values.len() {
-            return Err("таблица пуста или имеет неверные размеры".into());
-        }
-        let mut out = String::from("[");
-        for r in 0..self.rows {
-            if r > 0 {
-                out.push_str("; ");
-            }
-            for c in 0..self.cols {
-                if c > 0 {
-                    out.push_str(", ");
-                }
-                let v = self.values[r * self.cols + c];
-                if !v.is_finite() {
-                    return Err("таблица содержит неконечное число".into());
-                }
-                let compact = display_number_precision(v, 15);
-                if compact.parse::<f64>() == Ok(v) {
-                    out.push_str(&compact);
-                } else {
-                    use std::fmt::Write as _;
-                    write!(out, "{v:e}").expect("запись в String");
-                }
-            }
-        }
-        out.push(']');
-        Ok(out)
+        matrix_literal(
+            self.rows,
+            self.cols,
+            self.values.iter().copied().map(number_literal),
+        )
     }
 
     pub fn to_csv_string(&self, delimiter: char, digits: usize) -> String {
@@ -172,7 +281,7 @@ fn csv_records(text: &str) -> Calc<Vec<(usize, &str)>> {
         } else if c == '\n' {
             if !quoted {
                 let record = text[start..index].trim_matches([' ', '\r']);
-                if !record.trim().is_empty() {
+                if !record.is_empty() {
                     records.push((start_line, record));
                 }
                 start = index + 1;
@@ -187,13 +296,17 @@ fn csv_records(text: &str) -> Calc<Vec<(usize, &str)>> {
         ));
     }
     let record = text[start..].trim_matches([' ', '\r']);
-    if !record.trim().is_empty() {
+    if !record.is_empty() {
         records.push((start_line, record));
     }
     Ok(records)
 }
 
 fn split_fields(record: &str, delimiter: char) -> Calc<Vec<String>> {
+    csv_fields(record, delimiter).map(|fields| fields.into_iter().map(|(text, _)| text).collect())
+}
+
+fn csv_fields(record: &str, delimiter: char) -> Calc<Vec<(String, bool)>> {
     let mut fields = Vec::new();
     let mut rest = record;
     loop {
@@ -211,14 +324,14 @@ fn split_fields(record: &str, delimiter: char) -> Calc<Vec<String>> {
                     break;
                 }
             }
-            fields.push(field);
+            fields.push((field, true));
         } else {
             let end = rest.find(delimiter).unwrap_or(rest.len());
             let field = rest[..end].trim();
             if field.contains('"') {
                 return Err("кавычки в неэкранированном поле".into());
             }
-            fields.push(field.to_owned());
+            fields.push((field.to_owned(), false));
             rest = &rest[end..];
         }
         if rest.is_empty() {
@@ -248,6 +361,13 @@ pub fn parse_csv(text: &str) -> Calc<CsvTable> {
 }
 
 pub fn parse_csv_with_delimiter(text: &str, delimiter: Option<char>) -> Calc<CsvTable> {
+    let (records, delimiter) = csv_input(text, delimiter)?;
+    parse_numeric_table(&records, delimiter != ',', true, |record| {
+        split_fields(record, delimiter)
+    })
+}
+
+fn csv_input(text: &str, delimiter: Option<char>) -> Calc<(Vec<(usize, &str)>, char)> {
     if delimiter.is_some_and(|ch| !matches!(ch, ',' | ';' | '\t')) {
         return Err(
             "разделитель таблицы должен быть запятой, точкой с запятой или табуляцией".into(),
@@ -256,9 +376,45 @@ pub fn parse_csv_with_delimiter(text: &str, delimiter: Option<char>) -> Calc<Csv
     let records = csv_records(text.strip_prefix('\u{feff}').unwrap_or(text))?;
     let first = records.first().ok_or("CSV-файл пуст")?.1;
     let delimiter = delimiter.unwrap_or_else(|| detect_delimiter(first));
-    parse_numeric_table(&records, delimiter != ',', true, |record| {
-        split_fields(record, delimiter)
-    })
+    Ok((records, delimiter))
+}
+
+pub fn parse_mixed_csv(text: &str, delimiter: Option<char>, headers: bool) -> Calc<DataTable> {
+    let (records, delimiter) = csv_input(text, delimiter)?;
+    let rows = records.len() - usize::from(headers);
+    let mut table = DataTable {
+        headers: Vec::new(),
+        rows,
+        cols: 0,
+        cells: Vec::new(),
+    };
+    for (index, (line, record)) in records.into_iter().enumerate() {
+        let fields =
+            csv_fields(record, delimiter).map_err(|error| format!("строка {line}: {error}"))?;
+        if index == 0 {
+            table.cols = fields.len();
+            if rows == 0 || rows.checked_mul(table.cols).is_none_or(|n| n > MAX_CELLS) {
+                return Err("слишком большая или пустая таблица".into());
+            }
+        } else if fields.len() != table.cols {
+            return Err(format!(
+                "в строке {line} найдено {} столбцов вместо {}",
+                fields.len(),
+                table.cols
+            ));
+        }
+        if index == 0 && headers {
+            table.headers = fields.into_iter().map(|(text, _)| text).collect();
+        } else {
+            table.cells.extend(fields.into_iter().map(|(text, quoted)| {
+                let number = (!quoted)
+                    .then(|| parse_cell(&text, delimiter != ','))
+                    .flatten();
+                number.map_or_else(|| TableCell::Text(text), TableCell::Number)
+            }));
+        }
+    }
+    Ok(table)
 }
 
 fn parse_prn(text: &str) -> Calc<CsvTable> {
@@ -374,6 +530,30 @@ pub fn read_table_file(path: &Path, options: TableImportOptions) -> Calc<CsvTabl
     if prn && options.delimiter.is_some() {
         return Err("в PRN разделителями служат пробелы и табуляция".into());
     }
+    let text = read_table_text(path, options.encoding)?;
+    if prn {
+        parse_prn(&text)
+    } else {
+        parse_csv_with_delimiter(&text, options.delimiter)
+    }
+}
+
+pub fn read_mixed_csv_file(
+    path: &Path,
+    options: TableImportOptions,
+    headers: bool,
+) -> Calc<DataTable> {
+    if is_prn_path(path) {
+        return Err("PRN поддерживает только числа".into());
+    }
+    parse_mixed_csv(
+        &read_table_text(path, options.encoding)?,
+        options.delimiter,
+        headers,
+    )
+}
+
+fn read_table_text(path: &Path, encoding: TableEncoding) -> Calc<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(TABLE_FILE_LIMIT + 1).read_to_end(&mut bytes))
@@ -381,12 +561,7 @@ pub fn read_table_file(path: &Path, options: TableImportOptions) -> Calc<CsvTabl
     if bytes.len() as u64 > TABLE_FILE_LIMIT {
         return Err("размер файла таблицы превышает 16 МиБ".into());
     }
-    let text = decode_table_text(&bytes, options.encoding)?;
-    if prn {
-        parse_prn(&text)
-    } else {
-        parse_csv_with_delimiter(&text, options.delimiter)
-    }
+    decode_table_text(&bytes, encoding)
 }
 
 pub fn write_csv_file(path: &Path, csv: &str) -> Calc<()> {
@@ -396,6 +571,25 @@ pub fn write_csv_file(path: &Path, csv: &str) -> Calc<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_csv_keeps_text_types_and_blank_rows() {
+        let source = "Label\tValue\tNote\r\n\"007\"\t4.5\t\"a\tb\r\nc\"\r\n\t\t\r\n";
+        let table = parse_mixed_csv(source, Some('\t'), true).unwrap();
+        assert_eq!(table.headers, ["Label", "Value", "Note"]);
+        assert_eq!(
+            table.cells,
+            [
+                TableCell::Text("007".into()),
+                TableCell::Number(4.5),
+                TableCell::Text("a\tb\r\nc".into()),
+                TableCell::Text(String::new()),
+                TableCell::Text(String::new()),
+                TableCell::Text(String::new()),
+            ]
+        );
+        assert!(parse_mixed_csv("1,2\na\n", Some(','), false).is_err());
+    }
 
     #[test]
     fn parses_csv_with_headers_and_semicolon_decimal_comma() {

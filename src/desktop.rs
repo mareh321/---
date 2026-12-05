@@ -946,7 +946,10 @@ impl Worksheet {
         region: editing::NewRegion<'_>,
         size: Option<egui::Vec2>,
     ) -> Calc<usize> {
-        let math = matches!(&region, editing::NewRegion::Formula(_));
+        let math = matches!(
+            &region,
+            editing::NewRegion::Formula(_) | editing::NewRegion::Table(_, _)
+        );
         let (xml, id) = editing::insert_region(&self.xml, at.x, at.y, region)?;
         let xml = match size {
             Some(size) => editing::grow_formula_region(&xml, &id, size.x, size.y)?,
@@ -1046,7 +1049,7 @@ impl Worksheet {
     }
 
     fn apply_formula(&mut self, index: usize, source: &str) -> Calc<()> {
-        self.apply_formula_sized(index, source, None)
+        self.apply_formula_sized(index, source, None, None)
     }
 
     fn apply_formula_sized(
@@ -1054,6 +1057,7 @@ impl Worksheet {
         index: usize,
         source: &str,
         size: Option<egui::Vec2>,
+        table_headers: Option<&[String]>,
     ) -> Calc<()> {
         self.require_region_edit(index)?;
         let edit = self
@@ -1062,7 +1066,11 @@ impl Worksheet {
             .get(index)
             .and_then(|region| region.visual.editor.as_ref())
             .ok_or("выберите численную формулу на листе")?;
-        if edit.source.as_deref() == Some(source.trim()) && !self.sheet.edited(index) {
+        let region = &self.sheet.regions[index];
+        if edit.source.as_deref() == Some(source.trim())
+            && !self.sheet.edited(index)
+            && table_headers.is_none_or(|headers| headers == region.visual.table_headers)
+        {
             return Ok(());
         }
         let (edited, matrix_size) = edit.replacement_with_matrix_size(&self.xml, source)?;
@@ -1081,6 +1089,10 @@ impl Worksheet {
                 size.x,
                 size.y,
             )?,
+            None => xml,
+        };
+        let xml = match table_headers {
+            Some(headers) => editing::set_table_headers(&xml, &region.source_id, headers)?,
             None => xml,
         };
         let candidate = self.rebuild(&xml, Some(index))?;
@@ -1472,7 +1484,7 @@ struct TableFile {
     options: data_io::TableImportOptions,
     xlsx_sheet: String,
     xlsx_range: String,
-    xlsx_headers: bool,
+    headers: bool,
     needs_read: bool,
 }
 
@@ -1482,6 +1494,7 @@ struct TableEditor {
     rows: usize,
     cols: usize,
     cells: Vec<String>,
+    mixed: bool,
     replace_region: Option<usize>,
     error: Option<String>,
     file: Option<TableFile>,
@@ -1500,6 +1513,7 @@ impl TableEditor {
             rows: table.rows,
             cols: table.cols,
             cells,
+            mixed: false,
             replace_region,
             error: None,
             file: None,
@@ -1511,12 +1525,15 @@ impl TableEditor {
     }
 
     fn load_file(&mut self, path: PathBuf) {
+        if data_io::is_prn_path(&path) {
+            self.mixed = false;
+        }
         self.file = Some(TableFile {
             path,
             options: data_io::TableImportOptions::default(),
             xlsx_sheet: String::new(),
             xlsx_range: String::new(),
-            xlsx_headers: false,
+            headers: false,
             needs_read: true,
         });
         self.read_file();
@@ -1532,11 +1549,14 @@ impl TableEditor {
                 data_io::XlsxImportOptions {
                     sheet: &file.xlsx_sheet,
                     range: &file.xlsx_range,
-                    headers: file.xlsx_headers,
+                    headers: file.headers,
+                    mixed: self.mixed,
                 },
             )
+        } else if self.mixed {
+            data_io::read_mixed_csv_file(&file.path, file.options, file.headers)
         } else {
-            data_io::read_table_file(&file.path, file.options)
+            data_io::read_table_file(&file.path, file.options).map(Into::into)
         };
         match result {
             Ok(loaded) => {
@@ -1545,9 +1565,9 @@ impl TableEditor {
                 self.rows = loaded.rows;
                 self.cols = loaded.cols;
                 self.cells = loaded
-                    .values
+                    .cells
                     .into_iter()
-                    .map(|value| value.to_string())
+                    .map(|cell| cell.editor_text())
                     .collect();
                 self.error = None;
             }
@@ -1564,7 +1584,8 @@ impl TableEditor {
         if new_rows == self.rows && new_cols == self.cols {
             return;
         }
-        let mut next = vec!["0".to_owned(); new_rows * new_cols];
+        let default = if self.mixed { "" } else { "0" };
+        let mut next = vec![default.to_owned(); new_rows * new_cols];
         for r in 0..self.rows.min(new_rows) {
             for c in 0..self.cols.min(new_cols) {
                 next[r * new_cols + c] = self.cells[r * self.cols + c].clone();
@@ -1579,6 +1600,19 @@ impl TableEditor {
     }
 
     fn to_formula(&self) -> Calc<String> {
+        if self.mixed {
+            return data_io::DataTable {
+                headers: Vec::new(),
+                rows: self.rows,
+                cols: self.cols,
+                cells: self
+                    .cells
+                    .iter()
+                    .map(|cell| data_io::TableCell::from_editor(cell))
+                    .collect(),
+            }
+            .to_formula(&self.name);
+        }
         let mut values = Vec::with_capacity(self.cells.len());
         for (idx, cell) in self.cells.iter().enumerate() {
             let r = idx / self.cols + 1;
@@ -4099,7 +4133,8 @@ impl Workbench {
                     math.to_source()
                 };
                 if let Some(existing) = insert.replace_formula {
-                    self.document.apply_formula_sized(existing, &source, size)?;
+                    self.document
+                        .apply_formula_sized(existing, &source, size, None)?;
                     existing
                 } else {
                     self.document.insert_sized(
@@ -4639,17 +4674,26 @@ impl Workbench {
         if !self.can_edit_region(index) {
             return;
         }
-        let Some((rows, cols, values)) = self.document.sheet.region_real_matrix(index) else {
+        let Some((rows, cols, mixed, cells)) = self.document.sheet.region_table(index) else {
             return;
         };
         let name = self.document.sheet.regions[index].label.clone();
-        let table = data_io::CsvTable {
-            headers: Vec::new(),
+        let headers = &self.document.sheet.regions[index].visual.table_headers;
+        self.table_editor = Some(TableEditor {
+            name,
+            headers: if headers.len() == cols {
+                headers.clone()
+            } else {
+                Vec::new()
+            },
             rows,
             cols,
-            values,
-        };
-        self.table_editor = Some(TableEditor::from_csv(name, table, Some(index)));
+            cells: cells.into_iter().map(|cell| cell.editor_text()).collect(),
+            mixed,
+            replace_region: Some(index),
+            error: None,
+            file: None,
+        });
     }
 
     fn import_csv_from_picker(&mut self) {
@@ -4720,7 +4764,7 @@ impl Workbench {
         let result = if prn {
             sheet.export_prn(index)
         } else {
-            sheet.export_csv(index, ',', self.document.precision)
+            sheet.export_csv_with_headers(index, ',', self.document.precision)
         };
         match result.and_then(|table| data_io::write_csv_file(&path, &table)) {
             Ok(()) => {
@@ -4736,12 +4780,13 @@ impl Workbench {
         let formula = table.to_formula()?;
         let before = self.document.snapshot();
         let index = if let Some(existing) = table.replace_region {
-            self.document.apply_formula(existing, &formula)?;
+            self.document
+                .apply_formula_sized(existing, &formula, None, Some(&table.headers))?;
             existing
         } else {
             let at = self.position_for_insert();
             self.document
-                .insert(at, editing::NewRegion::Formula(&formula))?
+                .insert(at, editing::NewRegion::Table(&formula, &table.headers))?
         };
         self.record_undo(before);
         self.selected = None;
@@ -4775,6 +4820,22 @@ impl Workbench {
                     }
                 });
             });
+            let allow_mixed = table
+                .file
+                .as_ref()
+                .is_none_or(|file| !data_io::is_prn_path(&file.path));
+            if ui
+                .add_enabled(
+                    allow_mixed,
+                    egui::Checkbox::new(&mut table.mixed, "Разрешить текст и пустые ячейки"),
+                )
+                .changed()
+            {
+                if let Some(file) = &mut table.file {
+                    file.needs_read = true;
+                }
+                table.error = None;
+            }
             if let Some(file) = &mut table.file {
                 use data_io::TableEncoding::*;
                 let encodings = [
@@ -4804,7 +4865,7 @@ impl Workbench {
                                 .desired_width(82.)
                                 .hint_text("A1:D8"),
                         );
-                        let headers = ui.checkbox(&mut file.xlsx_headers, "Заголовки");
+                        let headers = ui.checkbox(&mut file.headers, "Заголовки");
                         if sheet.changed() || range.changed() || headers.changed() {
                             file.needs_read = true;
                             table.error = None;
@@ -4848,7 +4909,12 @@ impl Workbench {
                                     }
                                 });
                         }
-                        if before != (file.options.encoding, file.options.delimiter) {
+                        let headers_changed = table.mixed
+                            && !data_io::is_prn_path(&file.path)
+                            && ui.checkbox(&mut file.headers, "Заголовки").changed();
+                        if headers_changed
+                            || before != (file.options.encoding, file.options.delimiter)
+                        {
                             file.needs_read = true;
                             table.error = None;
                         }
@@ -4897,18 +4963,21 @@ impl Workbench {
                         .show(ui, |ui| {
                             ui.label(RichText::new("#").color(tool_ribbon::TEXT_MUTED).size(11.));
                             for c in 0..table.cols {
-                                let hdr = table
-                                    .headers
-                                    .get(c)
-                                    .filter(|h| !h.is_empty())
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("col {c}"));
-                                ui.label(
-                                    RichText::new(hdr)
-                                        .strong()
-                                        .size(11.5)
-                                        .color(tool_ribbon::BLUE_ACCENT_BORDER),
-                                );
+                                let label = format!("col {c}");
+                                if let Some(header) = table.headers.get_mut(c) {
+                                    ui.add(
+                                        TextEdit::singleline(header)
+                                            .desired_width(68.)
+                                            .hint_text(label),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(label)
+                                            .strong()
+                                            .size(11.5)
+                                            .color(tool_ribbon::BLUE_ACCENT_BORDER),
+                                    );
+                                }
                             }
                             ui.end_row();
                             for r in 0..table.rows {
@@ -7992,7 +8061,7 @@ impl Workbench {
                 region.visual.editor.as_ref().is_some_and(|editor| {
                     !editor.native_symbolic_commands && editor.source.is_some()
                 });
-            let table = editable_formula && self.document.sheet.region_real_matrix(index).is_some();
+            let table = editable_formula && self.document.sheet.region_table(index).is_some();
             if editable_text && ui.button("Текст и оформление…").clicked() {
                 ui.close();
                 self.edit_text(index);
@@ -12717,7 +12786,7 @@ mod tests {
         let file = editor.file.as_mut().unwrap();
         file.xlsx_sheet = "Data Set".into();
         file.xlsx_range = "B2:C5".into();
-        file.xlsx_headers = true;
+        file.headers = true;
         editor.read_file();
         assert!(editor.file.as_ref().unwrap().needs_read);
         assert!(editor.error.as_deref().unwrap().contains("C5"));
@@ -12754,6 +12823,76 @@ mod tests {
         assert_eq!(
             reopened.plots[&plot].curves.as_ref().unwrap()[0].1,
             expected
+        );
+    }
+
+    #[test]
+    fn mixed_table_reopens_with_headers_and_chart_gaps() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let csv = "Time;Value;\"Note\r\ntext\"\n0;1;\"007\"\n1;;\"A & \"\"B\"\"\"\n2;4;\"x\"\n";
+        let imported = data_io::parse_mixed_csv(csv, Some(';'), true).unwrap();
+        let mut editor = TableEditor::empty("Data", imported.rows, imported.cols);
+        editor.mixed = true;
+        editor.headers = imported.headers.clone();
+        editor.cells = imported
+            .cells
+            .iter()
+            .map(|cell| cell.editor_text())
+            .collect();
+        app.commit_table(&editor).unwrap();
+        for (top, formula) in [
+            (100., "X := col(Data, 0)"),
+            (135., "Y := col(Data, 1)"),
+            (170., "Data[1, 2] ="),
+        ] {
+            app.document
+                .insert(Pos2::new(12., top), editing::NewRegion::Formula(formula))
+                .unwrap();
+        }
+        assert_eq!(app.document.sheet.display(3).unwrap(), "\"A & \"\"B\"\"\"");
+        let plot = app
+            .document
+            .insert(
+                Pos2::new(12., 210.),
+                editing::NewRegion::Chart(&editing::ChartSpec::Vectors {
+                    x: "X".into(),
+                    y: "Y".into(),
+                }),
+            )
+            .unwrap();
+        let expected = [Some([0., 1.]), None, Some([2., 4.])];
+        assert_eq!(
+            app.document.plots[&plot].curves.as_ref().unwrap()[0].1,
+            expected
+        );
+        app.replace(
+            Worksheet::load(&app.document.export().unwrap(), "Копия".into(), None).unwrap(),
+        );
+        app.open_table_for_region(0);
+        let mut editor = app.table_editor.take().unwrap();
+        assert!(editor.mixed);
+        assert_eq!(editor.headers, imported.headers);
+        let saved = app
+            .document
+            .sheet
+            .export_csv_with_headers(0, ';', None)
+            .unwrap();
+        assert_eq!(
+            data_io::parse_mixed_csv(&saved, Some(';'), true).unwrap(),
+            imported
+        );
+        assert!(app.document.sheet.export_prn(0).is_err());
+        editor.headers[0] = "Seconds".into();
+        editor.cells[4] = "3.5".into();
+        app.commit_table(&editor).unwrap();
+        assert_eq!(
+            app.document.sheet.regions[0].visual.table_headers[0],
+            "Seconds"
+        );
+        assert_eq!(
+            app.document.plots[&plot].curves.as_ref().unwrap()[0].1[1],
+            Some([1., 3.5])
         );
     }
 
