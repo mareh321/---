@@ -3,8 +3,9 @@ use eframe::egui::{
 };
 use list_rs::{
     editing::{
-        stem_base_fraction, AxisNumber, AxisPlacement, ChartAppearance, ChartLine, ChartMarker,
-        ChartOptions, ChartSpec, ChartTraceStyle, LegendPlacement, SecondaryAxis,
+        chart_column_width, stem_base_fraction, AxisNumber, AxisPlacement, ChartAppearance,
+        ChartLine, ChartMarker, ChartOptions, ChartSpec, ChartTraceStyle, LegendPlacement,
+        SecondaryAxis,
     },
     number, Calc,
 };
@@ -510,7 +511,8 @@ impl Draft {
                     .on_hover_text("Один масштаб для X и левой оси Y.");
             }
             ChartTab::Traces => {
-                let show_y2 = self.show_y2 && self.mode != DraftMode::Polar;
+                let is_polar = self.mode == DraftMode::Polar;
+                let show_y2 = self.show_y2 && !is_polar;
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.show_legend, "Показывать легенду");
                     ui.checkbox(&mut self.markers, "Маркеры точек")
@@ -561,19 +563,26 @@ impl Draft {
                                             .desired_width(118.)
                                             .char_limit(120),
                                     );
+                                    let line = trace.line.for_plot(is_polar);
                                     let name = ChartLine::ALL
                                         .iter()
-                                        .find(|(style, _)| *style == trace.line)
+                                        .find(|(style, _)| *style == line)
                                         .map_or("", |(_, name)| *name);
                                     egui::ComboBox::from_id_salt(("trace_line", i))
                                         .selected_text(name)
                                         .show_ui(ui, |ui| {
                                             for (style, name) in ChartLine::ALL {
-                                                ui.selectable_value(&mut trace.line, style, name);
+                                                if style.for_plot(is_polar) == style {
+                                                    ui.selectable_value(
+                                                        &mut trace.line,
+                                                        style,
+                                                        name,
+                                                    );
+                                                }
                                             }
                                         });
                                     ui.add_enabled(
-                                        trace.line != ChartLine::Points,
+                                        !matches!(line, ChartLine::Points | ChartLine::Columns),
                                         egui::DragValue::new(&mut trace.width)
                                             .range(0..=8)
                                             .custom_formatter(|value, _| {
@@ -1354,6 +1363,7 @@ pub fn draw(
     let default_style = ChartTraceStyle::default();
     for (series, (_, points)) in curves.iter().enumerate() {
         let style = appearance.traces.get(series).unwrap_or(&default_style);
+        let line = style.line.for_plot(is_polar);
         let secondary = options.trace_uses_y2(series, is_polar);
         let y_axis = if secondary { 2 } else { 1 };
         let color = style
@@ -1373,6 +1383,16 @@ pub fn draw(
         let stroke = Stroke::new(style.line_width(1.7), color);
         let baseline = grid.bottom()
             - grid.height() * stem_base_fraction(bounds[y_axis], logarithmic[y_axis]) as f32;
+        let column_width = if line == ChartLine::Columns {
+            chart_column_width(
+                points.iter().flatten().filter_map(|&point| {
+                    transform.project(point, secondary).map(|p| f64::from(p.x))
+                }),
+                f64::from(grid.width()),
+            ) as f32
+        } else {
+            0.
+        };
         let polar_origin = is_polar
             .then(|| transform.project([0., 0.], false))
             .flatten();
@@ -1398,10 +1418,21 @@ pub fn draw(
                         markers.push((pixel, diameter, shape));
                     }
                     drawn_pts += 1;
-                    match style.line {
+                    match line {
                         ChartLine::Stems => {
                             let base = polar_origin.unwrap_or(Pos2::new(pixel.x, baseline));
                             canvas.line_segment([base, pixel], stroke);
+                        }
+                        ChartLine::Columns => {
+                            let half = column_width / 2.;
+                            canvas.rect_filled(
+                                Rect::from_two_pos(
+                                    Pos2::new(pixel.x - half, baseline),
+                                    Pos2::new(pixel.x + half, pixel.y),
+                                ),
+                                0.,
+                                color,
+                            );
                         }
                         ChartLine::Points => {}
                         _ => {
@@ -1547,7 +1578,7 @@ pub fn draw(
                 Pos2::new(label_at.x + 12., swatch_y),
             ];
             let stroke = Stroke::new(style.line_width(2.), color);
-            match style.line {
+            match style.line.for_plot(is_polar) {
                 ChartLine::Points => {}
                 ChartLine::Dashed => {
                     swatch_painter.extend(Shape::dashed_line(&swatch, stroke, 4., 3.));
@@ -1569,6 +1600,18 @@ pub fn draw(
                         swatch_painter.line_segment(
                             [Pos2::new(x, swatch_y + 4.), Pos2::new(x, swatch_y - 3.)],
                             stroke,
+                        );
+                    }
+                }
+                ChartLine::Columns => {
+                    for x in [label_at.x + 3., label_at.x + 9.] {
+                        swatch_painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(x - 2., swatch_y - 4.),
+                                Pos2::new(x + 2., swatch_y + 4.),
+                            ),
+                            0.,
+                            color,
                         );
                     }
                 }
@@ -1605,7 +1648,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chart_draws_steps_and_radial_stems() {
+    fn chart_draws_steps_radial_stems_and_columns() {
         let ctx = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(430., 320.));
         let curves = Ok(vec![(
@@ -1619,7 +1662,7 @@ mod tests {
             ],
         )]);
         let color = Color32::from_rgb(15, 25, 30);
-        for line in [ChartLine::Steps, ChartLine::Stems] {
+        for line in [ChartLine::Steps, ChartLine::Stems, ChartLine::Columns] {
             let mut options = ChartOptions {
                 show_legend: false,
                 ..Default::default()
@@ -1672,6 +1715,21 @@ mod tests {
                     .collect();
                 assert_eq!(stems.len(), 4);
                 assert!(stems.iter().all(|pts| Some(pts[0]) == origin));
+            } else if line == ChartLine::Columns {
+                let columns: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Rect(rect) if rect.fill == color => Some(rect.rect),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(columns.len(), 4);
+                assert!(columns
+                    .iter()
+                    .all(|rect| rect.bottom() == columns[0].bottom()
+                        && rect.width() > 1.
+                        && rect.height() > 0.));
             } else {
                 let paths: Vec<_> = output
                     .shapes

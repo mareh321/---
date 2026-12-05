@@ -996,16 +996,26 @@ pub enum ChartLine {
     Points,
     Steps,
     Stems,
+    Columns,
 }
 
 impl ChartLine {
-    pub const ALL: [(Self, &'static str); 5] = [
+    pub const ALL: [(Self, &'static str); 6] = [
         (Self::Solid, "Сплошная"),
         (Self::Dashed, "Штриховая"),
         (Self::Points, "Точки"),
         (Self::Steps, "Ступени"),
         (Self::Stems, "Стержни"),
+        (Self::Columns, "Столбцы"),
     ];
+
+    pub fn for_plot(self, is_polar: bool) -> Self {
+        if self == Self::Columns && is_polar {
+            Self::Stems
+        } else {
+            self
+        }
+    }
 }
 
 /// Fraction from the lower edge for a stem's zero or visible baseline.
@@ -1015,6 +1025,18 @@ pub fn stem_base_fraction([min, max]: [f64; 2], logarithmic: bool) -> f64 {
     } else {
         ((-min) / (max - min)).clamp(0., 1.)
     }
+}
+
+/// Common width for columns in one trace, measured in projected X coordinates.
+pub fn chart_column_width(xs: impl Iterator<Item = f64>, plot_width: f64) -> f64 {
+    let mut xs: Vec<_> = xs.collect();
+    xs.sort_unstable_by(f64::total_cmp);
+    let spacing = xs
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|&gap| gap > 0.)
+        .fold(f64::INFINITY, f64::min);
+    (spacing * 0.7).min(plot_width * 0.05).max(1.)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1406,6 +1428,7 @@ impl ChartAppearance {
                 ChartLine::Points => "points",
                 ChartLine::Steps => "steps",
                 ChartLine::Stems => "stems",
+                ChartLine::Columns => "columns",
             };
             out.push_str(&format!(" trace-{i}-line=\"{line}\""));
         }
@@ -1483,6 +1506,7 @@ impl ChartAppearance {
                 Some("points") => ChartLine::Points,
                 Some("steps") => ChartLine::Steps,
                 Some("stems") => ChartLine::Stems,
+                Some("columns") => ChartLine::Columns,
                 _ => ChartLine::Solid,
             };
         }
@@ -1674,11 +1698,10 @@ impl ChartOptions {
         let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 3];
         for (series, points) in curves {
             let y_axis = 1 + usize::from(self.trace_uses_y2(series, is_polar));
-            let include_zero = self
-                .appearance
-                .traces
-                .get(series)
-                .is_some_and(|style| style.line == ChartLine::Stems);
+            let include_zero =
+                self.appearance.traces.get(series).is_some_and(|style| {
+                    matches!(style.line, ChartLine::Stems | ChartLine::Columns)
+                });
             let mut has_samples = false;
             for &[x, y] in points.iter().flatten() {
                 if let (Some(x), Some(y)) = (map(x, log[0]), map(y, log[y_axis])) {
