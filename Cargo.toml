@@ -6,7 +6,7 @@ default-run = "list-rs"
 
 [features]
 default = []
-mcp = ["dep:url", "dep:image", "dep:resvg"]
+mcp = ["dep:url", "dep:image", "dep:resvg", "dep:calamine"]
 desktop = ["dep:arboard", "dep:eframe", "dep:rfd", "dep:windows", "mcp"]
 
 [[bin]]
@@ -21,6 +21,7 @@ required-features = ["mcp"]
 
 [dependencies]
 url = { version = "2.5", optional = true }
+calamine = { version = "0.39", optional = true }
 roxmltree = { version = "0.21.1", default-features = false, features = ["std", "positions"] }
 num-complex = "0.4.6"
 flate2 = "1.1"

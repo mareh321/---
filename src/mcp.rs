@@ -956,9 +956,39 @@ impl McpServer {
                 )
             }
         };
-        let table = if let Some(path) = args.get("path").and_then(Json::as_str) {
+        let path = args.get("path").and_then(Json::as_str).map(Path::new);
+        let table = if let Some(path) = path.filter(|path| data_io::is_xlsx_path(path)) {
+            if encoding != Auto || delimiter.is_some() {
+                return Err("Для XLSX кодировка и разделитель не задаются".into());
+            }
+            let text = |key| match args.get(key) {
+                None => Ok(""),
+                Some(value) => value
+                    .as_str()
+                    .ok_or_else(|| format!("{key} должен быть строкой")),
+            };
+            let headers = match args.get("headers") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or("headers должен быть логическим значением")?,
+            };
+            data_io::read_xlsx_file(
+                path,
+                data_io::XlsxImportOptions {
+                    sheet: text("sheet")?,
+                    range: text("range")?,
+                    headers,
+                },
+            )?
+        } else if ["sheet", "range", "headers"]
+            .iter()
+            .any(|key| args.get(key).is_some())
+        {
+            return Err("sheet, range и headers применяются только к файлу XLSX".into());
+        } else if let Some(path) = path {
             data_io::read_table_file(
-                Path::new(path),
+                path,
                 data_io::TableImportOptions {
                     encoding,
                     delimiter,
@@ -1519,11 +1549,14 @@ fn tools_schema() -> Json {
         ),
         tool_def(
             "import_csv",
-            "Импортировать числовую таблицу CSV или TSV из строки, либо CSV, TSV или PRN из файла, как матрицу на текущий лист.",
+            "Импортировать числовую таблицу CSV, TSV, PRN или XLSX как матрицу на текущий лист.",
             vec![
                 ("name", prop("string", "Имя переменной матрицы (например Data)")),
-                ("path", prop("string", "Путь к файлу CSV, TSV или PRN")),
+                ("path", prop("string", "Путь к файлу CSV, TSV, PRN или XLSX")),
                 ("csv_text", prop("string", "Содержимое CSV строкой (если не задан path)")),
+                ("sheet", prop("string", "Лист XLSX. По умолчанию первый лист данных")),
+                ("range", prop("string", "Диапазон XLSX в нотации A1, например B2:D10")),
+                ("headers", prop("boolean", "Использовать первую строку диапазона XLSX как заголовки")),
                 ("encoding", prop("string", "Кодировка файла: auto, utf-8, utf-16 (с BOM), windows-1251")),
                 ("delimiter", prop("string", "Разделитель CSV/TSV: auto, запятая, точка с запятой или табуляция")),
                 ("left", prop("number", "Координата X")),

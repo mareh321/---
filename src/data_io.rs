@@ -2,6 +2,13 @@ use crate::eval::MAX_CELLS;
 use crate::value::{display_number_precision, Calc};
 use std::{io::Read, path::Path};
 
+#[cfg(feature = "mcp")]
+mod xlsx;
+#[cfg(feature = "mcp")]
+pub use xlsx::{is_xlsx_path, read_xlsx_file, XlsxImportOptions};
+
+const TABLE_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum TableEncoding {
     #[default]
@@ -367,12 +374,11 @@ pub fn read_table_file(path: &Path, options: TableImportOptions) -> Calc<CsvTabl
     if prn && options.delimiter.is_some() {
         return Err("в PRN разделителями служат пробелы и табуляция".into());
     }
-    const LIMIT: u64 = 16 * 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
-        .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+        .and_then(|file| file.take(TABLE_FILE_LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    if bytes.len() as u64 > LIMIT {
+    if bytes.len() as u64 > TABLE_FILE_LIMIT {
         return Err("размер файла таблицы превышает 16 МиБ".into());
     }
     let text = decode_table_text(&bytes, options.encoding)?;

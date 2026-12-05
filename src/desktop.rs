@@ -1470,6 +1470,9 @@ struct FormulaEditor {
 struct TableFile {
     path: PathBuf,
     options: data_io::TableImportOptions,
+    xlsx_sheet: String,
+    xlsx_range: String,
+    xlsx_headers: bool,
     needs_read: bool,
 }
 
@@ -1511,6 +1514,9 @@ impl TableEditor {
         self.file = Some(TableFile {
             path,
             options: data_io::TableImportOptions::default(),
+            xlsx_sheet: String::new(),
+            xlsx_range: String::new(),
+            xlsx_headers: false,
             needs_read: true,
         });
         self.read_file();
@@ -1520,7 +1526,19 @@ impl TableEditor {
         let Some(file) = &mut self.file else {
             return;
         };
-        match data_io::read_table_file(&file.path, file.options) {
+        let result = if data_io::is_xlsx_path(&file.path) {
+            data_io::read_xlsx_file(
+                &file.path,
+                data_io::XlsxImportOptions {
+                    sheet: &file.xlsx_sheet,
+                    range: &file.xlsx_range,
+                    headers: file.xlsx_headers,
+                },
+            )
+        } else {
+            data_io::read_table_file(&file.path, file.options)
+        };
+        match result {
             Ok(loaded) => {
                 file.needs_read = false;
                 self.headers = loaded.headers;
@@ -4636,7 +4654,10 @@ impl Workbench {
 
     fn import_csv_from_picker(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Таблица CSV, TSV или PRN", &["csv", "txt", "tsv", "prn"])
+            .add_filter(
+                "Таблицы CSV, TSV, PRN и XLSX",
+                &["csv", "txt", "tsv", "prn", "xlsx"],
+            )
             .pick_file()
         else {
             return;
@@ -4769,44 +4790,71 @@ impl Workbench {
                     (Some('\t'), "Табуляция"),
                 ];
                 ui.label(file_name(&file.path));
-                ui.horizontal(|ui| {
-                    let before = (file.options.encoding, file.options.delimiter);
-                    ui.label("Кодировка");
-                    let label = encodings
-                        .iter()
-                        .find(|(value, _)| *value == before.0)
-                        .unwrap()
-                        .1;
-                    egui::ComboBox::from_id_salt("table_encoding")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            for (value, label) in encodings {
-                                ui.selectable_value(&mut file.options.encoding, value, label);
-                            }
-                        });
-                    if data_io::is_prn_path(&file.path) {
-                        ui.label("Пробелы и табуляция");
-                    } else {
-                        ui.label("Разделитель");
-                        let label = delimiters
+                if data_io::is_xlsx_path(&file.path) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Лист");
+                        let sheet = ui.add(
+                            TextEdit::singleline(&mut file.xlsx_sheet)
+                                .desired_width(112.)
+                                .hint_text("Первый лист"),
+                        );
+                        ui.label("Диапазон");
+                        let range = ui.add(
+                            TextEdit::singleline(&mut file.xlsx_range)
+                                .desired_width(82.)
+                                .hint_text("A1:D8"),
+                        );
+                        let headers = ui.checkbox(&mut file.xlsx_headers, "Заголовки");
+                        if sheet.changed() || range.changed() || headers.changed() {
+                            file.needs_read = true;
+                            table.error = None;
+                        }
+                        read_file = ui.button("Перечитать").clicked();
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        let before = (file.options.encoding, file.options.delimiter);
+                        ui.label("Кодировка");
+                        let label = encodings
                             .iter()
-                            .find(|(value, _)| *value == before.1)
+                            .find(|(value, _)| *value == before.0)
                             .unwrap()
                             .1;
-                        egui::ComboBox::from_id_salt("table_delimiter")
+                        egui::ComboBox::from_id_salt("table_encoding")
                             .selected_text(label)
                             .show_ui(ui, |ui| {
-                                for (value, label) in delimiters {
-                                    ui.selectable_value(&mut file.options.delimiter, value, label);
+                                for (value, label) in encodings {
+                                    ui.selectable_value(&mut file.options.encoding, value, label);
                                 }
                             });
-                    }
-                    if before != (file.options.encoding, file.options.delimiter) {
-                        file.needs_read = true;
-                        table.error = None;
-                    }
-                    read_file = ui.button("Перечитать").clicked();
-                });
+                        if data_io::is_prn_path(&file.path) {
+                            ui.label("Пробелы и табуляция");
+                        } else {
+                            ui.label("Разделитель");
+                            let label = delimiters
+                                .iter()
+                                .find(|(value, _)| *value == before.1)
+                                .unwrap()
+                                .1;
+                            egui::ComboBox::from_id_salt("table_delimiter")
+                                .selected_text(label)
+                                .show_ui(ui, |ui| {
+                                    for (value, label) in delimiters {
+                                        ui.selectable_value(
+                                            &mut file.options.delimiter,
+                                            value,
+                                            label,
+                                        );
+                                    }
+                                });
+                        }
+                        if before != (file.options.encoding, file.options.delimiter) {
+                            file.needs_read = true;
+                            table.error = None;
+                        }
+                        read_file = ui.button("Перечитать").clicked();
+                    });
+                }
             }
             ui.add_space(4.);
             ui.horizontal(|ui| {
@@ -4896,7 +4944,10 @@ impl Workbench {
         });
         if load_csv {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Таблица CSV, TSV или PRN", &["csv", "txt", "tsv", "prn"])
+                .add_filter(
+                    "Таблицы CSV, TSV, PRN и XLSX",
+                    &["csv", "txt", "tsv", "prn", "xlsx"],
+                )
                 .pick_file()
             {
                 table.load_file(path);
@@ -12653,6 +12704,57 @@ mod tests {
         // Export computed column Y to CSV with chosen precision
         let csv = app.document.sheet.export_csv(y_idx, ';', Some(4)).unwrap();
         assert_eq!(csv, "0\n4\n16\n");
+    }
+
+    #[test]
+    fn xlsx_table_import_chart_and_reimport_pipeline() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/table-import.xlsx");
+        let mut editor = TableEditor::empty("Data", 1, 1);
+        editor.load_file(path);
+        assert_eq!(editor.cells, ["99"]);
+        let file = editor.file.as_mut().unwrap();
+        file.xlsx_sheet = "Data Set".into();
+        file.xlsx_range = "B2:C5".into();
+        file.xlsx_headers = true;
+        editor.read_file();
+        assert!(editor.file.as_ref().unwrap().needs_read);
+        assert!(editor.error.as_deref().unwrap().contains("C5"));
+        editor.file.as_mut().unwrap().xlsx_range = "B2:C4".into();
+        editor.read_file();
+        assert!(!editor.file.as_ref().unwrap().needs_read);
+        assert_eq!(editor.headers, ["Time", "Signal"]);
+        app.commit_table(&editor).unwrap();
+        for (top, formula) in [(80., "X := col(Data, 0)"), (120., "Y := col(Data, 1) * 2")] {
+            app.document
+                .insert(Pos2::new(12., top), editing::NewRegion::Formula(formula))
+                .unwrap();
+        }
+        let plot = app
+            .document
+            .insert(
+                Pos2::new(12., 160.),
+                editing::NewRegion::Chart(&editing::ChartSpec::Vectors {
+                    x: "X".into(),
+                    y: "Y".into(),
+                }),
+            )
+            .unwrap();
+        let expected = [Some([1., 9.]), Some([2., 15.])];
+        assert_eq!(
+            app.document.plots[&plot].curves.as_ref().unwrap()[0].1,
+            expected
+        );
+        let csv = app.document.sheet.export_csv(2, ',', None).unwrap();
+        let reimported = data_io::parse_csv(&csv).unwrap();
+        assert_eq!(reimported.values, [9., 15.]);
+        let reopened =
+            Worksheet::load(&app.document.export().unwrap(), "Копия".into(), None).unwrap();
+        assert_eq!(
+            reopened.plots[&plot].curves.as_ref().unwrap()[0].1,
+            expected
+        );
     }
 
     #[test]

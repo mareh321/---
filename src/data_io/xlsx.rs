@@ -1,0 +1,215 @@
+use super::{CsvTable, MAX_CELLS, TABLE_FILE_LIMIT};
+use crate::value::Calc;
+use calamine::{DataRef, Reader, SheetType, Xlsx};
+use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
+
+#[derive(Clone, Copy, Default)]
+pub struct XlsxImportOptions<'a> {
+    pub sheet: &'a str,
+    pub range: &'a str,
+    pub headers: bool,
+}
+
+pub fn is_xlsx_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+}
+
+type Position = (u32, u32);
+
+fn cell_position(text: &str) -> Option<Position> {
+    let text = text.trim();
+    let text = text.strip_prefix('$').unwrap_or(text);
+    let split = text.find(|c: char| !c.is_ascii_alphabetic())?;
+    let (letters, digits) = text.split_at(split);
+    if letters.is_empty() || letters.len() > 3 {
+        return None;
+    }
+    let col = letters.bytes().fold(0_u32, |col, b| {
+        col * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1)
+    });
+    let digits = digits.strip_prefix('$').unwrap_or(digits);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let row: u32 = digits.parse().ok()?;
+    (row > 0 && row <= 1_048_576 && col <= 16_384).then(|| (row - 1, col - 1))
+}
+
+fn cell_name((row, mut col): Position) -> String {
+    let mut letters = Vec::new();
+    loop {
+        letters.push(char::from(b'A' + (col % 26) as u8));
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    let letters: String = letters.into_iter().rev().collect();
+    format!("{letters}{}", row + 1)
+}
+
+fn parse_range(text: &str) -> Calc<(Position, Position)> {
+    let (start, end) = text.split_once(':').unwrap_or((text, text));
+    let start = cell_position(start);
+    let end = cell_position(end);
+    match (start, end) {
+        (Some(a), Some(b)) if a.0 <= b.0 && a.1 <= b.1 => Ok((a, b)),
+        _ => Err("Укажите диапазон Excel в порядке от левой верхней ячейки, например A1:D8".into()),
+    }
+}
+
+fn size((first, last): (Position, Position)) -> Calc<(usize, usize)> {
+    let rows = (last.0 - first.0 + 1) as usize;
+    let cols = (last.1 - first.1 + 1) as usize;
+    if rows.checked_mul(cols).is_none_or(|n| n > MAX_CELLS) {
+        return Err("Диапазон Excel слишком велик. Выберите меньший диапазон".into());
+    }
+    Ok((rows, cols))
+}
+
+pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<CsvTable> {
+    let open_error = |error| format!("{}: {error}", path.display());
+    let file = File::open(path).map_err(open_error)?;
+    if file.metadata().map_err(open_error)?.len() > TABLE_FILE_LIMIT {
+        return Err("размер файла таблицы превышает 16 МиБ".into());
+    }
+    let mut workbook = Xlsx::new(BufReader::new(file))
+        .map_err(|error| format!("Не удалось прочитать XLSX: {error}"))?;
+    let selected = options.sheet.trim();
+    let worksheet = workbook
+        .sheets_metadata()
+        .iter()
+        .find(|sheet| {
+            sheet.typ == SheetType::WorkSheet && (selected.is_empty() || sheet.name == selected)
+        })
+        .ok_or_else(|| {
+            if selected.is_empty() {
+                "В книге XLSX нет листов данных".into()
+            } else {
+                format!("В книге XLSX нет листа «{selected}»")
+            }
+        })?
+        .name
+        .clone();
+    let range = if options.range.trim().is_empty() {
+        None
+    } else {
+        let range = parse_range(options.range)?;
+        size(range)?;
+        Some(range)
+    };
+    let mut source = workbook
+        .worksheet_cells_reader(&worksheet)
+        .map_err(|error| format!("Лист «{worksheet}»: {error}"))?;
+    let mut cells = HashMap::new();
+    let mut first = (u32::MAX, u32::MAX);
+    let mut last = (0, 0);
+    while let Some(cell) = source
+        .next_cell()
+        .map_err(|error| format!("Лист «{worksheet}»: {error}"))?
+    {
+        let pos = cell.get_position();
+        if range
+            .is_some_and(|(lo, hi)| pos.0 < lo.0 || pos.0 > hi.0 || pos.1 < lo.1 || pos.1 > hi.1)
+            || *cell.get_value() == DataRef::Empty
+        {
+            continue;
+        }
+        if range.is_none() {
+            first = (first.0.min(pos.0), first.1.min(pos.1));
+            last = (last.0.max(pos.0), last.1.max(pos.1));
+            size((first, last))?;
+        }
+        cells.insert(pos, cell);
+    }
+    if cells.is_empty() {
+        return Err(format!("Лист «{worksheet}»: выбранный диапазон пуст"));
+    }
+    let (first, last) = range.unwrap_or((first, last));
+    let (height, cols) = size((first, last))?;
+    let rows = height - usize::from(options.headers);
+    if rows == 0 {
+        return Err("В выбранном диапазоне за заголовками нет строк данных".into());
+    }
+    let mut headers = Vec::new();
+    let mut values = Vec::with_capacity(rows * cols);
+    for row in first.0..=last.0 {
+        for col in first.1..=last.1 {
+            let pos = (row, col);
+            let value = cells
+                .get(&pos)
+                .map_or(&DataRef::Empty, |cell| cell.get_value());
+            let invalid =
+                |reason| format!("Лист «{worksheet}», ячейка {}: {reason}", cell_name(pos));
+            if options.headers && row == first.0 {
+                headers.push(match value {
+                    DataRef::String(s) => s.clone(),
+                    DataRef::SharedString(s) => (*s).into(),
+                    DataRef::Empty => String::new(),
+                    _ => return Err(invalid("ожидался текстовый заголовок")),
+                });
+            } else {
+                values.push(match value {
+                    DataRef::Int(n) => *n as f64,
+                    DataRef::Float(n) if n.is_finite() => *n,
+                    DataRef::Empty => {
+                        return Err(invalid("пуста или у формулы нет сохранённого результата"))
+                    }
+                    _ => return Err(invalid("ожидалось конечное число Excel")),
+                });
+            }
+        }
+    }
+    Ok(CsvTable {
+        headers,
+        rows,
+        cols,
+        values,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xlsx_reads_named_range_and_preserves_numbers_and_headers() {
+        let workbook = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/table-import.xlsx");
+        let table = read_xlsx_file(&workbook, XlsxImportOptions::default()).unwrap();
+        assert_eq!(table.values, [99.]);
+        let selected = XlsxImportOptions {
+            sheet: "Data Set",
+            range: "$B$2:$c$4",
+            headers: true,
+        };
+        let table = read_xlsx_file(&workbook, selected).unwrap();
+        assert_eq!(table.headers, ["Time", "Signal"]);
+        assert_eq!((table.rows, table.cols), (2, 2));
+        assert_eq!(table.values, [1., 4.5, 2., 7.5]);
+        assert_eq!(table.to_csv_string(',', 15), "Time,Signal\n1,4.5\n2,7.5\n");
+
+        for (range, error) in [
+            ("B3:D4", "D3"),
+            ("D4", "D4"),
+            ("B3:C5", "C5"),
+            ("A1:XFD1048576", "слишком велик"),
+            ("C4:B3", "диапазон Excel"),
+            ("A0", "диапазон Excel"),
+        ] {
+            assert!(
+                read_xlsx_file(
+                    &workbook,
+                    XlsxImportOptions {
+                        range,
+                        headers: false,
+                        ..selected
+                    }
+                )
+                .unwrap_err()
+                .contains(error),
+                "unexpected diagnostic for {range}"
+            );
+        }
+    }
+}
