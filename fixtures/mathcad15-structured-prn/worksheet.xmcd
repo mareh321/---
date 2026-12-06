@@ -1,0 +1,295 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<worksheet version="3.0.3" xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:ws="http://schemas.mathsoft.com/worksheet30" xmlns:ml="http://schemas.mathsoft.com/math30" xmlns:u="http://schemas.mathsoft.com/units10" xmlns:p="http://schemas.mathsoft.com/provenance10">
+	<pointReleaseData/>
+	<metadata>
+		<generator>Mathcad Professional 14.1</generator>
+	</metadata>
+	<settings>
+		<presentation>
+			<textRendering>
+				<textStyles>
+					<textStyle name="Обычный">
+						<blockAttr margin-left="0" margin-right="0" text-indent="0" text-align="left" list-style-type="none" tabs="inherit"/>
+						<inlineAttr font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false" line-through="false" vertical-align="baseline"/>
+					</textStyle>
+				</textStyles>
+			</textRendering>
+			<mathRendering equation-color="#000">
+				<operators multiplication="dot" derivative="derivative" literal-subscript="small" definition="colon-equal" global-definition="triple-equal" local-definition="left-arrow" equality="bold-equal" symbolic-evaluation="right-arrow"/>
+				<mathStyles>
+					<mathStyle name="Переменные" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Константы" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 1" font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 2" font-family="Courier New" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 3" font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 4" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 5" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 6" font-family="Arial" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Пользовательский 7" font-family="Times New Roman" font-charset="0" font-size="10" font-weight="normal" font-style="normal" underline="false"/>
+					<mathStyle name="Шрифт математического текста" font-family="Times New Roman" font-charset="0" font-size="14" font-weight="normal" font-style="normal" underline="false"/>
+				</mathStyles>
+				<dimensionNames mass="масса" length="длина" time="время" current="сила тока" thermodynamic-temperature="температура" luminous-intensity="сила света" amount-of-substance="количество вещества" display="false"/>
+				<symbolics derivation-steps-style="vertical-insert" show-comments="false" evaluate-in-place="false"/>
+				<results numeric-only="true">
+					<general precision="3" show-trailing-zeros="false" radix="dec" complex-threshold="10" zero-threshold="15" imaginary-value="i" exponential-threshold="3"/>
+					<matrix display-style="auto" expand-nested-arrays="false"/>
+					<unit format-units="false" simplify-units="false" fractional-unit-exponent="false"/>
+				</results>
+			</mathRendering>
+			<pageModel show-page-frame="false" show-header-frame="false" show-footer-frame="false" header-footer-start-page="1" paper-code="1" orientation="portrait" print-single-page-width="false" page-width="612" page-height="792">
+				<margins left="72" right="72" top="72" bottom="72"/>
+				<header use-full-page-width="false"/>
+				<footer use-full-page-width="false"/>
+			</pageModel>
+			<colorModel background-color="#fff" default-highlight-color="#ffff80"/>
+			<language math="ru" UI="ru"/>
+		</presentation>
+		<calculation>
+			<builtInVariables array-origin="0" convergence-tolerance="0.001" constraint-tolerance="0.001" random-seed="1" prn-precision="4" prn-col-width="8"/>
+			<calculationBehavior automatic-recalculation="true" matrix-strict-singularity-check="false" optimize-expressions="false" exact-boolean="true" strings-use-origin="false" zero-over-zero="error">
+				<compatibility multiple-assignment="MC12" local-assignment="MC11"/>
+			</calculationBehavior>
+			<units>
+				<currentUnitSystem name="si" customized="false"/>
+			</units>
+		</calculation>
+		<editor view-annotations="false" view-regions="false">
+			<ruler is-visible="false" ruler-unit="in"/>
+			<grid granularity-x="6" granularity-y="6"/>
+		</editor>
+		<fileFormat image-type="image/png" image-quality="75" save-numeric-results="true" exclude-large-results="true" save-text-images="false" screen-dpi="96"/>
+		<miscellaneous>
+			<handbook handbook-region-tag-ub="0" can-delete-original-handbook-regions="true" can-delete-user-regions="true" can-print="true" can-copy="true" can-save="true" file-permission-mask="5242914"/>
+		</miscellaneous>
+	</settings>
+	<regions>
+		<region region-id="1" left="12" top="72.75" width="228" height="29.25" align-x="117" align-y="90" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:apply>
+						<ml:id xml:space="preserve">READPRN</ml:id>
+						<ml:str xml:space="preserve">mixed.prn</ml:str>
+					</ml:apply>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:matrix rows="2" cols="3">
+							<ml:real>1.235</ml:real>
+							<ml:str xml:space="preserve"/>
+							<ml:str xml:space="preserve">007</ml:str>
+							<ml:str xml:space="preserve">hi there</ml:str>
+							<ml:str xml:space="preserve">a,b</ml:str>
+							<ml:str xml:space="preserve"> a </ml:str>
+						</ml:matrix>
+					</result>
+				</ml:eval>
+			</math>
+			<rendering item-idref="1"/>
+		</region>
+		<region region-id="2" left="12" top="150.75" width="227.25" height="29.25" align-x="131.25" align-y="168" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:apply>
+						<ml:id xml:space="preserve">READPRN</ml:id>
+						<ml:str xml:space="preserve">complex2.prn</ml:str>
+					</ml:apply>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:matrix rows="2" cols="2">
+							<ml:complex>
+								<ml:real>-3</ml:real>
+								<ml:imag>-0.25</ml:imag>
+							</ml:complex>
+							<ml:real>8</ml:real>
+							<ml:complex>
+								<ml:imag>7</ml:imag>
+							</ml:complex>
+							<ml:str xml:space="preserve">empty</ml:str>
+						</ml:matrix>
+					</result>
+				</ml:eval>
+			</math>
+			<rendering item-idref="2"/>
+		</region>
+		<region region-id="3" left="12" top="234.75" width="187.5" height="29.25" align-x="126" align-y="252" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:apply>
+						<ml:id xml:space="preserve">READPRN</ml:id>
+						<ml:str xml:space="preserve">nested2.prn</ml:str>
+					</ml:apply>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:matrix rows="2" cols="2">
+							<ml:matrix rows="1" cols="2">
+								<ml:real>1</ml:real>
+								<ml:str xml:space="preserve">A</ml:str>
+							</ml:matrix>
+							<ml:matrix rows="1" cols="2">
+								<ml:matrix rows="1" cols="1">
+									<ml:complex>
+										<ml:real>2</ml:real>
+										<ml:imag>3</ml:imag>
+									</ml:complex>
+								</ml:matrix>
+								<ml:real>-4</ml:real>
+							</ml:matrix>
+							<ml:str xml:space="preserve">Z</ml:str>
+							<ml:matrix rows="1" cols="1">
+								<ml:real>9</ml:real>
+							</ml:matrix>
+						</ml:matrix>
+					</result>
+				</ml:eval>
+			</math>
+			<rendering item-idref="3"/>
+		</region>
+		<region region-id="4" left="12" top="321" width="216.75" height="12.75" align-x="111" align-y="330" show-border="false" show-highlight="false" is-protected="false" z-order="0" background-color="inherit" tag="">
+			<math optimize="false" disable-calc="false">
+				<ml:eval placeholderMultiplicationStyle="default" xmlns:ml="http://schemas.mathsoft.com/math30">
+					<ml:apply>
+						<ml:id xml:space="preserve">READPRN</ml:id>
+						<ml:str xml:space="preserve">ansi.prn</ml:str>
+					</ml:apply>
+					<result xmlns="http://schemas.mathsoft.com/math30">
+						<ml:matrix rows="1" cols="3">
+							<ml:str xml:space="preserve">Привет</ml:str>
+							<ml:str xml:space="preserve">A	B</ml:str>
+							<ml:str xml:space="preserve">Z</ml:str>
+						</ml:matrix>
+					</result>
+				</ml:eval>
+			</math>
+			<rendering item-idref="4"/>
+		</region>
+	</regions>
+	<binaryContent>
+		<item item-id="1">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</item>
+		<item item-id="2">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
+SUVORK5CYII=</item>
+		<item item-id="3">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</item>
+		<item item-id="4">iVBORw0KGgoAAAANSUhEUgAAASEAAAARCAYAAACSEBoCAAAAAXNSR0IArs4c6QAAAARnQU1B
+AACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAATISURBVHhe7ZrbseMgDIZTlyvZCqiH
+atyMi2GHm5F+JC52nOxO+Gb8EDBCSEIIn/Nyi8Vi8UVe2LBYLBafZCWhxWLxVVYSWiwWXyUl
+ocPZ7eVeL3jMnrqt27AvPMalNxi7IWNLqzPV+Phs9kjvyHrEfrlP1JHOTds36/JMUZ+sv5e9
+uTDNbgTd30Fc/yOiA6017M6wtb8bakuPpIviP/o8quMIkt6zjMmY2iPMLmPy22gyGj4KOmjj
+KPOxRiqhqMAp10/CNg30h/1tokKMPSjaSlAl6ZR56ILYO0yPno5eJz83bvbDWUsbvLOTMXN/
+17j/Op01hGQs++QeaEuPpkv0H/N/9hnq+xU0vWcYkdHaI7jPUmJgNuzJ76HJqBNISJZnmzYO
+mIw1PQlVAYP9Moe1bm+c+lUSio3uRQKZv0OdgDqgjmn+IA9OZpKEvHyum5eT3t9Nrd9/wcAa
+WoFzkdqWHl0Xyf8+CWHbd9D1Hqcvo71HMMbDALexRNCW30eTsTvL9pJPlHhYS+MEJmJNTUKy
+ArRfqoLKZg/jhbJMCsJchuZ29k66TsXfqAPqmB0cZbAMnpMQc2hht6ntsI4WTUFOLknLxG4L
+85LymRg8V2OslD7HnK/ll2P7Xq6Np6jcZ1PFZ9vzamsoePsJOlxFsaVH00XyP0tCqj3SYURs
+evpmM87gNYLqRa7kNMak9zW9Z2jL6O2ROgnh1a0tf4yujGQzzCPdcSfjsVYlodMpODv2Kxvq
+VEzZdFIQZtlqgJRd2dHRTxuTEE9s4HhhnAjdZGeJSe/t5VQo9uDfR459d8c5Bu1BZKV5YgKD
+eYK+vXnHkCsXD/q3bWfPlC0Tkv9LEmrZA2LqsM4Yw36XeKNXRLoZcvvujNebjClx8zDdPSL4
+YdLG90k63JxXjzVOlYRivJtuhpYqIVYBpAcDTgrCZiXE6OkIwXRmc56EZNkNwmYnmx+DB37n
+JMrmwTFqOynTsa/3e4BL61e4IkvyrVgJNe1xOGusOyAplT+ekKs4a49POdNwrufp7xGlEpr4
+xnIXfou4zmh8yElIDJbaOBx+n/RI5WYtNzuGb2J8J9LT0cviJ1qWvV1KQulkjlmvVDgYvPib
+jtXGZKp2copjX+/3APr6hRM4P4rTdVk6ss96SYjbw1dAlX3YOExcygau5nqakT0i7LOUSBU3
+vBexuq71HmE0PtQkxBwp9ifjpAapMqpl1EGYTwbahu8UUIdafq0HLy3DfIPe5O+OJiHusN1I
+m4SAAUYrPBzT+z3AaIk8wowtI9EX6Ntw8mY5XXuQ8WoSojEEc+6myL5gvzvUsenBGMYYT/b5
+hJ5o+wy12QSjsSb+nxB1WHUqwhOuOudYeuLAybptVVlcZChj2Ap6Om5uO/vRYekbQBCjf0yt
+SE5h+rKPoH69RK8gN1dAdA3wDnV2NUe2Idq18Xt0PWEM2uYGM7ZUfJuvrmibpj0qmwofprUr
+WclARJ832kQEfSe1x3X8YWsoz8hmvgfowp4r9hmPtZ/8j+nRDP0RPnkaT/zZdJS32/KT9lg8
+x0Ss/WQSYt8Zvs2nNl2YR/k2cos32/JT9lg8x2Ss/WgS8vhycdxQz0Cvbk/qQr5nPcK7bPkp
+eyyeYz7WfjgJLRaLf4G/a2dOB/5MZ0YAAAAASUVORK5CYII=</item>
+	</binaryContent>
+</worksheet>

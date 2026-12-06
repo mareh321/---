@@ -443,7 +443,7 @@ pub fn parse_mixed_csv(text: &str, delimiter: Option<char>, headers: bool) -> Ca
     Ok(table)
 }
 
-fn parse_prn(text: &str) -> Calc<CsvTable> {
+pub(crate) fn parse_prn(text: &str) -> Calc<CsvTable> {
     let records: Vec<_> = text
         .lines()
         .enumerate()
@@ -584,12 +584,43 @@ pub(crate) fn read_formula_csv(path: &Path) -> Calc<DataTable> {
     parse_mixed_csv(&text, Some(','), false)
 }
 
-pub(crate) fn read_formula_prn(path: &Path) -> Calc<CsvTable> {
-    let text = read_table_text(path, TableEncoding::default())?;
-    parse_prn(&text)
+pub(crate) fn read_formula_prn_text(path: &Path) -> Calc<String> {
+    let bytes = read_table_bytes(path)?;
+    let ansi_matrix = bytes
+        .split(|&byte| matches!(byte, b'\r' | b'\n'))
+        .map(|line| line.trim_ascii())
+        .find(|line| !line.is_empty() && !line.starts_with(b"//"))
+        .is_some_and(|line| line.starts_with(b".MATRIX "));
+    let encoding = if ansi_matrix {
+        TableEncoding::Windows1251
+    } else {
+        TableEncoding::Auto
+    };
+    decode_table_text(&bytes, encoding)
+}
+
+pub(crate) fn encode_prn_ansi(text: &str) -> Calc<Vec<u8>> {
+    let bytes: std::collections::HashMap<_, _> = (128..=255)
+        .filter_map(|byte| Some((windows_1251(byte)?, byte)))
+        .collect();
+    text.chars()
+        .map(|character| {
+            if character.is_ascii() {
+                Ok(character as u8)
+            } else {
+                bytes.get(&character).copied().ok_or_else(|| {
+                    format!("символ «{character}» отсутствует в кодировке PRN Windows-1251")
+                })
+            }
+        })
+        .collect()
 }
 
 fn read_table_text(path: &Path, encoding: TableEncoding) -> Calc<String> {
+    decode_table_text(&read_table_bytes(path)?, encoding)
+}
+
+fn read_table_bytes(path: &Path) -> Calc<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|file| file.take(TABLE_FILE_LIMIT + 1).read_to_end(&mut bytes))
@@ -597,14 +628,14 @@ fn read_table_text(path: &Path, encoding: TableEncoding) -> Calc<String> {
     if bytes.len() as u64 > TABLE_FILE_LIMIT {
         return Err("размер файла таблицы превышает 16 МиБ".into());
     }
-    decode_table_text(&bytes, encoding)
+    Ok(bytes)
 }
 
 pub fn write_csv_file(path: &Path, csv: &str) -> Calc<()> {
     std::fs::write(path, csv.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-pub(crate) fn write_formula_table(path: &Path, data: &str) -> Calc<()> {
+pub(crate) fn write_formula_table(path: &Path, data: &[u8]) -> Calc<()> {
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xmcd") || ext.eq_ignore_ascii_case("xmcdz"))
@@ -620,7 +651,7 @@ pub(crate) fn write_formula_table(path: &Path, data: &str) -> Calc<()> {
         .unwrap_or(Path::new("."));
     let error = |error| format!("{}: {error}", path.display());
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-    temporary.write_all(data.as_bytes()).map_err(error)?;
+    temporary.write_all(data).map_err(error)?;
     temporary
         .persist(path)
         .map_err(|failure| error(failure.error))?;

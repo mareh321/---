@@ -3,6 +3,8 @@ use crate::value::{display_number, Calc, NumberDisplay, Value};
 use num_complex::Complex64;
 use std::{cell::Cell, fmt, path::Path, sync::Arc};
 
+mod prn_format;
+
 pub const MAX_CELLS: usize = 100_000;
 pub type Cache = [Option<Calc<CachedValue>>];
 
@@ -905,17 +907,7 @@ impl TableRead {
                     .collect::<Calc<_>>()?;
                 Datum::array(table.rows, table.cols, cells)
             }
-            Self::Prn => {
-                let table = crate::data_io::read_formula_prn(&path)?;
-                let values = table
-                    .values
-                    .into_iter()
-                    .map(Value::scalar)
-                    .collect::<Calc<_>>()?;
-                Ok(Datum::Matrix(Arc::new(Matrix::from_values(
-                    table.rows, table.cols, values,
-                )?)))
-            }
+            Self::Prn => prn_format::read(&crate::data_io::read_formula_prn_text(&path)?),
         }
     }
 }
@@ -992,12 +984,9 @@ impl TableWrite {
                         }
                         _ => return Err("WRITECSV требует матрицу".into()),
                     }
-                    out
+                    out.into_bytes()
                 }
                 Self::Prn { precision, width } => {
-                    if !matches!(matrix, Datum::Matrix(_)) {
-                        return Err("WRITEPRN требует числовую матрицу".into());
-                    }
                     let setting = |expr: &Expr, name, max| -> Calc<usize> {
                         let value = expr.evaluate(ctx)?.scalar()?.real_scalar()?;
                         if value.fract() != 0. || !(1. ..=max).contains(&value) {
@@ -1006,20 +995,8 @@ impl TableWrite {
                         Ok(value as usize)
                     };
                     let precision = setting(precision, "PRNPRECISION", 17.)?;
-                    let width = setting(width, "PRNCOLWIDTH", 256.)? - 1;
-                    let mut out = String::new();
-                    if let Datum::Matrix(array) = &matrix {
-                        use std::fmt::Write as _;
-                        for row in array.values.chunks_exact(array.cols) {
-                            for value in row {
-                                let text =
-                                    crate::data_io::table_significant(number(value)?, precision, 3);
-                                write!(out, " {text:>width$}").expect("writing to a String");
-                            }
-                            out.push_str("\r\n");
-                        }
-                    }
-                    out
+                    let width = setting(width, "PRNCOLWIDTH", 256.)?;
+                    prn_format::write(&matrix, precision, width)?
                 }
             };
         crate::data_io::write_formula_table(&path, &content)?;

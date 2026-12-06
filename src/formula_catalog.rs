@@ -152,7 +152,7 @@ const FUNCTIONS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "WRITEPRN",
-        "Запись числовой таблицы PRN",
+        "Запись матрицы в PRN",
         "WRITEPRN(\"файл.prn\", M)",
         "Файловые данные",
     ),
@@ -164,7 +164,7 @@ const FUNCTIONS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "READPRN",
-        "Чтение числовой таблицы PRN",
+        "Чтение матрицы из PRN",
         "READPRN(\"файл.prn\")",
         "Файловые данные",
     ),
