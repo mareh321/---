@@ -1,7 +1,7 @@
 use crate::value::UnitSystem;
 use crate::value::{display_number, Calc, NumberDisplay, Value};
 use num_complex::Complex64;
-use std::{cell::Cell, fmt, sync::Arc};
+use std::{cell::Cell, fmt, path::Path, sync::Arc};
 
 pub const MAX_CELLS: usize = 100_000;
 pub type Cache = [Option<Calc<CachedValue>>];
@@ -879,6 +879,59 @@ impl Stmt {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TableRead {
+    Csv,
+    Prn,
+}
+
+impl TableRead {
+    fn read(self, argument: Datum, directory: Option<&Path>) -> Calc<Datum> {
+        let Datum::Text(name) = argument else {
+            return Err("имя файла должно быть строкой".into());
+        };
+        if name.is_empty() {
+            return Err("имя файла пусто".into());
+        }
+        let path = Path::new(name.as_ref());
+        let resolved;
+        let path = if path.is_absolute() {
+            path
+        } else {
+            let directory = directory.ok_or("для относительного пути нужен файл листа")?;
+            resolved = directory.join(path);
+            &resolved
+        };
+        match self {
+            Self::Csv => {
+                let table = crate::data_io::read_formula_csv(path)?;
+                let cells = table
+                    .cells
+                    .into_iter()
+                    .map(|cell| match cell {
+                        crate::data_io::TableCell::Number(value) => {
+                            Value::scalar(value).map(Datum::from)
+                        }
+                        crate::data_io::TableCell::Text(text) => Ok(Datum::Text(text.into())),
+                    })
+                    .collect::<Calc<_>>()?;
+                Datum::array(table.rows, table.cols, cells)
+            }
+            Self::Prn => {
+                let table = crate::data_io::read_formula_prn(path)?;
+                let values = table
+                    .values
+                    .into_iter()
+                    .map(Value::scalar)
+                    .collect::<Calc<_>>()?;
+                Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+                    table.rows, table.cols, values,
+                )?)))
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Expr {
     Text(Arc<str>),
@@ -892,6 +945,7 @@ pub enum Expr {
     Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
     Function(Arc<Function>),
     Call(NameRef, Vec<Expr>),
+    ReadTable(TableRead, Box<Expr>, Option<Arc<Path>>),
     Matrix(usize, usize, Vec<Expr>),
     Range(Vec<Expr>),
     Index(Box<Expr>, Vec<Expr>, Box<Expr>),
@@ -1178,6 +1232,7 @@ impl Expr {
         match self {
             Self::Literal(_) | Self::Text(_) | Self::Param(_) | Self::Local(_) => {}
             Self::Ref(idx) | Self::SolverError(idx) => *idx += offset,
+            Self::ReadTable(_, path, _) => path.shift_refs(offset),
             Self::Builtin(_, args) | Self::Matrix(_, _, args) | Self::Range(args) => {
                 for arg in args {
                     arg.shift_refs(offset);
@@ -1316,6 +1371,9 @@ impl Expr {
         match self {
             Self::Literal(value) => Ok((*value).into()),
             Self::Text(text) => Ok(Datum::Text(text.clone())),
+            Self::ReadTable(format, path, directory) => {
+                format.read(path.evaluate(ctx)?, directory.as_deref())
+            }
             Self::Ref(index) => ctx.get(*index),
             Self::Projected(index, slot) => {
                 NameRef::Projected(*index, *slot).read(ctx.entry(*index)?)

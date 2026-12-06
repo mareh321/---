@@ -576,6 +576,16 @@ pub fn read_mixed_csv_file(
     )
 }
 
+pub(crate) fn read_formula_csv(path: &Path) -> Calc<DataTable> {
+    let text = read_table_text(path, TableEncoding::default())?;
+    parse_mixed_csv(&text, Some(','), false)
+}
+
+pub(crate) fn read_formula_prn(path: &Path) -> Calc<CsvTable> {
+    let text = read_table_text(path, TableEncoding::default())?;
+    parse_prn(&text)
+}
+
 fn read_table_text(path: &Path, encoding: TableEncoding) -> Calc<String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)

@@ -1,10 +1,11 @@
 use crate::eval::{
     CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Integral,
-    IntegralBound, IntegralCall, IntegralMethod, NameRef, RootIntervalExpr, Stmt, MAX_CELLS,
+    IntegralBound, IntegralCall, IntegralMethod, NameRef, RootIntervalExpr, Stmt, TableRead,
+    MAX_CELLS,
 };
 use crate::value::{canonical_unit, Calc, UnitSystem, Value};
 use roxmltree::Node;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 pub const ML: &str = "http://schemas.mathsoft.com/math30";
 pub(crate) const COLUMN_MAJOR_MATRIX: &str = "list-rs:column-major";
@@ -255,6 +256,8 @@ fn snapshot_value(node: Xml<'_, '_>, depth: usize) -> Calc<Datum> {
             .map(|cell| snapshot_value(cell, depth + 1))
             .collect::<Calc<_>>()?;
         Datum::array(rows, cols, values)
+    } else if named(node, ML, "str") {
+        Ok(Datum::Text(node.text().unwrap_or_default().into()))
     } else {
         snapshot_scalar(node).map(Datum::from)
     }
@@ -427,18 +430,18 @@ pub fn target<'a, 'i>(node: Xml<'a, 'i>) -> Calc<Target<'a, 'i>> {
     Ok(Target::Variable(identifier(node)?))
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct WorksheetDefaults {
     pub origin: Value,
     pub tol: Value,
     pub ctol: Value,
     pub unit_system: UnitSystem,
+    pub directory: Option<Arc<Path>>,
 }
 
 pub struct Compiler<'a> {
     pub names: &'a HashMap<String, NameRef>,
     pub deps: &'a mut Vec<usize>,
-    pub(crate) defaults: WorksheetDefaults,
+    pub(crate) defaults: &'a WorksheetDefaults,
 }
 
 impl Compiler<'_> {
@@ -1052,6 +1055,20 @@ impl Compiler<'_> {
                     if let Some(&reference) = self.names.get(&name) {
                         self.deps.push(reference.index());
                         return Ok(Expr::Call(reference, args));
+                    }
+                    let table = match name.as_str() {
+                        "READCSV" => Some(TableRead::Csv),
+                        "READPRN" => Some(TableRead::Prn),
+                        _ => None,
+                    };
+                    if let Some(format) = table {
+                        let [path] = <[_; 1]>::try_from(args)
+                            .map_err(|_| format!("{name} требует один аргумент: имя файла"))?;
+                        return Ok(Expr::ReadTable(
+                            format,
+                            Box::new(path),
+                            self.defaults.directory.clone(),
+                        ));
                     }
                     if matches!(name.as_str(), "Rkadapt" | "rkadapt") && args.len() == 5 {
                         args.push(self.resolve_name("TOL".into(), params, locals)?);

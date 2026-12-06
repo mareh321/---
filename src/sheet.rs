@@ -270,7 +270,7 @@ fn unit_label(node: Xml<'_, '_>) -> String {
 fn input_literal(
     node: Xml<'_, '_>,
     names: &HashMap<String, NameRef>,
-    defaults: WorksheetDefaults,
+    defaults: &WorksheetDefaults,
 ) -> Option<(Value, f64)> {
     if named(node, ML, "real") {
         return Some((Value::scalar(1.).ok()?, parse::real(node).ok()?));
@@ -687,7 +687,7 @@ fn compile_solve_block<'a, 'input>(
     raw_constraints: &[PendingConstraint<'a, 'input>],
     names: &HashMap<String, NameRef>,
     deps: &mut Vec<usize>,
-    defaults: WorksheetDefaults,
+    defaults: &WorksheetDefaults,
 ) -> Calc<Expr> {
     if matches!(operator.attribute("auto-method"), Some("false" | "0")) {
         let method = operator.attribute("method").unwrap_or("?");
@@ -981,6 +981,7 @@ impl Sheet {
             tol: read_tolerance("convergence-tolerance")?,
             ctol: read_tolerance("constraint-tolerance")?,
             unit_system,
+            directory: base_dir.map(std::sync::Arc::from),
         };
         let size = ordered.len();
         let created_in_list = elements(root)
@@ -1341,7 +1342,7 @@ impl Sheet {
                         let mut compiler = Compiler {
                             names,
                             deps: &mut deps,
-                            defaults: self.defaults,
+                            defaults: &self.defaults,
                         };
                         region.inline_math = inline_calculations(&rich.body, &mut compiler);
                     }
@@ -1481,7 +1482,7 @@ impl Sheet {
                                     &mut Compiler {
                                         names,
                                         deps: &mut deps,
-                                        defaults: self.defaults,
+                                        defaults: &self.defaults,
                                     },
                                 )
                             } else {
@@ -1489,8 +1490,11 @@ impl Sheet {
                             }
                         } else {
                             if matches!(target, parse::Target::Variable(_)) {
-                                let input =
-                                    input_literal(parse::eval_operand(*expr), names, self.defaults);
+                                let input = input_literal(
+                                    parse::eval_operand(*expr),
+                                    names,
+                                    &self.defaults,
+                                );
                                 region.input_unit = input.map(|(unit, _)| unit);
                                 #[cfg(feature = "mcp")]
                                 {
@@ -1510,7 +1514,7 @@ impl Sheet {
                                             &raw_c,
                                             names,
                                             &mut deps,
-                                            self.defaults,
+                                            &self.defaults,
                                         )
                                     } else {
                                         Err("не поддерживается параметризованный или индексированный результат блока Given".into())
@@ -1519,7 +1523,7 @@ impl Sheet {
                                     let mut compiler = Compiler {
                                         names,
                                         deps: &mut deps,
-                                        defaults: self.defaults,
+                                        defaults: &self.defaults,
                                     };
                                     let result = compiler.definition(target, *expr);
                                     region.display_unit = parse::display_unit(*expr)
@@ -1533,7 +1537,7 @@ impl Sheet {
                                 let mut compiler = Compiler {
                                     names,
                                     deps: &mut deps,
-                                    defaults: self.defaults,
+                                    defaults: &self.defaults,
                                 };
                                 let result = compiler.definition(target, *expr);
                                 region.display_unit = parse::display_unit(*expr)
@@ -1575,13 +1579,13 @@ impl Sheet {
                                         &raw_c,
                                         names,
                                         &mut deps,
-                                        self.defaults,
+                                        &self.defaults,
                                     )
                                 } else {
                                     let mut compiler = Compiler {
                                         names,
                                         deps: &mut deps,
-                                        defaults: self.defaults,
+                                        defaults: &self.defaults,
                                     };
                                     compiler.expression(*expr).and_then(|expr| {
                                         region.display_unit = parse::display_unit(statement)
@@ -1598,7 +1602,7 @@ impl Sheet {
                                 let mut compiler = Compiler {
                                     names,
                                     deps: &mut deps,
-                                    defaults: self.defaults,
+                                    defaults: &self.defaults,
                                 };
                                 compiler.expression(*expr).and_then(|expr| {
                                     region.display_unit = parse::display_unit(statement)
@@ -1642,7 +1646,7 @@ impl Sheet {
                             Compiler {
                                 names,
                                 deps: &mut deps,
-                                defaults: self.defaults,
+                                defaults: &self.defaults,
                             }
                             .expression(statement)
                         });
@@ -2080,7 +2084,7 @@ impl Sheet {
                 let expression = Compiler {
                     names: names.as_ref().ok()?,
                     deps: &mut Vec::new(),
-                    defaults: self.defaults,
+                    defaults: &self.defaults,
                 }
                 .expression(operand)
                 .ok()?;
@@ -2333,7 +2337,7 @@ impl Sheet {
                     let function = Compiler {
                         names: &names,
                         deps: &mut deps,
-                        defaults: self.defaults,
+                        defaults: &self.defaults,
                     }
                     .definition(target, body)?;
                     let Datum::Function(function) = function.eval(&self.cache)? else {
@@ -2402,7 +2406,7 @@ impl Sheet {
                         let function = Compiler {
                             names: &names,
                             deps: &mut deps,
-                            defaults: self.defaults,
+                            defaults: &self.defaults,
                         }
                         .definition(target, body)?;
                         match function.eval(&self.cache)? {
@@ -2480,7 +2484,7 @@ impl Sheet {
                     let function = Compiler {
                         names: &names,
                         deps: &mut deps,
-                        defaults: self.defaults,
+                        defaults: &self.defaults,
                     }
                     .definition(target, body)?;
                     let Datum::Function(function) = function.eval(&self.cache)? else {
@@ -2627,7 +2631,7 @@ impl Sheet {
                 let function = Compiler {
                     names: &names,
                     deps: &mut deps,
-                    defaults: self.defaults,
+                    defaults: &self.defaults,
                 }
                 .definition(target, body)?;
                 let Datum::Function(function) = function.eval(&self.cache)? else {
@@ -3094,6 +3098,77 @@ fn parse_result_threshold(value: &str) -> Option<ResultThreshold> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worksheet_table_files_use_the_formula_sheet_directory_and_reload() {
+        let directory = std::env::temp_dir().join(format!(
+            "list-table-files-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let linked = directory.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        let wrap = |regions: &str| {
+            crate::BLANK.replace("<regions/>", &format!("<regions>{regions}</regions>"))
+        };
+        let table_path = linked.join("sample.csv");
+        std::fs::write(&table_path, "Name,Value\r\n\"007\",2\r\n").unwrap();
+        std::fs::write(directory.join("sample.csv"), "999\n").unwrap();
+        std::fs::write(directory.join("sample.txt"), "3 4\r\n5 6\r\n").unwrap();
+        std::fs::write(
+            linked.join("definitions.xmcd"),
+            wrap(
+                r#"<region region-id="1" top="10"><math><ml:define><ml:id>filename</ml:id><ml:str>sample.csv</ml:str></ml:define></math></region>
+                   <region region-id="2" top="20"><math><ml:define><ml:id>T</ml:id><ml:apply><ml:id>READCSV</ml:id><ml:id>filename</ml:id></ml:apply></ml:define></math></region>"#,
+            ),
+        )
+        .unwrap();
+        let xml = wrap(
+            r#"<region region-id="1" top="10"><reference href="linked/definitions.xmcd"/></region>
+               <region region-id="2" top="20"><math><ml:eval><ml:id>T</ml:id></ml:eval></math></region>
+               <region region-id="3" top="30"><math><ml:eval><ml:apply><ml:id>READPRN</ml:id><ml:str>sample.txt</ml:str></ml:apply></ml:eval></math></region>
+               <region region-id="4" top="40"><math><ml:eval><ml:apply><ml:id>READCSV</ml:id><ml:str>missing.csv</ml:str></ml:apply></ml:eval></math></region>"#,
+        );
+        let mut sheet = Sheet::import_with_base(&xml, Some(&directory)).unwrap();
+        sheet.full();
+        let table = |sheet: &Sheet| {
+            sheet.cache[1]
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .datum
+                .clone()
+        };
+        let expected = |number| {
+            Datum::array(
+                2,
+                2,
+                vec![
+                    Datum::Text("Name".into()),
+                    Datum::Text("Value".into()),
+                    Datum::Text("007".into()),
+                    Datum::from(Value::scalar(number).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+        assert_eq!(table(&sheet), expected(2.));
+        assert_eq!(sheet.display(2).unwrap(), "2×2 [3, 4; 5, 6]");
+        assert!(sheet.display(3).unwrap_err().contains("missing.csv"));
+        std::fs::write(table_path, "Name,Value\n\"007\",8\n").unwrap();
+        sheet.full();
+        assert_eq!(table(&sheet), expected(8.));
+        std::fs::remove_file(linked.join("sample.csv")).unwrap();
+        std::fs::remove_file(linked.join("definitions.xmcd")).unwrap();
+        std::fs::remove_file(directory.join("sample.csv")).unwrap();
+        std::fs::remove_file(directory.join("sample.txt")).unwrap();
+        std::fs::remove_dir(linked).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 
     #[cfg(feature = "mcp")]
     #[test]
