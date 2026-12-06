@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "list-rs [путь.xmcd или путь.xmcdz] [--once | --check]\n\n\
+const HELP: &str = "list-rs [путь.xmcd или путь.xmcdz] [--once | --check] [--write-files]\n\n\
     list               Показать значения и сообщения импорта\n\
     show НОМЕР         Показать все элементы выбранной матрицы\n\
     plot X Y ФАЙЛ      Сохранить график двух векторов или диапазонов в HTML\n\
@@ -143,6 +143,7 @@ fn run() -> Calc<bool> {
     let mut path = None;
     let mut once = false;
     let mut check = false;
+    let mut write_files = false;
     for arg in std::env::args_os().skip(1) {
         if arg == "--help" || arg == "-h" {
             println!("{HELP}");
@@ -152,6 +153,9 @@ fn run() -> Calc<bool> {
             once = true;
         } else if arg == "--check" {
             check = true;
+            once = true;
+        } else if arg == "--write-files" {
+            write_files = true;
             once = true;
         } else if path.is_none() {
             path = Some(arg);
@@ -170,7 +174,11 @@ fn run() -> Calc<bool> {
     let mut sheet = Sheet::import_with_base(&xml, base_dir)?;
     let import_time = start.elapsed();
     let start = Instant::now();
-    let count = sheet.full();
+    let count = if write_files {
+        sheet.full_with_file_writes()
+    } else {
+        sheet.full()
+    };
     let calc_time = start.elapsed();
     println!(
         "Лист · {}",

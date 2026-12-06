@@ -549,6 +549,14 @@ impl McpServer {
             "set_precision" => self.tool_set_precision(&args),
             "eval_expr" => self.tool_eval_expr(&args),
             "verify_snapshots" => self.tool_verify_snapshots(&args),
+            "recalculate_with_file_writes" => {
+                let count = self.doc.sheet.full_with_file_writes();
+                Ok(Json::obj(vec![
+                    ("recalculated", Json::u(count)),
+                    ("summary", self.doc.summary_json()),
+                    ("errors", self.doc.errors_json()),
+                ]))
+            }
             "import_csv" => self.tool_import_csv(&args),
             "export_csv" => self.tool_export_csv(&args),
             "export_xmcd" => self.tool_export_xmcd(&args),
@@ -1569,6 +1577,12 @@ fn tools_schema() -> Json {
             "verify_snapshots",
             "Сверить вычисленные результаты с сохранёнными эталонами Mathcad 15 (<ml:result>) для текущего листа или указанного файла.",
             vec![("path", prop("string", "Опциональный путь к .xmcd/.xmcdz для проверки без смены активного листа"))],
+            &[],
+        ),
+        tool_def(
+            "recalculate_with_file_writes",
+            "Пересчитать текущий лист и выполнить формулы WRITECSV и WRITEPRN. Формулы могут заменить существующие файлы по указанным в них путям.",
+            vec![],
             &[],
         ),
         tool_def(

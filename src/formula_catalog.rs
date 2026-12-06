@@ -145,6 +145,18 @@ const FUNCTIONS: &[(&str, &str, &str, &str)] = &[
     ("round", "Округление", "round(x, n)", "Числа"),
     ("interp", "Интерполяция", "interp(vs, vx, vy, x)", "Анализ"),
     (
+        "WRITECSV",
+        "Запись таблицы CSV",
+        "WRITECSV(M, \"файл.csv\")",
+        "Файловые данные",
+    ),
+    (
+        "WRITEPRN",
+        "Запись числовой таблицы PRN",
+        "WRITEPRN(\"файл.prn\", M)",
+        "Файловые данные",
+    ),
+    (
         "READCSV",
         "Чтение таблицы CSV",
         "READCSV(\"файл.csv\")",

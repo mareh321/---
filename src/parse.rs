@@ -1,7 +1,7 @@
 use crate::eval::{
     CalculusDomain, CalculusExpr, Datum, Expr, Function, IndexedAssignment, Integral,
     IntegralBound, IntegralCall, IntegralMethod, NameRef, RootIntervalExpr, Stmt, TableRead,
-    MAX_CELLS,
+    TableWrite, MAX_CELLS,
 };
 use crate::value::{canonical_unit, Calc, UnitSystem, Value};
 use roxmltree::Node;
@@ -436,6 +436,8 @@ pub(crate) struct WorksheetDefaults {
     pub ctol: Value,
     pub unit_system: UnitSystem,
     pub directory: Option<Arc<Path>>,
+    pub prn_precision: Value,
+    pub prn_width: Value,
 }
 
 pub struct Compiler<'a> {
@@ -484,6 +486,8 @@ impl Compiler<'_> {
             "ORIGIN" => Some(self.defaults.origin),
             "TOL" => Some(self.defaults.tol),
             "CTOL" => Some(self.defaults.ctol),
+            "PRNPRECISION" => Some(self.defaults.prn_precision),
+            "PRNCOLWIDTH" => Some(self.defaults.prn_width),
             _ => self.defaults.unit_system.constant(&name),
         };
         value
@@ -1067,6 +1071,28 @@ impl Compiler<'_> {
                         return Ok(Expr::ReadTable(
                             format,
                             Box::new(path),
+                            self.defaults.directory.clone(),
+                        ));
+                    }
+                    if matches!(name.as_str(), "WRITECSV" | "WRITEPRN") {
+                        let [first, second] = <[_; 2]>::try_from(args).map_err(|_| {
+                            format!("{name} требует два аргумента: матрицу и имя файла")
+                        })?;
+                        let (format, path, matrix) = if name == "WRITECSV" {
+                            (TableWrite::Csv, second, first)
+                        } else {
+                            let format = TableWrite::Prn {
+                                precision: self.resolve_name(
+                                    "PRNPRECISION".into(),
+                                    params,
+                                    locals,
+                                )?,
+                                width: self.resolve_name("PRNCOLWIDTH".into(), params, locals)?,
+                            };
+                            (format, first, second)
+                        };
+                        return Ok(Expr::WriteTable(
+                            Box::new((format, path, matrix)),
                             self.defaults.directory.clone(),
                         ));
                     }

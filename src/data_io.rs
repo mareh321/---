@@ -1,6 +1,9 @@
 use crate::eval::MAX_CELLS;
 use crate::value::{display_number_precision, Calc};
-use std::{io::Read, path::Path};
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
 
 #[cfg(feature = "mcp")]
 mod xlsx;
@@ -599,6 +602,52 @@ fn read_table_text(path: &Path, encoding: TableEncoding) -> Calc<String> {
 
 pub fn write_csv_file(path: &Path, csv: &str) -> Calc<()> {
     std::fs::write(path, csv.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub(crate) fn write_formula_table(path: &Path, data: &str) -> Calc<()> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xmcd") || ext.eq_ignore_ascii_case("xmcdz"))
+    {
+        return Err("нельзя использовать лист XMCD или XMCDZ как выходной файл таблицы".into());
+    }
+    if data.len() as u64 > TABLE_FILE_LIMIT {
+        return Err("размер файла таблицы превышает 16 МиБ".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let error = |error| format!("{}: {error}", path.display());
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+    temporary.write_all(data.as_bytes()).map_err(error)?;
+    temporary
+        .persist(path)
+        .map_err(|failure| error(failure.error))?;
+    Ok(())
+}
+
+pub(crate) fn table_significant(value: f64, precision: usize, exponent_width: usize) -> String {
+    let scientific = format!("{:.*e}", precision - 1, value);
+    let (mantissa, exponent) = scientific.split_once('e').unwrap();
+    let exp: i32 = exponent.parse().unwrap();
+    let trim_fraction = |text: String| {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            text
+        }
+    };
+    if exp < -4 || exp >= precision as i32 {
+        let sign = if exp < 0 { '-' } else { '+' };
+        let magnitude = exp.unsigned_abs();
+        return format!(
+            "{}e{sign}{magnitude:0exponent_width$}",
+            trim_fraction(mantissa.to_owned())
+        );
+    }
+    let decimals = (precision as i32 - 1 - exp) as usize;
+    trim_fraction(format!("{value:.decimals$}"))
 }
 
 #[cfg(test)]

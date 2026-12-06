@@ -933,13 +933,13 @@ impl Sheet {
             .unwrap_or("0")
             .parse::<i32>()
             .map_err(|_| "некорректное значение array-origin")?;
-        let read_tolerance = |name| -> Calc<Value> {
-            let tolerance = builtin
+        let read_number = |name, default| -> Calc<Value> {
+            let value = builtin
                 .and_then(|node| node.attribute(name))
-                .unwrap_or("0.001")
+                .unwrap_or(default)
                 .parse::<f64>()
                 .map_err(|_| format!("некорректное значение {name}"))?;
-            Value::scalar(tolerance)
+            Value::scalar(value)
         };
         let unit_settings = settings
             .and_then(|settings| ws_child(settings, "calculation"))
@@ -978,10 +978,12 @@ impl Sheet {
             .is_some_and(|operators| operators.attribute("derivative") == Some("partial"));
         let defaults = WorksheetDefaults {
             origin: Value::scalar(f64::from(origin))?,
-            tol: read_tolerance("convergence-tolerance")?,
-            ctol: read_tolerance("constraint-tolerance")?,
+            tol: read_number("convergence-tolerance", "0.001")?,
+            ctol: read_number("constraint-tolerance", "0.001")?,
             unit_system,
             directory: base_dir.map(std::sync::Arc::from),
+            prn_precision: read_number("prn-precision", "4").unwrap_or(Value::scalar(4.)?),
+            prn_width: read_number("prn-col-width", "8").unwrap_or(Value::scalar(8.)?),
         };
         let size = ordered.len();
         let created_in_list = elements(root)
@@ -1701,11 +1703,11 @@ impl Sheet {
         Ok(())
     }
 
-    fn evaluate(&mut self, index: usize) -> bool {
+    fn evaluate(&mut self, index: usize, write_files: bool) -> bool {
         #[cfg(feature = "desktop")]
         let started = (self.calculation_trace.is_some() && self.regions[index].has_calculation())
             .then(std::time::Instant::now);
-        let formula = self.evaluate_region(index);
+        let formula = self.evaluate_region(index, write_files);
         #[cfg(feature = "desktop")]
         if let (Some(started), Some(trace)) = (started, &mut self.calculation_trace) {
             let failed = matches!(self.cache[index], Some(Err(_)))
@@ -1722,7 +1724,7 @@ impl Sheet {
         formula
     }
 
-    fn evaluate_region(&mut self, index: usize) -> bool {
+    fn evaluate_region(&mut self, index: usize, write_files: bool) -> bool {
         #[cfg(feature = "mcp")]
         for calculation in &mut self.regions[index].inline_math {
             let result = calculation
@@ -1736,7 +1738,7 @@ impl Sheet {
         if let Some(formula) = &self.regions[index].formula {
             let result = match (self.overrides[index], formula) {
                 (Some(value), _) => Ok(CachedValue::from(Datum::from(value))),
-                (None, Ok(expr)) => expr.eval_cached(&self.cache),
+                (None, Ok(expr)) => expr.eval_cached_with_file_writes(&self.cache, write_files),
                 (None, Err(reason)) => Err(reason.clone()),
             };
             self.cache[index] = Some(result);
@@ -1788,13 +1790,21 @@ impl Sheet {
     }
 
     pub fn full(&mut self) -> usize {
+        self.full_calculation(false)
+    }
+
+    pub fn full_with_file_writes(&mut self) -> usize {
+        self.full_calculation(true)
+    }
+
+    fn full_calculation(&mut self, write_files: bool) -> usize {
         for index in self.dirty.drain(..) {
             self.queued[index] = false;
         }
         let mut count = 0;
         for i in 0..self.eval_order.len() {
             let index = self.eval_order[i];
-            if self.evaluate(index) {
+            if self.evaluate(index, write_files) {
                 count += 1;
             }
         }
@@ -1807,7 +1817,7 @@ impl Sheet {
         let count = self.dirty.len();
         for cursor in 0..count {
             let index = self.dirty[cursor];
-            self.evaluate(index);
+            self.evaluate(index, false);
             self.queued[index] = false;
         }
         self.dirty.clear();
@@ -1866,7 +1876,7 @@ impl Sheet {
         for rank in 0..self.eval_order.len() {
             let index = self.eval_order[rank];
             if selected[index] {
-                self.evaluate(index);
+                self.evaluate(index, false);
                 self.queued[index] = false;
                 count += 1;
             }
@@ -3098,6 +3108,39 @@ fn parse_result_threshold(value: &str) -> Option<ResultThreshold> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worksheet_table_files_write_only_in_explicit_calculation() {
+        let directory = tempfile::tempdir().unwrap();
+        let csv = directory.path().join("mixed.csv");
+        let prn = directory.path().join("numeric.prn");
+        let protected = directory.path().join("original.xmcd");
+        for path in [&csv, &prn, &protected] {
+            std::fs::write(path, "previous").unwrap();
+        }
+        let regions = r#"<regions>
+            <region region-id="1" top="10"><math><ml:define><ml:id>PRNPRECISION</ml:id><ml:real>3</ml:real></ml:define></math></region>
+            <region region-id="2" top="20"><math><ml:define><ml:id>PRNCOLWIDTH</ml:id><ml:real>5</ml:real></ml:define></math></region>
+            <region region-id="3" top="30"><math><ml:eval><ml:apply><ml:id>WRITECSV</ml:id><ml:sequence><ml:matrix rows="1" cols="2"><ml:str>007</ml:str><ml:str>a,"b"</ml:str></ml:matrix><ml:str>mixed.csv</ml:str></ml:sequence></ml:apply></ml:eval></math></region>
+            <region region-id="4" top="40"><math><ml:eval><ml:apply><ml:id>WRITEPRN</ml:id><ml:sequence><ml:str>numeric.prn</ml:str><ml:matrix rows="1" cols="2"><ml:real>1.23456</ml:real><ml:real>2000</ml:real></ml:matrix></ml:sequence></ml:apply></ml:eval></math></region>
+            <region region-id="5" top="50"><math><ml:eval><ml:apply><ml:id>WRITEPRN</ml:id><ml:sequence><ml:str>original.xmcd</ml:str><ml:matrix rows="1" cols="1"><ml:real>12</ml:real></ml:matrix></ml:sequence></ml:apply></ml:eval></math></region>
+        </regions>"#;
+        let xml = crate::BLANK.replace("<regions/>", regions);
+        let mut sheet = Sheet::import_with_base(&xml, Some(directory.path())).unwrap();
+        sheet.full();
+        assert!(sheet.display(2).unwrap_err().contains("пересчёт с записью"));
+        assert_eq!(std::fs::read_to_string(&csv).unwrap(), "previous");
+        assert_eq!(std::fs::read_to_string(&prn).unwrap(), "previous");
+        sheet.full_with_file_writes();
+        assert_eq!(sheet.display(2).unwrap(), r#"1×2 ["007", "a,""b"""]"#);
+        assert_eq!(
+            std::fs::read_to_string(&csv).unwrap(),
+            "\u{feff}\"007\",\"a,\"\"b\"\"\"\r\n"
+        );
+        assert_eq!(std::fs::read_to_string(&prn).unwrap(), " 1.23 2e+003\r\n");
+        assert_eq!(std::fs::read_to_string(&protected).unwrap(), "previous");
+        assert!(sheet.display(4).unwrap_err().contains("XMCD"));
+    }
 
     #[test]
     fn worksheet_table_files_use_the_formula_sheet_directory_and_reload() {

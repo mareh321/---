@@ -1738,6 +1738,7 @@ enum Recalculation {
     Region(usize),
     Pending,
     Full,
+    WithFileWrites,
 }
 
 struct CalculationTrace {
@@ -5394,6 +5395,7 @@ impl Workbench {
             }
             Recalculation::Region(_) | Recalculation::Pending => sheet.incremental(),
             Recalculation::Full => sheet.full(),
+            Recalculation::WithFileWrites => sheet.full_with_file_writes(),
         };
         let (count, trace) = if self.trace_calculations {
             let (count, steps) = self.document.sheet.trace_calculation(calculate);
@@ -5428,6 +5430,9 @@ impl Workbench {
             ),
             Recalculation::Pending => format!("Очередь пересчитана · регионов {count}"),
             Recalculation::Full => format!("Лист пересчитан · формул {count}"),
+            Recalculation::WithFileWrites => {
+                format!("Лист пересчитан с записью файлов · формул {count}")
+            }
         };
     }
 
@@ -6448,6 +6453,14 @@ impl Workbench {
                             .clicked()
                         {
                             self.recalculate(Recalculation::Full);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(available, egui::Button::new("Пересчитать с записью файлов"))
+                            .on_hover_text("WRITECSV и WRITEPRN могут заменить файлы по путям из формул")
+                            .clicked()
+                        {
+                            self.recalculate(Recalculation::WithFileWrites);
                             ui.close();
                         }
                         if ui

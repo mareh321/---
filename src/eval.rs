@@ -786,6 +786,7 @@ impl Function {
                 locals: &[],
                 budget: &Cell::new(16_000),
                 call_depth: 0,
+                write_files: false,
             })?
             .scalar()
     }
@@ -799,6 +800,7 @@ impl Function {
                 locals: &[],
                 budget: &Cell::new(16_000),
                 call_depth: 0,
+                write_files: false,
             })?
             .scalar()
     }
@@ -887,24 +889,10 @@ pub(crate) enum TableRead {
 
 impl TableRead {
     fn read(self, argument: Datum, directory: Option<&Path>) -> Calc<Datum> {
-        let Datum::Text(name) = argument else {
-            return Err("имя файла должно быть строкой".into());
-        };
-        if name.is_empty() {
-            return Err("имя файла пусто".into());
-        }
-        let path = Path::new(name.as_ref());
-        let resolved;
-        let path = if path.is_absolute() {
-            path
-        } else {
-            let directory = directory.ok_or("для относительного пути нужен файл листа")?;
-            resolved = directory.join(path);
-            &resolved
-        };
+        let path = table_path(argument, directory)?;
         match self {
             Self::Csv => {
-                let table = crate::data_io::read_formula_csv(path)?;
+                let table = crate::data_io::read_formula_csv(&path)?;
                 let cells = table
                     .cells
                     .into_iter()
@@ -918,7 +906,7 @@ impl TableRead {
                 Datum::array(table.rows, table.cols, cells)
             }
             Self::Prn => {
-                let table = crate::data_io::read_formula_prn(path)?;
+                let table = crate::data_io::read_formula_prn(&path)?;
                 let values = table
                     .values
                     .into_iter()
@@ -929,6 +917,113 @@ impl TableRead {
                 )?)))
             }
         }
+    }
+}
+
+fn table_path(argument: Datum, directory: Option<&Path>) -> Calc<std::path::PathBuf> {
+    let Datum::Text(name) = argument else {
+        return Err("имя файла должно быть строкой".into());
+    };
+    if name.is_empty() {
+        return Err("имя файла пусто".into());
+    }
+    let path = Path::new(name.as_ref());
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    let directory = directory.ok_or("для относительного пути нужен файл листа")?;
+    Ok(directory.join(path))
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum TableWrite {
+    Csv,
+    Prn { precision: Expr, width: Expr },
+}
+
+impl TableWrite {
+    fn write(
+        &self,
+        path: Datum,
+        matrix: Datum,
+        directory: Option<&Path>,
+        ctx: &Context<'_>,
+    ) -> Calc<Datum> {
+        let path = table_path(path, directory)?;
+        let number = |value: &Value| {
+            value.real_scalar().and_then(|value| {
+                if value.is_finite() {
+                    Ok(value)
+                } else {
+                    Err("таблица требует конечных чисел".into())
+                }
+            })
+        };
+        let content =
+            match self {
+                Self::Csv => {
+                    let mut out = String::from("\u{feff}");
+                    let format = |value: &Value| {
+                        number(value).map(|value| crate::data_io::table_significant(value, 15, 2))
+                    };
+                    match &matrix {
+                        Datum::Matrix(_) => {
+                            out.push_str(&matrix.to_delimited(',', format)?.replace('\n', "\r\n"));
+                        }
+                        Datum::NestedMatrix(matrix) => {
+                            for row in matrix.items.chunks_exact(matrix.cols) {
+                                for (column, cell) in row.iter().enumerate() {
+                                    if column > 0 {
+                                        out.push(',');
+                                    }
+                                    match cell {
+                                        Datum::Scalar(value) => out.push_str(&format(value)?),
+                                        Datum::Text(text) => {
+                                            crate::data_io::push_csv_text(&mut out, text)
+                                        }
+                                        _ => return Err(
+                                            "WRITECSV принимает только числа и строки в ячейках"
+                                                .into(),
+                                        ),
+                                    }
+                                }
+                                out.push_str("\r\n");
+                            }
+                        }
+                        _ => return Err("WRITECSV требует матрицу".into()),
+                    }
+                    out
+                }
+                Self::Prn { precision, width } => {
+                    if !matches!(matrix, Datum::Matrix(_)) {
+                        return Err("WRITEPRN требует числовую матрицу".into());
+                    }
+                    let setting = |expr: &Expr, name, max| -> Calc<usize> {
+                        let value = expr.evaluate(ctx)?.scalar()?.real_scalar()?;
+                        if value.fract() != 0. || !(1. ..=max).contains(&value) {
+                            return Err(format!("{name} требует целое число от 1 до {max}"));
+                        }
+                        Ok(value as usize)
+                    };
+                    let precision = setting(precision, "PRNPRECISION", 17.)?;
+                    let width = setting(width, "PRNCOLWIDTH", 256.)? - 1;
+                    let mut out = String::new();
+                    if let Datum::Matrix(array) = &matrix {
+                        use std::fmt::Write as _;
+                        for row in array.values.chunks_exact(array.cols) {
+                            for value in row {
+                                let text =
+                                    crate::data_io::table_significant(number(value)?, precision, 3);
+                                write!(out, " {text:>width$}").expect("writing to a String");
+                            }
+                            out.push_str("\r\n");
+                        }
+                    }
+                    out
+                }
+            };
+        crate::data_io::write_formula_table(&path, &content)?;
+        Ok(matrix)
     }
 }
 
@@ -946,6 +1041,7 @@ pub enum Expr {
     Function(Arc<Function>),
     Call(NameRef, Vec<Expr>),
     ReadTable(TableRead, Box<Expr>, Option<Arc<Path>>),
+    WriteTable(Box<(TableWrite, Expr, Expr)>, Option<Arc<Path>>),
     Matrix(usize, usize, Vec<Expr>),
     Range(Vec<Expr>),
     Index(Box<Expr>, Vec<Expr>, Box<Expr>),
@@ -1095,6 +1191,7 @@ struct Context<'a> {
     locals: &'a [(String, Datum)],
     budget: &'a Cell<usize>,
     call_depth: usize,
+    write_files: bool,
 }
 
 pub(crate) const DEPENDENCY_ERROR_PREFIX: &str = "ошибка в зависимой формуле #";
@@ -1233,6 +1330,15 @@ impl Expr {
             Self::Literal(_) | Self::Text(_) | Self::Param(_) | Self::Local(_) => {}
             Self::Ref(idx) | Self::SolverError(idx) => *idx += offset,
             Self::ReadTable(_, path, _) => path.shift_refs(offset),
+            Self::WriteTable(output, _) => {
+                let (format, path, matrix) = output.as_mut();
+                path.shift_refs(offset);
+                matrix.shift_refs(offset);
+                if let TableWrite::Prn { precision, width } = format {
+                    precision.shift_refs(offset);
+                    width.shift_refs(offset);
+                }
+            }
             Self::Builtin(_, args) | Self::Matrix(_, _, args) | Self::Range(args) => {
                 for arg in args {
                     arg.shift_refs(offset);
@@ -1348,6 +1454,14 @@ impl Expr {
     }
 
     pub fn eval_cached(&self, cache: &Cache) -> Calc<CachedValue> {
+        self.eval_cached_with_file_writes(cache, false)
+    }
+
+    pub(crate) fn eval_cached_with_file_writes(
+        &self,
+        cache: &Cache,
+        write_files: bool,
+    ) -> Calc<CachedValue> {
         let context = Context {
             cache,
             params: &[],
@@ -1355,6 +1469,7 @@ impl Expr {
             locals: &[],
             budget: &Cell::new(1_000_000),
             call_depth: 0,
+            write_files,
         };
         if let Self::SolveBlock(block) = self {
             context.spend(1)?;
@@ -1373,6 +1488,18 @@ impl Expr {
             Self::Text(text) => Ok(Datum::Text(text.clone())),
             Self::ReadTable(format, path, directory) => {
                 format.read(path.evaluate(ctx)?, directory.as_deref())
+            }
+            Self::WriteTable(output, directory) => {
+                if !ctx.write_files {
+                    return Err("для записи выполните пересчёт с записью файлов".into());
+                }
+                let (format, path, matrix) = output.as_ref();
+                format.write(
+                    path.evaluate(ctx)?,
+                    matrix.evaluate(ctx)?,
+                    directory.as_deref(),
+                    ctx,
+                )
             }
             Self::Ref(index) => ctx.get(*index),
             Self::Projected(index, slot) => {
