@@ -9,6 +9,7 @@ use std::path::Path;
 
 const WS: &str = "http://schemas.mathsoft.com/worksheet30";
 const MAX_FORMULA_BYTES: usize = 16_384;
+const TABLE_HEADER_COMMENT: &str = "list-table-headers:";
 
 fn matrix_order_comment() -> String {
     format!("<!--{COLUMN_MAJOR_MATRIX}-->")
@@ -942,7 +943,18 @@ pub fn export_xml(xml: &str, changed: bool) -> Calc<String> {
         let header = xml[..end].to_ascii_lowercase();
         header.contains("encoding") && !header.contains("utf-8")
     });
-    if changed || new_encoding {
+    for region in root.descendants().filter(|&node| named(node, WS, "region")) {
+        if let Some(legacy) = region.attribute_node((LIST_NS, "table-headers")) {
+            edits.push((legacy.range(), String::new()));
+            if table_header_node(region).is_none() {
+                if let Some(math) = elements(region).find(|&node| named(node, WS, "math")) {
+                    let end = math.range().end;
+                    edits.push((end..end, table_header_comment(legacy.value())));
+                }
+            }
+        }
+    }
+    if changed || new_encoding || !edits.is_empty() {
         for node in doc.root().descendants() {
             let cached = changed
                 && node.parent().is_some_and(|parent| {
@@ -3236,17 +3248,8 @@ pub fn insert_region(
     let left = left.clamp(0., 1_000_000.);
     let top = top.clamp(0., 1_000_000.);
     let mut extras = Vec::new();
-    let header_property = match &region {
-        NewRegion::Table(_, headers) if !headers.is_empty() => {
-            let value = table_header_record(headers);
-            format!(
-                " xmlns:ls=\"{LIST_NS}\" ls:table-headers=\"{}\"",
-                escape(&value)
-                    .replace('\t', "&#9;")
-                    .replace('\r', "&#13;")
-                    .replace('\n', "&#10;")
-            )
-        }
+    let header_comment = match &region {
+        NewRegion::Table(_, headers) => table_header_comment(&table_header_record(headers)),
         _ => String::new(),
     };
     let (content, width, height) = match region {
@@ -3373,7 +3376,7 @@ pub fn insert_region(
         }
     };
     let align = top + 10.;
-    let node = format!("<region xmlns=\"{WS}\" region-id=\"{id}\" left=\"{left}\" top=\"{top}\" align-y=\"{align}\" width=\"{width}\" height=\"{height}\"{header_property}>{content}</region>");
+    let node = format!("<region xmlns=\"{WS}\" region-id=\"{id}\" left=\"{left}\" top=\"{top}\" align-y=\"{align}\" width=\"{width}\" height=\"{height}\">{content}{header_comment}</region>");
     extras.push(append_child(xml, container, &node));
     Ok((patch(xml, extras)?, id))
 }
@@ -3577,22 +3580,59 @@ fn table_header_record(headers: &[String]) -> String {
     crate::data_io::csv_header_record(headers, ',')
 }
 
+fn table_header_node<'a, 'input>(region: Xml<'a, 'input>) -> Option<Xml<'a, 'input>> {
+    region.children().find(|node| {
+        node.is_comment()
+            && node
+                .text()
+                .is_some_and(|comment| comment.starts_with(TABLE_HEADER_COMMENT))
+    })
+}
+
+fn table_header_comment(record: &str) -> String {
+    if record.is_empty() {
+        return String::new();
+    }
+    // Keep the math element first for Mathcad's region reader. Base64 keeps
+    // arbitrary CSV headers safe in a comment, including text containing "--".
+    format!(
+        "<!--{TABLE_HEADER_COMMENT}{}-->",
+        encode_base64(record.as_bytes())
+    )
+}
+
+pub(crate) fn table_headers(region: Xml<'_, '_>) -> Vec<String> {
+    let record = table_header_node(region)
+        .and_then(|node| node.text()?.strip_prefix(TABLE_HEADER_COMMENT))
+        .and_then(decode_base64)
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    crate::data_io::read_table_headers(
+        record
+            .as_deref()
+            .or_else(|| region.attribute((LIST_NS, "table-headers")))
+            .unwrap_or_default(),
+    )
+}
+
 pub fn set_table_headers(xml: &str, id: &str, headers: &[String]) -> Calc<String> {
     let doc = document(xml)?;
     let region = unique_region(&doc, id)?;
     require_unprotected(region)?;
-    if headers.is_empty() && region.attribute((LIST_NS, "table-headers")).is_none() {
-        return Ok(xml.to_owned());
+    let replacement = table_header_comment(&table_header_record(headers));
+    let mut edits = Vec::new();
+    if let Some(legacy) = region.attribute_node((LIST_NS, "table-headers")) {
+        edits.push((legacy.range(), String::new()));
     }
-    let (start, end) = region_open_range(xml, region)?;
-    let opening = set_region_extension(
-        xml,
-        region,
-        &xml[start..end],
-        "table-headers",
-        &table_header_record(headers),
-    );
-    patch(xml, vec![(start..end, opening)])
+    if let Some(comment) = table_header_node(region) {
+        edits.push((comment.range(), replacement));
+    } else if !replacement.is_empty() {
+        let math = elements(region)
+            .find(|&node| named(node, WS, "math"))
+            .ok_or("выберите формулу на листе")?;
+        let end = math.range().end;
+        edits.push((end..end, replacement));
+    }
+    patch(xml, edits)
 }
 
 pub fn set_formula_calculation_disabled(xml: &str, id: &str, disabled: bool) -> Calc<String> {
@@ -5067,6 +5107,40 @@ pub fn set_page_settings(xml: &str, settings: &PageSettings) -> Calc<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_headers_survive_copy_and_migrate_from_old_xmcd() {
+        let blank = include_str!("../examples/blank.xmcd");
+        let headers = vec!["Ось --, \"мм\"\nВремя".into(), "Сигнал".into()];
+        let (xml, id) =
+            insert_region(blank, 2., 4., NewRegion::Table("Data := [1, 2]", &headers)).unwrap();
+        let read_headers = |xml: &str| {
+            let doc = document(xml).unwrap();
+            table_headers(unique_region(&doc, &id).unwrap())
+        };
+        assert_eq!(read_headers(&xml), headers);
+        assert!(!xml.contains("ls:table-headers="));
+        let cleared = set_table_headers(&xml, &id, &[]).unwrap();
+        assert!(read_headers(&cleared).is_empty());
+        assert_eq!(
+            read_headers(&set_table_headers(&cleared, &id, &headers).unwrap()),
+            headers
+        );
+
+        let legacy = cleared.replace(
+            &format!("region-id=\"{id}\""),
+            &format!("region-id=\"{id}\" xmlns:ls=\"{LIST_NS}\" ls:table-headers=\"Time,Signal\""),
+        );
+        assert_eq!(read_headers(&legacy), ["Time", "Signal"]);
+        let migrated = export_xml(&legacy, false).unwrap();
+        assert!(!migrated.contains("ls:table-headers="));
+        assert_eq!(read_headers(&migrated), ["Time", "Signal"]);
+        assert_eq!(export_xml(&migrated, false).unwrap(), migrated);
+        assert_eq!(
+            read_headers(&set_table_headers(&legacy, &id, &headers).unwrap()),
+            headers
+        );
+    }
 
     #[test]
     fn chart_imports_native_steps_and_marked_stems_on_separate_axes() {

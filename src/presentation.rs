@@ -100,11 +100,7 @@ impl RegionVisual {
             width: number("width", 220.).max(minimum),
             height: number("height", 26.).max(minimum),
             properties: RegionProperties::read(region),
-            table_headers: crate::data_io::read_table_headers(
-                region
-                    .attribute((LIST_NS, "table-headers"))
-                    .unwrap_or_default(),
-            ),
+            table_headers: crate::editing::table_headers(region),
             plot_calculation_disabled: region
                 .attribute((LIST_NS, "plot-calculation-disabled"))
                 .map_or_else(

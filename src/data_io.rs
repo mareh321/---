@@ -271,20 +271,26 @@ fn detect_delimiter(record: &str) -> char {
     ['\t', ';', ','][counts.iter().position(|&n| n == highest).unwrap()]
 }
 
-fn csv_records(text: &str) -> Calc<Vec<(usize, &str)>> {
+fn csv_records(text: &str, keep_blank: bool) -> Calc<Vec<(usize, &str)>> {
     let mut records = Vec::new();
     let (mut start, mut start_line, mut line) = (0, 1, 1);
     let mut quoted = false;
-    for (index, c) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
         if c == '"' {
             quoted = !quoted;
-        } else if c == '\n' {
+        } else if matches!(c, '\n' | '\r') {
+            let end = if c == '\r' && chars.peek().is_some_and(|&(_, next)| next == '\n') {
+                chars.next().unwrap().0 + 1
+            } else {
+                index + 1
+            };
             if !quoted {
-                let record = text[start..index].trim_matches([' ', '\r']);
-                if !record.is_empty() {
+                let record = text[start..index].trim_matches(' ');
+                if keep_blank || !record.is_empty() {
                     records.push((start_line, record));
                 }
-                start = index + 1;
+                start = end;
                 start_line = line + 1;
             }
             line += 1;
@@ -295,8 +301,8 @@ fn csv_records(text: &str) -> Calc<Vec<(usize, &str)>> {
             "незакрытые кавычки в записи CSV, строка {start_line}"
         ));
     }
-    let record = text[start..].trim_matches([' ', '\r']);
-    if !record.is_empty() {
+    let record = text[start..].trim_matches(' ');
+    if start < text.len() && (keep_blank || !record.is_empty()) {
         records.push((start_line, record));
     }
     Ok(records)
@@ -361,42 +367,59 @@ pub fn parse_csv(text: &str) -> Calc<CsvTable> {
 }
 
 pub fn parse_csv_with_delimiter(text: &str, delimiter: Option<char>) -> Calc<CsvTable> {
-    let (records, delimiter) = csv_input(text, delimiter)?;
+    let (records, delimiter) = csv_input(text, delimiter, false)?;
     parse_numeric_table(&records, delimiter != ',', true, |record| {
         split_fields(record, delimiter)
     })
 }
 
-fn csv_input(text: &str, delimiter: Option<char>) -> Calc<(Vec<(usize, &str)>, char)> {
+fn csv_input(
+    text: &str,
+    delimiter: Option<char>,
+    keep_blank: bool,
+) -> Calc<(Vec<(usize, &str)>, char)> {
     if delimiter.is_some_and(|ch| !matches!(ch, ',' | ';' | '\t')) {
         return Err(
             "разделитель таблицы должен быть запятой, точкой с запятой или табуляцией".into(),
         );
     }
-    let records = csv_records(text.strip_prefix('\u{feff}').unwrap_or(text))?;
+    let records = csv_records(text.strip_prefix('\u{feff}').unwrap_or(text), keep_blank)?;
     let first = records.first().ok_or("CSV-файл пуст")?.1;
-    let delimiter = delimiter.unwrap_or_else(|| detect_delimiter(first));
+    let layout = records
+        .iter()
+        .find(|(_, record)| !record.is_empty())
+        .map_or(first, |(_, record)| *record);
+    let delimiter = delimiter.unwrap_or_else(|| detect_delimiter(layout));
     Ok((records, delimiter))
 }
 
 pub fn parse_mixed_csv(text: &str, delimiter: Option<char>, headers: bool) -> Calc<DataTable> {
-    let (records, delimiter) = csv_input(text, delimiter)?;
+    let (records, delimiter) = csv_input(text, delimiter, true)?;
     let rows = records.len() - usize::from(headers);
+    let cols = records
+        .iter()
+        .find(|(_, record)| !record.is_empty())
+        .map_or(Ok(1), |(line, record)| {
+            csv_fields(record, delimiter)
+                .map(|fields| fields.len())
+                .map_err(|error| format!("строка {line}: {error}"))
+        })?;
+    if rows == 0 || rows.checked_mul(cols).is_none_or(|n| n > MAX_CELLS) {
+        return Err("слишком большая или пустая таблица".into());
+    }
     let mut table = DataTable {
         headers: Vec::new(),
         rows,
-        cols: 0,
-        cells: Vec::new(),
+        cols,
+        cells: Vec::with_capacity(rows * cols),
     };
     for (index, (line, record)) in records.into_iter().enumerate() {
-        let fields =
-            csv_fields(record, delimiter).map_err(|error| format!("строка {line}: {error}"))?;
-        if index == 0 {
-            table.cols = fields.len();
-            if rows == 0 || rows.checked_mul(table.cols).is_none_or(|n| n > MAX_CELLS) {
-                return Err("слишком большая или пустая таблица".into());
-            }
-        } else if fields.len() != table.cols {
+        let fields = if record.is_empty() {
+            vec![(String::new(), false); cols]
+        } else {
+            csv_fields(record, delimiter).map_err(|error| format!("строка {line}: {error}"))?
+        };
+        if fields.len() != cols {
             return Err(format!(
                 "в строке {line} найдено {} столбцов вместо {}",
                 fields.len(),
@@ -571,6 +594,36 @@ pub fn write_csv_file(path: &Path, csv: &str) -> Calc<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_csv_keeps_physical_blank_rows_with_all_line_endings() {
+        for end in ["\n", "\r\n", "\r"] {
+            let source = ["Label", "1", "", "\"a\rb\"", "", "2", ""].join(end);
+            let table = parse_mixed_csv(&source, None, true).unwrap();
+            assert_eq!((table.rows, table.cols), (5, 1));
+            assert_eq!(
+                table.cells,
+                [
+                    TableCell::Number(1.),
+                    TableCell::Text(String::new()),
+                    TableCell::Text("a\rb".into()),
+                    TableCell::Text(String::new()),
+                    TableCell::Number(2.),
+                ]
+            );
+        }
+        let table = parse_mixed_csv("\n1;2\n\n3;4\n", None, false).unwrap();
+        assert_eq!((table.rows, table.cols), (4, 2));
+        assert_eq!(
+            table.cells[0..2],
+            [
+                TableCell::Text(String::new()),
+                TableCell::Text(String::new())
+            ]
+        );
+        assert_eq!(table.cells[4..6], table.cells[0..2]);
+        assert_eq!(parse_csv("1;2\n\n3;4\n").unwrap().rows, 2);
+    }
 
     #[test]
     fn mixed_csv_keeps_text_types_and_blank_rows() {
