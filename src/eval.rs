@@ -915,18 +915,60 @@ impl Stmt {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum TableRead {
-    Csv,
+    Csv(Box<[Option<Expr>; 4]>),
     Prn,
 }
 
 impl TableRead {
-    fn read(self, argument: Datum, directory: Option<&Path>) -> Calc<Datum> {
+    fn read(&self, argument: Datum, directory: Option<&Path>, ctx: &Context<'_>) -> Calc<Datum> {
         let path = table_path(argument, directory)?;
         match self {
-            Self::Csv => {
-                let table = crate::data_io::read_formula_csv(&path)?;
+            Self::Csv(arguments) => {
+                let argument = |index: usize| {
+                    arguments[index]
+                        .as_ref()
+                        .map(|expr| expr.evaluate(ctx))
+                        .transpose()
+                };
+                let rows = csv_selection(argument(0)?, "rows")?;
+                let cols = csv_selection(argument(1)?, "cols")?;
+                use crate::data_io::TableCell;
+                let fill = match argument(2)? {
+                    None => None,
+                    Some(Datum::Text(text)) => Some(TableCell::Text(text.to_string())),
+                    Some(Datum::Scalar(value))
+                        if value.dimensionless()
+                            && value.imaginary == 0.
+                            && value.number.is_finite() =>
+                    {
+                        Some(TableCell::Number(value.number))
+                    }
+                    _ => return Err(
+                        "READCSV: emptyfill должен быть строкой или конечным вещественным числом"
+                            .into(),
+                    ),
+                };
+                let delimiter = match argument(3)? {
+                    None => None,
+                    Some(Datum::Text(text)) => match text.as_ref() {
+                        "," => Some(','),
+                        ";" => Some(';'),
+                        "\t" => Some('\t'),
+                        _ => return Err("READCSV: delimiter должен быть запятой, точкой с запятой или табуляцией".into()),
+                    },
+                    _ => return Err("READCSV: delimiter должен быть строкой".into()),
+                };
+                let table = crate::data_io::read_formula_csv(
+                    &path,
+                    crate::data_io::FormulaCsvOptions {
+                        rows,
+                        cols,
+                        fill,
+                        delimiter,
+                    },
+                )?;
                 let cells = table
                     .cells
                     .into_iter()
@@ -942,6 +984,34 @@ impl TableRead {
             Self::Prn => prn_format::read(&crate::data_io::read_formula_prn_text(&path)?),
         }
     }
+}
+
+fn csv_selection(argument: Option<Datum>, label: &str) -> Calc<Option<std::ops::Range<usize>>> {
+    let Some(argument) = argument else {
+        return Ok(None);
+    };
+    let invalid = || {
+        format!("READCSV: {label} требует положительное целое число или возрастающий диапазон из двух индексов")
+    };
+    let endpoint = |value: Value| {
+        let value = value.real_scalar().map_err(|_| invalid())?;
+        (value.fract() == 0. && (1. ..=usize::MAX as f64).contains(&value))
+            .then_some(value as usize)
+            .ok_or_else(invalid)
+    };
+    let (start, end) = match argument {
+        Datum::Scalar(value) => (1, endpoint(value)?),
+        Datum::Matrix(matrix)
+            if (matrix.rows == 1 || matrix.cols == 1) && matrix.values.len() == 2 =>
+        {
+            (endpoint(matrix.values[0])?, endpoint(matrix.values[1])?)
+        }
+        _ => return Err(invalid()),
+    };
+    if start > end {
+        return Err(invalid());
+    }
+    Ok(Some(start - 1..end))
 }
 
 fn table_path(argument: Datum, directory: Option<&Path>) -> Calc<std::path::PathBuf> {
@@ -1038,9 +1108,7 @@ impl TableWrite {
                     let width = setting(width, "PRNCOLWIDTH", 256.)?;
                     if *append {
                         let existing = crate::data_io::read_prn_for_append(&path)?;
-                        let combined = prn_format::append(existing.as_deref(), matrix)?;
-                        let bytes = prn_format::write(&combined, precision, width)?;
-                        return Ok((bytes, combined));
+                        return prn_format::append(existing, matrix, precision, width);
                     }
                     prn_format::write(&matrix, precision, width)?
                 }
@@ -1352,7 +1420,14 @@ impl Expr {
         match self {
             Self::Literal(_) | Self::Text(_) | Self::Param(_) | Self::Local(_) => {}
             Self::Ref(idx) | Self::SolverError(idx) => *idx += offset,
-            Self::ReadTable(_, path, _) => path.shift_refs(offset),
+            Self::ReadTable(format, path, _) => {
+                path.shift_refs(offset);
+                if let TableRead::Csv(args) = format {
+                    for expr in args.iter_mut().flatten() {
+                        expr.shift_refs(offset);
+                    }
+                }
+            }
             Self::WriteTable(output, _) => {
                 let (format, path, matrix) = output.as_mut();
                 path.shift_refs(offset);
@@ -1513,7 +1588,7 @@ impl Expr {
             Self::Literal(value) => Ok((*value).into()),
             Self::Text(text) => Ok(Datum::Text(text.clone())),
             Self::ReadTable(format, path, directory) => {
-                format.read(path.evaluate(ctx)?, directory.as_deref())
+                format.read(path.evaluate(ctx)?, directory.as_deref(), ctx)
             }
             Self::WriteTable(output, directory) => {
                 if !ctx.write_files {

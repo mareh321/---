@@ -3159,6 +3159,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worksheet_table_files_readcsv_selects_ranges_and_fills_missing_cells() {
+        let directory = tempfile::tempdir().unwrap();
+        let linked = directory.path().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        let csv = "name;sample;notes\r\nA;1,25;\"\"\r\nB;;\"a; b\r\nc\"\r\nC;3\r\n";
+        std::fs::write(linked.join("data.csv"), csv).unwrap();
+        let wrap = |regions: &str| {
+            crate::BLANK.replace("<regions/>", &format!("<regions>{regions}</regions>"))
+        };
+        let child = wrap(
+            r#"
+            <region region-id="1" top="10"><math><ml:define><ml:id>count</ml:id><ml:real>3</ml:real></ml:define></math></region>
+            <region region-id="2" top="20"><math><ml:define><ml:id>T</ml:id><ml:apply><ml:id>READCSV</ml:id><ml:sequence>
+                <ml:str>data.csv</ml:str>
+                <ml:matrix rows="2" cols="1"><ml:real>2</ml:real><ml:real>4</ml:real></ml:matrix>
+                <ml:id>count</ml:id><ml:real>-99</ml:real><ml:str>;</ml:str>
+            </ml:sequence></ml:apply></ml:define></math></region>
+            <region region-id="3" top="30"><math><ml:define><ml:id>U</ml:id><ml:apply><ml:id>READCSV</ml:id><ml:sequence>
+                <ml:str>data.csv</ml:str><ml:placeholder/><ml:placeholder/><ml:str>missing</ml:str><ml:str>;</ml:str>
+            </ml:sequence></ml:apply></ml:define></math></region>
+            <region region-id="4" top="40"><math><ml:eval><ml:apply><ml:id>READCSV</ml:id><ml:sequence>
+                <ml:str>data.csv</ml:str><ml:real>6</ml:real>
+            </ml:sequence></ml:apply></ml:eval></math></region>
+            <region region-id="5" top="50"><math><ml:eval><ml:apply><ml:id>READCSV</ml:id><ml:sequence>
+                <ml:str>data.csv</ml:str><ml:placeholder/><ml:placeholder/><ml:placeholder/><ml:str>;</ml:str>
+            </ml:sequence></ml:apply></ml:eval></math></region>"#,
+        );
+        std::fs::write(linked.join("source.xmcd"), child).unwrap();
+        let parent = wrap(
+            r#"
+            <region region-id="1" top="10"><math><ml:define><ml:id>ORIGIN</ml:id><ml:real>10</ml:real></ml:define></math></region>
+            <region region-id="2" top="20"><reference href="linked/source.xmcd"/></region>"#,
+        );
+        let mut sheet = Sheet::import_with_base(&parent, Some(directory.path())).unwrap();
+        sheet.full();
+        let by_name = |name| {
+            sheet
+                .regions
+                .iter()
+                .position(|region| region.label == name)
+                .unwrap()
+        };
+        assert_eq!(
+            sheet.export_csv(by_name("T"), ';', None).unwrap(),
+            "\"A\";1.25;\"\"\n\"B\";-99;\"a; b\r\nc\"\n\"C\";3;-99\n"
+        );
+        assert!(sheet
+            .export_csv(by_name("U"), ';', None)
+            .unwrap()
+            .ends_with("\"C\";3;\"missing\"\n"));
+        let errors = (0..sheet.regions.len())
+            .filter_map(|index| sheet.display(index).err())
+            .collect::<Vec<_>>();
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("диапазон строк выходит")));
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("в строке 5 найдено 2 столбцов вместо 3")));
+        assert_eq!(
+            std::fs::read_to_string(linked.join("data.csv")).unwrap(),
+            csv
+        );
+    }
+
+    #[test]
     fn worksheet_table_files_appendprn_preserves_invalid_file_and_returns_combined_matrix() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data.prn");

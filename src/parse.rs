@@ -1051,6 +1051,29 @@ impl Compiler<'_> {
                         })));
                     }
                 }
+                if is_call && name == "READCSV" && !self.names.contains_key(&name) {
+                    let Some((&path, optional)) = args
+                        .split_first()
+                        .filter(|(_, trailing)| trailing.len() <= 4)
+                    else {
+                        return Err(
+                            "READCSV требует имя файла и до четырёх дополнительных аргументов"
+                                .into(),
+                        );
+                    };
+                    let path = self.compile(path, params, locals, depth + 1)?;
+                    let mut arguments = [None, None, None, None];
+                    for (&node, slot) in optional.iter().zip(&mut arguments) {
+                        if !named(node, ML, "placeholder") {
+                            *slot = Some(self.compile(node, params, locals, depth + 1)?);
+                        }
+                    }
+                    return Ok(Expr::ReadTable(
+                        TableRead::Csv(Box::new(arguments)),
+                        Box::new(path),
+                        self.defaults.directory.clone(),
+                    ));
+                }
                 let mut args = args
                     .into_iter()
                     .map(|n| self.compile(n, params, locals, depth + 1))
@@ -1061,7 +1084,6 @@ impl Compiler<'_> {
                         return Ok(Expr::Call(reference, args));
                     }
                     let table = match name.as_str() {
-                        "READCSV" => Some(TableRead::Csv),
                         "READPRN" => Some(TableRead::Prn),
                         _ => None,
                     };

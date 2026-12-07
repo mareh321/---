@@ -2,6 +2,7 @@ use crate::eval::MAX_CELLS;
 use crate::value::{display_number_precision, Calc};
 use std::{
     io::{Read, Write},
+    ops::Range,
     path::Path,
 };
 
@@ -432,20 +433,27 @@ pub fn parse_mixed_csv(text: &str, delimiter: Option<char>, headers: bool) -> Ca
         if index == 0 && headers {
             table.headers = fields.into_iter().map(|(text, _)| text).collect();
         } else {
-            table.cells.extend(fields.into_iter().map(|(text, quoted)| {
-                let number = (!quoted)
-                    .then(|| parse_cell(&text, delimiter != ','))
-                    .flatten();
-                number.map_or_else(|| TableCell::Text(text), TableCell::Number)
-            }));
+            table.cells.extend(
+                fields
+                    .into_iter()
+                    .map(|(text, quoted)| mixed_csv_cell(text, quoted, delimiter)),
+            );
         }
     }
     Ok(table)
 }
 
+fn mixed_csv_cell(text: String, quoted: bool, delimiter: char) -> TableCell {
+    let number = (!quoted)
+        .then(|| parse_cell(&text, delimiter != ','))
+        .flatten();
+    number.map_or_else(|| TableCell::Text(text), TableCell::Number)
+}
+
 pub(crate) fn parse_prn(text: &str) -> Calc<CsvTable> {
     let records: Vec<_> = text
         .lines()
+        .flat_map(|line| line.split('\r'))
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
         .map(|(index, line)| (index + 1, line))
@@ -579,9 +587,102 @@ pub fn read_mixed_csv_file(
     )
 }
 
-pub(crate) fn read_formula_csv(path: &Path) -> Calc<DataTable> {
+#[derive(Default)]
+pub(crate) struct FormulaCsvOptions {
+    pub rows: Option<Range<usize>>,
+    pub cols: Option<Range<usize>>,
+    pub fill: Option<TableCell>,
+    pub delimiter: Option<char>,
+}
+
+pub(crate) fn read_formula_csv(path: &Path, options: FormulaCsvOptions) -> Calc<DataTable> {
     let text = read_table_text(path, TableEncoding::default())?;
-    parse_mixed_csv(&text, Some(','), false)
+    let delimiter = options.delimiter.unwrap_or(',');
+    if options.rows.is_none() && options.cols.is_none() && options.fill.is_none() {
+        return parse_mixed_csv(&text, Some(delimiter), false);
+    }
+
+    let (records, delimiter) = csv_input(&text, Some(delimiter), true)?;
+    let selected = match options.rows {
+        Some(rows) => records
+            .get(rows)
+            .ok_or("READCSV: диапазон строк выходит за пределы файла")?,
+        None => &records,
+    };
+    let height = selected.len();
+    let mut width = options.cols.as_ref().map_or(0, Range::len);
+    let mut parsed = Vec::new();
+    for &(line, record) in selected {
+        let fields = if record.is_empty() {
+            Vec::new()
+        } else {
+            csv_fields(record, delimiter).map_err(|error| format!("строка {line}: {error}"))?
+        };
+        let fields = if let Some(cols) = &options.cols {
+            if !record.is_empty() && cols.end > fields.len() && options.fill.is_none() {
+                return Err(format!(
+                    "READCSV: диапазон столбцов выходит за пределы строки {line}"
+                ));
+            }
+            fields
+                .into_iter()
+                .skip(cols.start)
+                .take(width)
+                .collect::<Vec<_>>()
+        } else {
+            if !fields.is_empty() && options.fill.is_none() && width != 0 && fields.len() != width {
+                return Err(format!(
+                    "READCSV: в строке {line} найдено {} столбцов вместо {width}",
+                    fields.len()
+                ));
+            }
+            width = width.max(fields.len());
+            fields
+        };
+        if height
+            .checked_mul(width.max(1))
+            .is_none_or(|n| n > MAX_CELLS)
+        {
+            return Err("слишком большая таблица READCSV".into());
+        }
+        parsed.push(fields);
+    }
+    let cols = width.max(1);
+    let missing = options
+        .fill
+        .unwrap_or_else(|| TableCell::Text(String::new()));
+    if let TableCell::Text(text) = &missing {
+        let filled = parsed
+            .iter()
+            .flatten()
+            .filter(|(text, quoted)| *quoted || !text.is_empty())
+            .count();
+        let count = height * cols - filled;
+        if count
+            .checked_mul(text.len())
+            .is_none_or(|bytes| bytes as u64 > TABLE_FILE_LIMIT)
+        {
+            return Err("READCSV: заполнение пустых ячеек превышает 16 МиБ текста".into());
+        }
+    }
+    let mut cells = Vec::with_capacity(height * cols);
+    for fields in parsed {
+        let row_start = cells.len();
+        cells.extend(fields.into_iter().map(|(text, quoted)| {
+            if !quoted && text.is_empty() {
+                missing.clone()
+            } else {
+                mixed_csv_cell(text, quoted, delimiter)
+            }
+        }));
+        cells.resize(row_start + cols, missing.clone());
+    }
+    Ok(DataTable {
+        headers: Vec::new(),
+        rows: height,
+        cols,
+        cells,
+    })
 }
 
 pub(crate) fn read_formula_prn_text(path: &Path) -> Calc<String> {
@@ -589,18 +690,18 @@ pub(crate) fn read_formula_prn_text(path: &Path) -> Calc<String> {
     decode_formula_prn(&bytes)
 }
 
-pub(crate) fn read_prn_for_append(path: &Path) -> Calc<Option<String>> {
-    read_table_bytes(path, true)?
-        .map(|bytes| decode_formula_prn(&bytes))
-        .transpose()
+pub(crate) fn read_prn_for_append(path: &Path) -> Calc<Option<Vec<u8>>> {
+    read_table_bytes(path, true)
 }
 
-fn decode_formula_prn(bytes: &[u8]) -> Calc<String> {
+pub(crate) fn decode_formula_prn(bytes: &[u8]) -> Calc<String> {
     let ansi_matrix = bytes
         .split(|&byte| matches!(byte, b'\r' | b'\n'))
         .map(|line| line.trim_ascii())
         .find(|line| !line.is_empty() && !line.starts_with(b"//"))
-        .is_some_and(|line| line.starts_with(b".MATRIX "));
+        .and_then(|line| line.strip_prefix(b".MATRIX"))
+        .and_then(|rest| rest.first())
+        .is_some_and(u8::is_ascii_whitespace);
     let encoding = if ansi_matrix {
         TableEncoding::Windows1251
     } else {
