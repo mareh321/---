@@ -116,13 +116,8 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<DataT
         {
             continue;
         }
-        if cell.value == DataRef::Empty {
-            if cell.formula.is_some() {
-                return Err(format!(
-                    "Лист «{worksheet}», ячейка {}: у формулы нет сохранённого результата",
-                    cell_name(pos)
-                ));
-            }
+        let value = (cell.value != DataRef::Empty).then_some(cell.value);
+        if value.is_none() && cell.formula.is_none() {
             continue;
         }
         if range.is_none() {
@@ -130,7 +125,7 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<DataT
             last = (last.0.max(pos.0), last.1.max(pos.1));
             size((first, last))?;
         }
-        cells.insert(pos, cell.value);
+        cells.insert(pos, value);
     }
     if cells.is_empty() && !(options.mixed && range.is_some()) {
         return Err(format!("Лист «{worksheet}»: выбранный диапазон пуст"));
@@ -146,9 +141,25 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<DataT
     for row in first.0..=last.0 {
         for col in first.1..=last.1 {
             let pos = (row, col);
-            let value = cells.get(&pos).unwrap_or(&DataRef::Empty);
             let invalid =
-                |reason| format!("Лист «{worksheet}», ячейка {}: {reason}", cell_name(pos));
+                |reason: &str| format!("Лист «{worksheet}», ячейка {}: {reason}", cell_name(pos));
+            let value = match cells.get(&pos) {
+                Some(Some(value)) => value,
+                Some(None) => return Err(invalid("у формулы нет сохранённого результата")),
+                None => &DataRef::Empty,
+            };
+            match value {
+                DataRef::Error(error) => return Err(invalid(&format!("ошибка Excel {error}"))),
+                DataRef::Bool(_) => return Err(invalid("логическое значение Excel")),
+                DataRef::DateTime(value) if value.is_duration() => {
+                    return Err(invalid("длительность Excel"))
+                }
+                DataRef::DurationIso(_) => return Err(invalid("длительность Excel")),
+                DataRef::DateTime(_) | DataRef::DateTimeIso(_) => {
+                    return Err(invalid("дата или время Excel"))
+                }
+                _ => {}
+            }
             if options.headers && row == first.0 {
                 headers.push(match value {
                     DataRef::String(s) => s.clone(),
@@ -163,9 +174,7 @@ pub fn read_xlsx_file(path: &Path, options: XlsxImportOptions<'_>) -> Calc<DataT
                     DataRef::String(s) if options.mixed => TableCell::Text(s.clone()),
                     DataRef::SharedString(s) if options.mixed => TableCell::Text((*s).into()),
                     DataRef::Empty if options.mixed => TableCell::Text(String::new()),
-                    DataRef::Empty => {
-                        return Err(invalid("пуста или у формулы нет сохранённого результата"))
-                    }
+                    DataRef::Empty => return Err(invalid("пустая ячейка")),
                     _ if options.mixed => {
                         return Err(invalid("ожидалось число, текст или пустая ячейка"))
                     }
@@ -254,5 +263,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blank.cells, vec![TableCell::Text(String::new()); 2]);
+    }
+    #[test]
+    fn xlsx_reports_cell_types_and_keeps_cached_and_shared_text() {
+        let workbook = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/table-import.xlsx");
+        let options = XlsxImportOptions {
+            sheet: "Types",
+            mixed: true,
+            ..Default::default()
+        };
+        for (range, cell, diagnostic) in [
+            ("B2", "B2", "дата или время"),
+            ("C2", "C2", "дата или время"),
+            ("D2", "D2", "дата или время"),
+            ("E2", "E2", "длительность"),
+            ("B3", "B3", "#DIV/0!"),
+            ("C3", "C3", "логическое значение"),
+            ("D3", "D3", "нет сохранённого результата"),
+            ("B2:E4", "B2", "дата или время"),
+        ] {
+            let error =
+                read_xlsx_file(&workbook, XlsxImportOptions { range, ..options }).unwrap_err();
+            assert!(
+                error.contains(&format!("«Types», ячейка {cell}")),
+                "{error}"
+            );
+            assert!(error.contains(diagnostic), "{error}");
+        }
+        let table = read_xlsx_file(
+            &workbook,
+            XlsxImportOptions {
+                range: "B4:E4",
+                ..options
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            table.cells,
+            [
+                TableCell::Number(46364.),
+                TableCell::Text("007".into()),
+                TableCell::Text("007".into()),
+                TableCell::Number(3.),
+            ]
+        );
     }
 }

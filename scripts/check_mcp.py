@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from queue import Queue
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -60,7 +61,9 @@ def check(binary, directory, include_pdf):
             assert init["protocolVersion"] == "2025-11-25"
             send({"method": "notifications/initialized"})
             assert request("ping") == {}
-            assert len(request("tools/list")["tools"]) == 18
+            tools = {entry["name"] for entry in request("tools/list")["tools"]}
+            assert len(tools) == 20
+            assert {"edit_native_table", "recalculate_with_file_writes"} <= tools
             assert len(request("resources/list")["resources"]) == 3
 
             tool("new_sheet", demo=True)
@@ -168,6 +171,18 @@ def check(binary, directory, include_pdf):
                 exported = (directory / "columns.pdf").read_bytes()
                 assert len(re.findall(rb"/Type\s*/Page\b", exported)) == 1
 
+            workbook = Path(__file__).resolve().parents[1] / "fixtures" / "table-import.xlsx"
+            shutil.copyfile(workbook, directory / "types.xlsx")
+            options = {"path": "types.xlsx", "sheet": "Types", "name": "Typed", "mixed": True}
+            before = len(tool("list_regions")["regions"])
+            tool("import_csv", range="B2:E4", error="ячейка B2: дата или время Excel", **options)
+            tool("import_csv", range="B3", error="ячейка B3: ошибка Excel #DIV/0!", **options)
+            assert len(tool("list_regions")["regions"]) == before
+            imported = tool("import_csv", range="B4:E4", **options)
+            typed = imported["region"]["region_id"]
+            assert tool("export_csv", region_id=typed)["csv"] == '46364,"007","007",3\n'
+            assert (directory / "types.xlsx").read_bytes() == workbook.read_bytes()
+
             process.stdin.close()
             assert process.wait(timeout=10) == 0
             assert not process.stderr.read()
@@ -184,6 +199,6 @@ if __name__ == "__main__":
     executable = args.executable.resolve(strict=True)
     with TemporaryDirectory(prefix="list-mcp-check-") as scratch:
         check(executable, Path(scratch), args.pdf)
-    print("MCP stdio: 18 tools, 3 resources, calculations and file round trip passed.")
+    print("MCP stdio: 20 tools, 3 resources, calculations and file round trip passed.")
     if args.pdf:
         print("MCP PDF export passed.")
