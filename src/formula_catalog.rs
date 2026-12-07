@@ -131,6 +131,12 @@ const UNITS: &[(&str, &str, &str, &str)] = &[
 
 const FUNCTIONS: &[(&str, &str, &str, &str)] = &[
     (
+        "APPENDPRN",
+        "Добавление строк в PRN",
+        "APPENDPRN(\"файл.prn\", M)",
+        "Файловые данные",
+    ),
+    (
         "atan2",
         "Арктангенс по двум координатам",
         "atan2(x, y)",

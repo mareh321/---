@@ -177,13 +177,42 @@ fn layout(matrix: &Datum) -> Calc<Layout> {
                 .iter()
                 .any(|item| matches!(item, Datum::Scalar(value) if value.imaginary != 0.)),
         ),
-        _ => return Err("WRITEPRN требует матрицу".into()),
+        _ => return Err("функция PRN требует матрицу".into()),
     };
     Ok(Layout {
         rows,
         cols,
         complex,
     })
+}
+
+pub(super) fn append(existing: Option<&str>, trailing: Datum) -> Calc<Datum> {
+    let tail = layout(&trailing)?;
+    let Some(existing) = existing else {
+        return Ok(trailing);
+    };
+    let first = read(existing)?;
+    let head = layout(&first)?;
+    if head.cols != tail.cols {
+        return Err("число столбцов в файле PRN и добавляемой матрице различается".into());
+    }
+    let rows = head.rows + tail.rows;
+    let count = rows
+        .checked_mul(head.cols)
+        .filter(|&count| count <= MAX_CELLS)
+        .ok_or("слишком большая объединённая матрица PRN")?;
+    if let (Datum::Matrix(first), Datum::Matrix(last)) = (&first, &trailing) {
+        return Ok(Datum::Matrix(Arc::new(first.stack(last)?)));
+    }
+    let mut cells = Vec::with_capacity(count);
+    for matrix in [first, trailing] {
+        match matrix {
+            Datum::Matrix(matrix) => cells.extend(matrix.values.iter().copied().map(Datum::from)),
+            Datum::NestedMatrix(matrix) => cells.extend(matrix.items.iter().cloned()),
+            _ => unreachable!("checked by layout"),
+        }
+    }
+    Datum::array(rows, head.cols, cells)
 }
 
 fn write_value(

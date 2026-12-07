@@ -1074,7 +1074,7 @@ impl Compiler<'_> {
                             self.defaults.directory.clone(),
                         ));
                     }
-                    if matches!(name.as_str(), "WRITECSV" | "WRITEPRN") {
+                    if matches!(name.as_str(), "WRITECSV" | "WRITEPRN" | "APPENDPRN") {
                         let [first, second] = <[_; 2]>::try_from(args).map_err(|_| {
                             format!("{name} требует два аргумента: матрицу и имя файла")
                         })?;
@@ -1082,6 +1082,7 @@ impl Compiler<'_> {
                             (TableWrite::Csv, second, first)
                         } else {
                             let format = TableWrite::Prn {
+                                append: name == "APPENDPRN",
                                 precision: self.resolve_name(
                                     "PRNPRECISION".into(),
                                     params,

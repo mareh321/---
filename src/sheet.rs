@@ -3158,6 +3158,48 @@ fn parse_result_threshold(value: &str) -> Option<ResultThreshold> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn worksheet_table_files_appendprn_preserves_invalid_file_and_returns_combined_matrix() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.prn");
+        let xml = crate::BLANK.replace("<regions/>", r#"<regions>
+            <region region-id="1" top="10"><math><ml:eval><ml:apply><ml:id>APPENDPRN</ml:id><ml:sequence><ml:str>data.prn</ml:str><ml:matrix rows="1" cols="2"><ml:real>3</ml:real><ml:str>007</ml:str></ml:matrix></ml:sequence></ml:apply></ml:eval></math></region>
+        </regions>"#);
+        std::fs::write(&path, "1 2\r\n").unwrap();
+        let mut sheet = Sheet::import_with_base(&xml, Some(directory.path())).unwrap();
+        sheet.full();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1 2\r\n");
+        sheet.full_with_file_writes();
+        assert_eq!(sheet.display(0).unwrap(), r#"2×2 [1, 2; 3, "007"]"#);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("       1       2       3 \"007\""));
+        sheet.full_with_file_writes();
+        assert_eq!(
+            sheet.display(0).unwrap(),
+            r#"3×2 [1, 2; 3, "007"; 3, "007"]"#
+        );
+
+        for contents in ["", "damaged\r\n", "5\r\n"] {
+            std::fs::write(&path, contents).unwrap();
+            sheet.full_with_file_writes();
+            assert!(sheet.display(0).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+        std::fs::remove_file(&path).unwrap();
+        let lock = directory.path().join("data.prn.list-rs-write.lock");
+        std::fs::write(&lock, "").unwrap();
+        sheet.full_with_file_writes();
+        assert!(sheet
+            .display(0)
+            .unwrap_err()
+            .contains(".list-rs-write.lock"));
+        assert!(!path.exists());
+        std::fs::remove_file(lock).unwrap();
+        sheet.full_with_file_writes();
+        assert_eq!(sheet.display(0).unwrap(), r#"1×2 [3, "007"]"#);
+    }
+
     #[cfg(feature = "mcp")]
     #[test]
     fn native_output_table_updates_preview_and_exports_full_result() {

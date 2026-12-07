@@ -962,7 +962,11 @@ fn table_path(argument: Datum, directory: Option<&Path>) -> Calc<std::path::Path
 #[derive(Debug, PartialEq)]
 pub(crate) enum TableWrite {
     Csv,
-    Prn { precision: Expr, width: Expr },
+    Prn {
+        precision: Expr,
+        width: Expr,
+        append: bool,
+    },
 }
 
 impl TableWrite {
@@ -983,8 +987,8 @@ impl TableWrite {
                 }
             })
         };
-        let content =
-            match self {
+        crate::data_io::write_formula_table(&path, || {
+            let content = match self {
                 Self::Csv => {
                     let mut out = String::from("\u{feff}");
                     let format = |value: &Value| {
@@ -1018,7 +1022,11 @@ impl TableWrite {
                     }
                     out.into_bytes()
                 }
-                Self::Prn { precision, width } => {
+                Self::Prn {
+                    precision,
+                    width,
+                    append,
+                } => {
                     let setting = |expr: &Expr, name, max| -> Calc<usize> {
                         let value = expr.evaluate(ctx)?.scalar()?.real_scalar()?;
                         if value.fract() != 0. || !(1. ..=max).contains(&value) {
@@ -1028,11 +1036,17 @@ impl TableWrite {
                     };
                     let precision = setting(precision, "PRNPRECISION", 17.)?;
                     let width = setting(width, "PRNCOLWIDTH", 256.)?;
+                    if *append {
+                        let existing = crate::data_io::read_prn_for_append(&path)?;
+                        let combined = prn_format::append(existing.as_deref(), matrix)?;
+                        let bytes = prn_format::write(&combined, precision, width)?;
+                        return Ok((bytes, combined));
+                    }
                     prn_format::write(&matrix, precision, width)?
                 }
             };
-        crate::data_io::write_formula_table(&path, &content)?;
-        Ok(matrix)
+            Ok((content, matrix))
+        })
     }
 }
 
@@ -1343,7 +1357,10 @@ impl Expr {
                 let (format, path, matrix) = output.as_mut();
                 path.shift_refs(offset);
                 matrix.shift_refs(offset);
-                if let TableWrite::Prn { precision, width } = format {
+                if let TableWrite::Prn {
+                    precision, width, ..
+                } = format
+                {
                     precision.shift_refs(offset);
                     width.shift_refs(offset);
                 }

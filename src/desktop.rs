@@ -6494,7 +6494,7 @@ impl Workbench {
                         }
                         if ui
                             .add_enabled(available, egui::Button::new("Пересчитать с записью файлов"))
-                            .on_hover_text("WRITECSV и WRITEPRN могут заменить файлы по путям из формул")
+                            .on_hover_text("WRITECSV, WRITEPRN и APPENDPRN изменяют файлы по путям из формул")
                             .clicked()
                         {
                             self.recalculate(Recalculation::WithFileWrites);

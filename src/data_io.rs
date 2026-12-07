@@ -585,7 +585,17 @@ pub(crate) fn read_formula_csv(path: &Path) -> Calc<DataTable> {
 }
 
 pub(crate) fn read_formula_prn_text(path: &Path) -> Calc<String> {
-    let bytes = read_table_bytes(path)?;
+    let bytes = read_table_bytes(path, false)?.ok_or("файл PRN не найден")?;
+    decode_formula_prn(&bytes)
+}
+
+pub(crate) fn read_prn_for_append(path: &Path) -> Calc<Option<String>> {
+    read_table_bytes(path, true)?
+        .map(|bytes| decode_formula_prn(&bytes))
+        .transpose()
+}
+
+fn decode_formula_prn(bytes: &[u8]) -> Calc<String> {
     let ansi_matrix = bytes
         .split(|&byte| matches!(byte, b'\r' | b'\n'))
         .map(|line| line.trim_ascii())
@@ -596,7 +606,7 @@ pub(crate) fn read_formula_prn_text(path: &Path) -> Calc<String> {
     } else {
         TableEncoding::Auto
     };
-    decode_table_text(&bytes, encoding)
+    decode_table_text(bytes, encoding)
 }
 
 pub(crate) fn encode_prn_ansi(text: &str) -> Calc<Vec<u8>> {
@@ -617,45 +627,75 @@ pub(crate) fn encode_prn_ansi(text: &str) -> Calc<Vec<u8>> {
 }
 
 fn read_table_text(path: &Path, encoding: TableEncoding) -> Calc<String> {
-    decode_table_text(&read_table_bytes(path)?, encoding)
+    let bytes = read_table_bytes(path, false)?.ok_or("файл таблицы не найден")?;
+    decode_table_text(&bytes, encoding)
 }
 
-fn read_table_bytes(path: &Path) -> Calc<Vec<u8>> {
+fn read_table_bytes(path: &Path, allow_missing: bool) -> Calc<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(TABLE_FILE_LIMIT + 1).read_to_end(&mut bytes))
+    let file = match std::fs::File::open(path) {
+        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None)
+        }
+        result => result.map_err(|error| format!("{}: {error}", path.display()))?,
+    };
+    file.take(TABLE_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() as u64 > TABLE_FILE_LIMIT {
         return Err("размер файла таблицы превышает 16 МиБ".into());
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 pub fn write_csv_file(path: &Path, csv: &str) -> Calc<()> {
     std::fs::write(path, csv.as_bytes()).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-pub(crate) fn write_formula_table(path: &Path, data: &[u8]) -> Calc<()> {
+pub(crate) fn write_formula_table<T>(
+    path: &Path,
+    prepare: impl FnOnce() -> Calc<(Vec<u8>, T)>,
+) -> Calc<T> {
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xmcd") || ext.eq_ignore_ascii_case("xmcdz"))
     {
         return Err("нельзя использовать лист XMCD или XMCDZ как выходной файл таблицы".into());
     }
-    if data.len() as u64 > TABLE_FILE_LIMIT {
-        return Err("размер файла таблицы превышает 16 МиБ".into());
-    }
     let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let error = |error| format!("{}: {error}", path.display());
+    // Reserve the destination for other worksheet writers while reading and replacing it.
+    let mut lock_name = path
+        .file_name()
+        .ok_or("не указано имя выходного файла")?
+        .to_owned();
+    lock_name.push(".list-rs-write.lock");
+    let lock_path = parent.join(lock_name);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|failure| format!("{}: {failure}", lock_path.display()))?;
+    struct Reservation(std::path::PathBuf);
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _reservation = Reservation(lock_path);
+    let (data, result) = prepare()?;
+    if data.len() as u64 > TABLE_FILE_LIMIT {
+        return Err("размер файла таблицы превышает 16 МиБ".into());
+    }
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-    temporary.write_all(data).map_err(error)?;
+    temporary.write_all(&data).map_err(error)?;
     temporary
         .persist(path)
         .map_err(|failure| error(failure.error))?;
-    Ok(())
+    Ok(result)
 }
 
 pub(crate) fn table_significant(value: f64, precision: usize, exponent_width: usize) -> String {
