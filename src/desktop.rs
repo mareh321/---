@@ -8113,6 +8113,12 @@ impl Workbench {
                 });
             let table = (editable_formula || region.visual.native_input_table)
                 && self.document.sheet.region_table(index).is_some();
+            let output_table = region.visual.native_output_table
+                && self
+                    .document
+                    .sheet
+                    .output_table_preview(index, None, 1, 1)
+                    .is_some();
             if editable_text && ui.button("Текст и оформление…").clicked() {
                 ui.close();
                 self.edit_text(index);
@@ -8121,11 +8127,12 @@ impl Workbench {
                 ui.close();
                 self.start_formula_inline(index);
             }
-            if table && ui.button("Изменить таблицу…").clicked() {
+            if table && !output_table && ui.button("Изменить таблицу…").clicked() {
                 ui.close();
                 self.open_table_for_region(index);
             }
-            if table && ui.button("Вывод в файл CSV или PRN…").clicked() {
+            if (table || output_table) && ui.button("Вывод в файл CSV или PRN…").clicked()
+            {
                 ui.close();
                 self.select_for_menu(index);
                 self.export_selected_csv();
@@ -9097,7 +9104,63 @@ impl Workbench {
                 .and_then(|e| e.source.as_deref())
                 .map(parse_source_to_slot)
                 .filter(|slot| slot.has_2d_structures());
-            let hit = if let Some(slot) = parsed_2d {
+            let row_height = (19. * zoom).max(10.);
+            let row_limit = ((rect.height() / row_height).floor() as usize)
+                .saturating_sub(1)
+                .clamp(1, 64);
+            let col_limit = ((rect.width() / (60. * zoom).max(24.)).floor() as usize).clamp(1, 32);
+            let table = self.document.sheet.output_table_preview(
+                index,
+                self.document.precision,
+                row_limit,
+                col_limit,
+            );
+            let hit = if let Some((rows, cols, cells)) = table {
+                if selected {
+                    ui.painter().rect_filled(rect.expand(3.), 5., PALE);
+                }
+                let painter = ui.painter().with_clip_rect(rect);
+                let font = FontId::proportional((13. * zoom).max(7.));
+                let visible_cols = cols.min(col_limit);
+                let cell_width = rect.width() / visible_cols as f32;
+                let heading = if rows > row_limit || cols > col_limit {
+                    format!(
+                        "{formula}  ·  {}×{} из {rows}×{cols}",
+                        cells.len(),
+                        visible_cols
+                    )
+                } else {
+                    formula.to_owned()
+                };
+                painter.text(
+                    rect.left_top(),
+                    egui::Align2::LEFT_TOP,
+                    heading,
+                    font.clone(),
+                    INK,
+                );
+                for (row, cells) in cells.iter().enumerate() {
+                    for (col, value) in cells.iter().enumerate() {
+                        let min =
+                            rect.min + vec2(col as f32 * cell_width, (row + 1) as f32 * row_height);
+                        let cell = Rect::from_min_size(min, vec2(cell_width, row_height));
+                        painter.rect_stroke(
+                            cell,
+                            0.,
+                            Stroke::new(0.75_f32, MUTED),
+                            StrokeKind::Inside,
+                        );
+                        painter.with_clip_rect(cell.shrink(2.)).text(
+                            cell.right_center() - vec2(4., 0.),
+                            egui::Align2::RIGHT_CENTER,
+                            value,
+                            font.clone(),
+                            ACCENT,
+                        );
+                    }
+                }
+                rect
+            } else if let Some(slot) = parsed_2d {
                 let base_font = 14. * zoom;
                 let raw = math_view::measure_slot(ui.painter(), &slot, base_font, false);
                 let scale = if raw.height() > rect.height() && raw.height() > 1.0 {
@@ -14937,5 +15000,42 @@ mod tests {
             app.insertion.as_ref().map(|i| &i.draft),
             Some(DraftRegion::Chart(_))
         ));
+    }
+    #[test]
+    fn native_output_table_paints_cells_and_repaints_after_input_change() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/mathcad15-output-table.xmcd"),
+                "Таблица".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let frame = |app: &mut Workbench| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1040., 800.))),
+                    ..Default::default()
+                },
+                |ctx| app.workspace(ctx),
+            )
+        };
+        let has_cell = |frame: &egui::FullOutput, expected: &str| {
+            frame.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.text() == expected
+                )
+            })
+        };
+        let original = frame(&mut app);
+        assert!(has_cell(&original, "2.000"));
+        assert!(has_cell(&original, "5.000"));
+        app.document.update_input(0, Some(11.)).unwrap();
+        let updated = frame(&mut app);
+        assert!(has_cell(&updated, "11.000"));
+        assert!(has_cell(&updated, "5.000"));
+        assert!(!has_cell(&updated, "2.000"));
     }
 }

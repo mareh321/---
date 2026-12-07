@@ -18,6 +18,7 @@ pub struct RegionVisual {
     pub editor: Option<FormulaSource>,
     pub table_headers: Vec<String>,
     pub native_input_table: bool,
+    pub native_output_table: bool,
     pub properties: RegionProperties,
 }
 

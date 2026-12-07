@@ -1230,6 +1230,27 @@ p.txt {{ font-size: 13px; line-height: 1.45; margin: 6px 0; color: #364d59; whit
             } else {
                 &region.visual.formula
             });
+            if let Some((rows, cols, cells)) = sheet.output_table_preview(idx, precision, 64, 32) {
+                let _ = write!(html, "<div class=\"formula\">{formula}</div><table class=\"matrix-result\" style=\"border-collapse:collapse;max-width:100%\">");
+                for row in &cells {
+                    html.push_str("<tr>");
+                    for cell in row {
+                        let _ = write!(html, "<td style=\"border:1px solid #acb7bd;padding:2px 6px;text-align:right;white-space:pre-wrap\">{}</td>", escape_html(cell));
+                    }
+                    html.push_str("</tr>");
+                }
+                html.push_str("</table>");
+                if rows > 64 || cols > 32 {
+                    let _ = write!(
+                        html,
+                        "<div>Показано {}×{} из {rows}×{cols}</div>",
+                        rows.min(64),
+                        cols.min(32)
+                    );
+                }
+                html.push_str(close_region);
+                continue;
+            }
             match sheet.display_with_precision(idx, precision) {
                 Err(_) if region.calculation_disabled() => {
                     let _ = write!(

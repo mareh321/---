@@ -21,7 +21,8 @@ $names = @(
     'mathcad15-result-notation.xmcd',
     'mathcad15-extended-result-format.xmcd',
     'mathcad15-file-reads/worksheet.xmcd',
-    'mathcad15-structured-prn/worksheet.xmcd'
+    'mathcad15-structured-prn/worksheet.xmcd',
+    'mathcad15-output-table.xmcd'
 )
 
 foreach ($name in $names) {

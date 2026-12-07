@@ -395,6 +395,38 @@ impl Datum {
     }
 
     #[cfg(feature = "mcp")]
+    pub(crate) fn table_preview(
+        &self,
+        display: NumberDisplay,
+        max_rows: usize,
+        max_cols: usize,
+    ) -> Option<(usize, usize, Vec<Vec<String>>)> {
+        let (rows, cols) = match self {
+            Self::Matrix(matrix) => (matrix.rows, matrix.cols),
+            Self::NestedMatrix(matrix) => (matrix.rows, matrix.cols),
+            _ => return None,
+        };
+        let cells = (0..rows.min(max_rows))
+            .map(|row| {
+                (0..cols.min(max_cols))
+                    .map(|col| {
+                        let index = row * cols + col;
+                        match self {
+                            Self::Matrix(matrix) => matrix.values[index].format_result(display),
+                            Self::NestedMatrix(matrix) => match &matrix.items[index] {
+                                Self::Text(text) => text.to_string(),
+                                cell => cell.format_result(display),
+                            },
+                            _ => unreachable!("checked above"),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Some((rows, cols, cells))
+    }
+
+    #[cfg(feature = "mcp")]
     pub fn as_surface_matrix(&self) -> Calc<(usize, usize, Vec<f64>)> {
         let Self::Matrix(matrix) = self else {
             return Err("для графика по матрице требуется матрица не меньше 2×2".into());

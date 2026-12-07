@@ -1247,6 +1247,12 @@ impl Sheet {
         };
         let mut deps = Vec::new();
         let mut sets_solver_error = false;
+        #[cfg(feature = "mcp")]
+        {
+            region.visual.native_output_table = result_container
+                .and_then(|format| ws_child(format, "matrix"))
+                .is_some_and(|matrix| matrix.attribute("display-style") == Some("table"));
+        }
         match content.map(kind) {
             Some("reference" | "include") => {
                 let ref_node = content.ok_or("нет ссылки")?;
@@ -2820,6 +2826,22 @@ impl Sheet {
         self.datum_for_export(index).ok()?.as_table()
     }
 
+    #[cfg(feature = "mcp")]
+    pub fn output_table_preview(
+        &self,
+        index: usize,
+        precision: Option<usize>,
+        rows: usize,
+        cols: usize,
+    ) -> Option<(usize, usize, Vec<Vec<String>>)> {
+        if !self.regions.get(index)?.visual.native_output_table || self.calculation_pending(index) {
+            return None;
+        }
+        let datum = self.datum_for_export(index).ok()?;
+        let display = self.region_number_display(index, precision);
+        datum.table_preview(display, rows, cols)
+    }
+
     pub fn plot_series(&self, token: &str) -> Calc<(&str, Vec<Value>)> {
         let index = match token.trim_start_matches('#').parse::<usize>() {
             Ok(index) => index
@@ -3135,6 +3157,47 @@ fn parse_result_threshold(value: &str) -> Option<ResultThreshold> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn native_output_table_updates_preview_and_exports_full_result() {
+        let xml = include_str!("../fixtures/mathcad15-output-table.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.verify_snapshots_report().matched, 1);
+        assert!(sheet.output_table_preview(0, None, 2, 1).is_none());
+        let (rows, cols, preview) = sheet.output_table_preview(1, None, 2, 1).unwrap();
+        assert_eq!((rows, cols), (3, 2));
+        assert_eq!(preview, [["2.000"], ["3.000"]]);
+
+        assert!(sheet.set_input(0, Some(11.), None).unwrap());
+        assert!(sheet.output_table_preview(1, None, 2, 1).is_none());
+        sheet.incremental();
+        assert_eq!(
+            sheet.output_table_preview(1, None, 1, 2).unwrap().2,
+            [["11.000", "5.000"]]
+        );
+        assert_eq!(sheet.export_csv(1, ',', None).unwrap(), "11,5\n3,6\n4,7\n");
+        let report = crate::report::render_html_report(
+            "Table",
+            &sheet,
+            &HashMap::new(),
+            &crate::editing::PageSettings::default(),
+            None,
+        );
+        assert!(report.contains("class=\"matrix-result\""));
+        assert!(report.contains(">11.000</td>"));
+
+        let copy = crate::editing::export_xml(xml, true).unwrap();
+        assert!(copy.contains("display-style=\"table\""));
+        assert!(copy.contains("<table item-idref=\"2\""));
+        let mut reopened = Sheet::import(&copy).unwrap();
+        reopened.full();
+        assert_eq!(
+            reopened.output_table_preview(1, None, 1, 2).unwrap().2,
+            [["2.000", "5.000"]]
+        );
+    }
 
     #[test]
     fn worksheet_table_files_write_only_in_explicit_calculation() {
