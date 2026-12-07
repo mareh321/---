@@ -543,6 +543,7 @@ impl McpServer {
             "reset_input" => self.tool_reset_input(&args),
             "insert_region" => self.tool_insert_region(&args),
             "edit_formula" => self.tool_edit_formula(&args),
+            "edit_native_table" => self.tool_edit_native_table(&args),
             "move_region" => self.tool_move_region(&args),
             "delete_region" => self.tool_delete_region(&args),
             "set_display_unit" => self.tool_set_display_unit(&args),
@@ -794,6 +795,32 @@ impl McpServer {
         self.doc = candidate;
         Ok(Json::obj(vec![
             ("region", self.doc.region_json(new_idx, true)),
+            ("summary", self.doc.summary_json()),
+            ("errors", self.doc.errors_json()),
+        ]))
+    }
+
+    fn tool_edit_native_table(&mut self, args: &Json) -> Calc<Json> {
+        let index = self.doc.resolve_region(args)?;
+        let region = &self.doc.sheet.regions[index];
+        if region.imported || !region.visual.native_input_table {
+            return Err("выберите входную таблицу Mathcad на активном листе".into());
+        }
+        let values = args
+            .get("values")
+            .and_then(Json::as_array)
+            .ok_or("укажите массив чисел values")?
+            .iter()
+            .map(|value| {
+                value
+                    .as_f64()
+                    .ok_or("массив values должен содержать только числа")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let xml = editing::set_native_table_values(&self.doc.xml, &region.source_id, &values)?;
+        self.doc = self.doc.rebuild(&xml, Some(index))?;
+        Ok(Json::obj(vec![
+            ("region", self.doc.region_json(index, true)),
             ("summary", self.doc.summary_json()),
             ("errors", self.doc.errors_json()),
         ]))
@@ -1422,6 +1449,19 @@ fn tool_def(name: &str, description: &str, props: Vec<(&str, Json)>, required: &
 
 fn tools_schema() -> Json {
     Json::arr(vec![
+        tool_def(
+            "edit_native_table",
+            "Изменить ячейки числовой входной таблицы Mathcad на активном листе. Значения перечисляются по строкам слева направо.",
+            vec![
+                ("index", prop("integer", "Номер региона, начиная с 1")),
+                ("region_id", prop("string", "Идентификатор региона вместо index")),
+                ("values", Json::obj(vec![
+                    ("type", Json::s("array")),
+                    ("items", Json::obj(vec![("type", Json::s("number"))])),
+                ])),
+            ],
+            &["values"],
+        ),
         tool_def(
             "new_sheet",
             "Создать новый пустой расчётный лист (или встроенный демо-лист давления под опорой).",

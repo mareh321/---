@@ -4781,8 +4781,45 @@ impl Workbench {
         let formula = table.to_formula()?;
         let before = self.document.snapshot();
         let index = if let Some(existing) = table.replace_region {
-            self.document
-                .apply_formula_sized(existing, &formula, None, Some(&table.headers))?;
+            let region = &self.document.sheet.regions[existing];
+            if region.visual.native_input_table {
+                let shape = self
+                    .document
+                    .sheet
+                    .region_table(existing)
+                    .map(|(rows, cols, _, _)| (rows, cols));
+                if shape != Some((table.rows, table.cols))
+                    || !table.headers.is_empty()
+                    || table.name != region.label
+                {
+                    return Err(
+                        "в нативной таблице допустимо менять только существующие числовые ячейки"
+                            .into(),
+                    );
+                }
+                let values = table
+                    .cells
+                    .iter()
+                    .map(|cell| {
+                        cell.trim()
+                            .parse::<f64>()
+                            .map_err(|_| "таблица требует числа".to_owned())
+                    })
+                    .collect::<Calc<Vec<_>>>()?;
+                let xml = editing::set_native_table_values(
+                    &self.document.xml,
+                    &region.source_id,
+                    &values,
+                )?;
+                self.document = self.document.rebuild(&xml, Some(existing))?;
+            } else {
+                self.document.apply_formula_sized(
+                    existing,
+                    &formula,
+                    None,
+                    Some(&table.headers),
+                )?;
+            }
             existing
         } else {
             let at = self.position_for_insert();
@@ -8074,7 +8111,8 @@ impl Workbench {
                 region.visual.editor.as_ref().is_some_and(|editor| {
                     !editor.native_symbolic_commands && editor.source.is_some()
                 });
-            let table = editable_formula && self.document.sheet.region_table(index).is_some();
+            let table = (editable_formula || region.visual.native_input_table)
+                && self.document.sheet.region_table(index).is_some();
             if editable_text && ui.button("Текст и оформление…").clicked() {
                 ui.close();
                 self.edit_text(index);

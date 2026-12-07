@@ -3635,6 +3635,20 @@ pub fn set_table_headers(xml: &str, id: &str, headers: &[String]) -> Calc<String
     patch(xml, edits)
 }
 
+pub fn set_native_table_values(xml: &str, id: &str, values: &[f64]) -> Calc<String> {
+    let doc = document(xml)?;
+    let region = unique_region(&doc, id)?;
+    require_unprotected(region)?;
+    let component = elements(region)
+        .find(|&node| crate::native_table::is_input(node))
+        .ok_or("выберите входную таблицу Mathcad")?;
+    let mut edits = vec![crate::native_table::update(component, values)?];
+    if let Some(rendering) = elements(region).find(|&node| named(node, WS, "rendering")) {
+        edits.push((rendering.range(), String::new()));
+    }
+    patch(xml, edits)
+}
+
 pub fn set_formula_calculation_disabled(xml: &str, id: &str, disabled: bool) -> Calc<String> {
     let doc = document(xml)?;
     let region = unique_region(&doc, id)?;

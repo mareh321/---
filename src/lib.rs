@@ -9,6 +9,7 @@ pub mod math_editor;
 pub mod mcp;
 #[cfg(feature = "mcp")]
 pub mod mcp_json;
+mod native_table;
 mod parse;
 pub mod plot;
 #[cfg(feature = "mcp")]

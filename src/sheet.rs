@@ -1360,6 +1360,8 @@ impl Sheet {
                 } else {
                     output_names.join(", ")
                 };
+                let table = crate::native_table::is_input(component);
+                let has_output = output_names.len() == 1;
                 for name in output_names {
                     let _previous = names.insert(name.clone(), NameRef::Value(index));
                     #[cfg(feature = "mcp")]
@@ -1370,10 +1372,35 @@ impl Sheet {
                         }
                     }
                 }
-                region.formula = Some(Err(format!(
-                    "регион #{} содержит внешний компонент. Его выходные значения недоступны",
-                    region.source_id,
-                )));
+                region.formula = Some(if table {
+                    region.disabled = component.attribute("disable-calc") == Some("true");
+                    if region.disabled {
+                        Err(DISABLED_CALCULATION.into())
+                    } else if !has_output {
+                        Err("задайте имя выхода входной таблицы Mathcad".into())
+                    } else {
+                        crate::native_table::parse_values(component).and_then(
+                            |(rows, cols, values)| {
+                                let values = values
+                                    .into_iter()
+                                    .map(Value::scalar)
+                                    .map(|value| value.map(Expr::Literal))
+                                    .collect::<Calc<Vec<_>>>()?;
+                                Ok(Expr::Matrix(rows, cols, values))
+                            },
+                        )
+                    }
+                } else {
+                    Err(format!(
+                        "регион #{} содержит внешний компонент. Его выходные значения недоступны",
+                        region.source_id,
+                    ))
+                });
+                #[cfg(feature = "mcp")]
+                {
+                    region.visual.native_input_table =
+                        table && region.formula.as_ref().is_some_and(Result::is_ok);
+                }
             }
             Some("math") => {
                 let math = content.ok_or("нет формулы")?;
