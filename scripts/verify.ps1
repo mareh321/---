@@ -1,33 +1,30 @@
-param(
+﻿param(
     [string] $Cli = (Join-Path $PSScriptRoot '../target/release/list-rs.exe')
 )
 
 $ErrorActionPreference = 'Stop'
 $executable = (Resolve-Path -LiteralPath $Cli).Path
 $fixtures = Join-Path $PSScriptRoot '../fixtures'
-$names = @(
-    'Complex_numbers_variant_24.xmcd'
-    'Complex_numbers_variant_24_calculations.xmcd'
-    'Complex_numbers_variant_24_arctg_arcctg.xmcd',
-    'mathcad15-calculus.xmcd',
-    'mathcad15-atan2-statistics.xmcd',
-    'mathcad15-log-round-mean.xmcd',
-    'mathcad15-fft.xmcd',
-    'mathcad15-regress.xmcd',
-    'mathcad15-given-find.xmcd',
-    'mathcad15-tolerances.xmcd',
-    'mathcad15-minerr.xmcd',
-    'mathcad15-mod-root.xmcd',
-    'mathcad15-result-notation.xmcd',
-    'mathcad15-extended-result-format.xmcd',
-    'mathcad15-file-reads/worksheet.xmcd',
-    'mathcad15-structured-prn/worksheet.xmcd',
-    'mathcad15-output-table.xmcd'
-)
-
-foreach ($name in $names) {
-    & $executable (Join-Path $fixtures $name) --check
-    if ($LASTEXITCODE -ne 0) {
-        throw "Ошибка сверки в $name (код $LASTEXITCODE)."
+$manifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'snapshot-regions.psd1')
+$total = 0
+foreach ($name in ($manifest.Keys | Sort-Object)) {
+    $file = Join-Path $fixtures $name
+    $doc = [System.Xml.XmlDocument]::new()
+    $doc.Load($file)
+    $ns = [System.Xml.XmlNamespaceManager]::new($doc.NameTable)
+    $ns.AddNamespace('math', 'http://schemas.mathsoft.com/math30')
+    $ids = foreach ($result in $doc.SelectNodes('//math:result', $ns)) {
+        [int]$result.SelectSingleNode('ancestor::*[@region-id][1]').GetAttribute('region-id')
     }
+    $expected = $manifest[$name] -split ' '
+    if (($ids | Sort-Object) -join ' ' -ne $manifest[$name]) {
+        throw "Snapshot region IDs differ in $name. Expected $expected, found $ids."
+    }
+    $output = @(& $executable $file --check)
+    $output
+    if ($LASTEXITCODE -ne 0 -or $output[-1] -notmatch 'Совпало: (\d+)\.' -or [int]$Matches[1] -ne $expected.Count) {
+        throw "Snapshot verification failed in $name (expected $($expected.Count) matches)."
+    }
+    $total += $expected.Count
 }
+Write-Output "Verified $total snapshots in $($manifest.Count) worksheets."

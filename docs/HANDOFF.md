@@ -169,3 +169,18 @@ cargo +stable-x86_64-pc-windows-msvc build --release --locked --features desktop
 и по 144 исходным пунктам. После проверок опубликуй коммит в main
 и сверь удалённый HEAD.
 ```
+
+
+## Проверка готового ZIP перед публикацией
+
+В PowerShell из корня репозитория запустить команду на окончательном архиве из того же выпуска. Для запуска нужны Python 3 и PowerShell. Команда распакует ZIP во временную папку, сверит регионы XMCD и результаты расчёта, проверит MCP и выведет SHA-256 архива. В отчёте сохранить хеш и коммит проверок.
+
+```powershell
+./scripts/check-release.ps1 -Archive ./releases/list-rs-0.6.56-windows-x64.zip
+```
+
+При осознанном изменении контрольного листа сверить набор регионов с Mathcad 15 и обновить соответствующую строку в `scripts/snapshot-regions.psd1`. При изменении решателей дополнительно выполнить проверку на исходных QuickSheets. Для неё нужны распакованный архив и каталог примеров Mathcad 15. Если примеры недоступны, отметить пропуск этой проверки в отчёте.
+
+```powershell
+python scripts/check_ode.py C:/list/bin --quicksheets "C:/Program Files (x86)/Mathcad/Mathcad 15/Resource Center/EN/qsheet"
+```

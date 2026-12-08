@@ -1,0 +1,190 @@
+
+import json
+import math
+import subprocess
+import argparse
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description="Check ODE examples from Mathcad 15 QuickSheets.")
+parser.add_argument("bin_directory", type=Path)
+parser.add_argument("--quicksheets", type=Path, required=True)
+args = parser.parse_args()
+bin_dir = args.bin_directory.resolve(strict=True)
+base = args.quicksheets.resolve(strict=True)
+source = base / "Calculus_DEs/odeqs3.xmcd"
+
+def reference_lorenz(samples):
+    # Independent fixed-grid reference for the first second of the
+    # installed worksheet's three-component system.
+    def rhs(state):
+        x, y, z = state
+        return (8*(y-x), 30*x+y-x*z, x*y-8*z/3)
+
+    def advance(state, change, step):
+        return tuple(v + step*d for v, d in zip(state, change))
+
+    h = 0.0001
+    state = (-1., 0., 1.)
+    wanted = {sample*100: sample for sample in samples}
+    checks = {}
+    for step in range(1, max(wanted) + 1):
+        a = rhs(state)
+        b = rhs(advance(state, a, h/2))
+        c = rhs(advance(state, b, h/2))
+        d = rhs(advance(state, c, h))
+        slope = tuple((q + 2*r + 2*s + u)/6 for q,r,s,u in zip(a,b,c,d))
+        state = advance(state, slope, h)
+        if step in wanted:
+            checks[wanted[step]] = state
+    return checks
+with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
+    with subprocess.Popen([bin_dir / "list-mcp.exe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="utf-8", cwd=work) as server:
+        req_id = 0
+
+        def send(method, params=None, notify=False):
+            global req_id
+            req_id += 1
+            data = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+            if not notify:
+                data["id"] = req_id
+            server.stdin.write(json.dumps(data) + "\n")
+            server.stdin.flush()
+            if not notify:
+                reply = json.loads(server.stdout.readline())
+                assert reply.get("id") == req_id and "error" not in reply, reply
+                return reply["result"]
+
+        def tool(name, **args):
+            payload = send("tools/call", {"name": name, "arguments": args})
+            assert not payload.get("isError"), payload
+            return json.loads(payload["content"][0]["text"])
+
+        send("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "calculus-check", "version": "1"}})
+        send("notifications/initialized", notify=True)
+        def table(region_id):
+            data = tool("export_csv", region_id=region_id, format="prn")["csv"]
+            return [tuple(map(float, line.split())) for line in data.splitlines()]
+
+        import hashlib
+        original = hashlib.sha256(source.read_bytes()).digest()
+        status = tool("open_sheet", path=str(source))
+        solution = table("455")
+        rkadapt = table("406")
+        time_column = table("408")
+        assert len(solution) == len(rkadapt) == len(time_column) == 1001
+        assert all(len(row) == 4 for row in solution) and solution[0] == (0., -1., 0., 1.)
+        assert all(row[0] == time[0] and math.isclose(row[0], index/100, abs_tol=1e-14)
+                   for index, (row, time) in enumerate(zip(solution, time_column)))
+        references = reference_lorenz([10, 50, 100])
+        error = max(abs(a-b) for index, ref in references.items() for a,b in zip(solution[index][1:],ref))
+        assert error < 2e-5, error
+        assert max(abs(a-b) for row1,row2 in zip(solution,rkadapt) for a,b in zip(row1,row2)) < 1e-7
+
+        def function_value(name, t):
+            result = tool("eval_expr", expression=f"{name}({t}) =", use_current_sheet=True)
+            return float(result["value"])
+
+        tool("set_precision", precision=15)
+        expected_start = [-1., 0., 1.]
+        for name,value in zip(("f","g","h1"), expected_start):
+            assert function_value(name, 0) == value
+        for offset,name in enumerate(("f","g","h1"),1):
+            interpolated = (solution[10][offset] + solution[11][offset])/2
+            actual = function_value(name, 0.105)
+            assert math.isclose(actual, interpolated, abs_tol=1e-9, rel_tol=1e-9), (name,actual,interpolated)
+        tool("export_xmcd", path="native-solution-copy.xmcd")
+        tool("open_sheet", path="native-solution-copy.xmcd")
+        assert table("455") == solution
+        assert function_value("h1", 0) == 1
+        assert hashlib.sha256(source.read_bytes()).digest() == original
+        print(f"Full native Mathcad 15 worksheet: solution 1001x4, all three functions, interpolation and XMCD round trip passed. Independent reference max error {error:.3g}.")
+        ws = "{http://schemas.mathsoft.com/worksheet30}"
+        ml = "{http://schemas.mathsoft.com/math30}"
+        ET.register_namespace("", ws[1:-1])
+        ET.register_namespace("ml", ml[1:-1])
+        source = base / "Applications/dampharm.xmcd"
+        original = hashlib.sha256(source.read_bytes()).digest()
+        native = ET.parse(source)
+        assert any(node.get("method") == "radau" for node in native.iter(ml + "Odesolve"))
+        tool("open_sheet", path=str(source))
+        tool("set_precision", precision=15)
+        for t in (0., 0.125, 1., 1.5, 3.25, 6.):
+            expected = (1 + t) * math.exp(-t)
+            actual = function_value("disp", t)
+            assert math.isclose(actual, expected, abs_tol=4e-6, rel_tol=4e-6), (t, actual, expected)
+        tool("export_xmcd", path="damped-copy.xmcd")
+        tool("open_sheet", path="damped-copy.xmcd")
+        assert abs(function_value("disp", 1.5) - 2.5 * math.exp(-1.5)) < 1e-8
+        assert hashlib.sha256(source.read_bytes()).digest() == original
+        print("Original Mathcad 15 damped oscillator: native Radau, six analytic points and XMCD round trip passed.")
+
+        def region(index, math_xml):
+            return f'<region region-id="{index}" top="{index * 24}"><math>{math_xml}</math></region>'
+
+        def equation(primes, point, value):
+            derivative = "y" + "'" * primes
+            return f"<m:apply><m:equal/><m:apply><m:id>{derivative}</m:id>{point}</m:apply><m:real>{value}</m:real></m:apply>"
+
+        parts = [region(1, "<m:id>Given</m:id>"),
+                 region(2, equation(5, "<m:id>t</m:id>", 0))]
+        for order, value in enumerate((1, 2, 0, 0, 24)):
+            parts.append(region(3 + order, equation(order, "<m:real>0</m:real>", value)))
+        parts.append(region(8, '<m:define><m:id>polynomial</m:id><m:apply><m:Odesolve method="fixed"/><m:id>t</m:id><m:real>1</m:real><m:real>20</m:real></m:apply></m:define>'))
+        xml = '<worksheet xmlns="' + ws[1:-1] + '" xmlns:m="' + ml[1:-1] + '"><regions>' + ''.join(parts) + '</regions></worksheet>'
+        (Path(work) / "fifth-order.xmcd").write_text(xml, encoding="utf-8")
+        tool("open_sheet", path="fifth-order.xmcd")
+        assert math.isclose(function_value("polynomial", 1), 4., abs_tol=1e-9)
+        assert math.isclose(function_value("polynomial", 0.5), 2.0625, abs_tol=1e-9)
+        print("Fifth-order equation verified against the analytic polynomial.")
+        source = base / "Calculus_DEs/coupling_matrix.xmcd"
+        original = hashlib.sha256(source.read_bytes()).digest()
+        tool("open_sheet", path=str(source))
+        solution = table("646")
+        assert len(solution) == 1001 and solution[0] == (0., 1., 0., 0.), solution[:1]
+        assert solution[-1][0] == 40000.
+        assert all(abs(sum(row[1:]) - 1.) < 3e-8 for row in solution)
+        # Integrate the reduced Robertson system independently up to t=40
+        # on a much finer fixed grid. y2 is determined by conservation.
+        y0, y1 = 1., 0.
+        h = 0.0002
+        def kinetics(a, b):
+            transfer = 10000*b*(1-a-b) - 0.04*a
+            return transfer, -transfer - 3e7*b*b
+        for _ in range(200000):
+            a, b = kinetics(y0, y1)
+            c, d = kinetics(y0 + a*h/2, y1 + b*h/2)
+            e, f = kinetics(y0 + c*h/2, y1 + d*h/2)
+            g, j = kinetics(y0 + e*h, y1 + f*h)
+            y0 += h*(a + 2*c + 2*e + g)/6
+            y1 += h*(b + 2*d + 2*f + j)/6
+        reference = (y0, y1, 1-y0-y1)
+        assert all(abs(a - b) < 5e-5 for a,b in zip(solution[1][1:],reference)), (solution[1], reference)
+        tool("export_xmcd", path="coupling-copy.xmcd")
+        tool("open_sheet", path="coupling-copy.xmcd")
+        assert table("646") == solution
+        assert hashlib.sha256(source.read_bytes()).digest() == original
+        print("Original coupling_matrix.xmcd: 1001 rows, mass balance, reference at t=40 and XMCD round trip passed.")
+        native_xml = '<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"\n              xmlns:m="http://schemas.mathsoft.com/math30"><regions>\n            <region region-id="1" top="1"><math><m:id>Given</m:id></math></region>\n            <region region-id="2" top="2"><math><m:apply><m:equal/>\n              <m:apply><m:id>x\'</m:id><m:id>t</m:id></m:apply>\n              <m:apply><m:neg/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply>\n            </m:apply></math></region>\n            <region region-id="3" top="3"><math><m:apply><m:equal/>\n              <m:apply><m:id>z</m:id><m:id>t</m:id></m:apply>\n              <m:apply><m:pow/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply><m:real>2</m:real></m:apply>\n            </m:apply></math></region>\n            <region region-id="4" top="4"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:real>0</m:real></m:apply><m:real>1</m:real></m:apply></math></region>\n            <region region-id="5" top="5"><math><m:apply><m:equal/><m:apply><m:id>z</m:id><m:real>0</m:real></m:apply><m:real>1</m:real></m:apply></math></region>\n            <region region-id="6" top="6"><math><m:define>\n              <m:matrix rows="2" cols="1"><m:id>g</m:id><m:id>f</m:id></m:matrix>\n              <m:apply><m:Odesolve method="fixed"/><m:sequence>\n                <m:matrix rows="2" cols="1"><m:id>z</m:id><m:id>x</m:id></m:matrix>\n                <m:id>t</m:id><m:real>1</m:real><m:real>100</m:real>\n              </m:sequence></m:apply>\n            </m:define></math></region>\n            <region region-id="7" top="7"><math><m:eval><m:apply><m:id>f</m:id><m:real>1</m:real></m:apply></m:eval></math></region>\n            <region region-id="8" top="8"><math><m:eval><m:apply><m:id>g</m:id><m:real>1</m:real></m:apply></m:eval></math></region>\n            <region region-id="9" top="9"><math><m:eval><m:real>42</m:real></m:eval></math></region>\n          </regions></worksheet>'
+        (Path(work) / "native-index-one.xmcd").write_text(native_xml, encoding="utf-8")
+        tool("open_sheet", path="native-index-one.xmcd")
+        result = table("6")
+        assert len(result) == 101 and result[0] == (0., 1., 1.)
+        assert max(abs(z - x*x) for _,z,x in result) < 1e-8
+        assert abs(result[-1][2]-math.exp(-1)) < 1e-8
+        tool("export_xmcd", path="native-index-one-copy.xmcd")
+        tool("open_sheet", path="native-index-one-copy.xmcd")
+        assert table("6") == result
+        print("Native Given/Odesolve index-one worksheet: automatic Radau, both states, and XMCD round trip passed.")
+
+        source = base / "Calculus_DEs/pendulum.xmcd"
+        original = hashlib.sha256(source.read_bytes()).digest()
+        tool("open_sheet", path=str(source))
+        region = tool("get_region", region_id="1499")
+        assert "системы индекса 1" in str(region), region
+        assert hashlib.sha256(source.read_bytes()).digest() == original
+        print("Unmodified Mathcad 15 pendulum: region 1499 correctly reports the index-one limitation.")
+        server.stdin.close()
+        assert server.wait(timeout=10) == 0

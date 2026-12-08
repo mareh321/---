@@ -62,8 +62,29 @@ def check(binary, directory, include_pdf):
             send({"method": "notifications/initialized"})
             assert request("ping") == {}
             tools = {entry["name"] for entry in request("tools/list")["tools"]}
-            assert len(tools) == 20
-            assert {"edit_native_table", "recalculate_with_file_writes"} <= tools
+            required = {
+                "new_sheet",
+                "open_sheet",
+                "list_regions",
+                "get_region",
+                "set_input",
+                "reset_input",
+                "insert_region",
+                "edit_formula",
+                "edit_native_table",
+                "move_region",
+                "delete_region",
+                "set_display_unit",
+                "set_precision",
+                "eval_expr",
+                "verify_snapshots",
+                "recalculate_with_file_writes",
+                "import_csv",
+                "export_csv",
+                "export_xmcd",
+                "export_report",
+            }
+            assert required <= tools, f"Missing MCP tools: {sorted(required - tools)}"
             assert len(request("resources/list")["resources"]) == 3
 
             tool("new_sheet", demo=True)
@@ -199,6 +220,6 @@ if __name__ == "__main__":
     executable = args.executable.resolve(strict=True)
     with TemporaryDirectory(prefix="list-mcp-check-") as scratch:
         check(executable, Path(scratch), args.pdf)
-    print("MCP stdio: 20 tools, 3 resources, calculations and file round trip passed.")
+    print("MCP stdio: required tools, 3 resources, calculations and file round trip passed.")
     if args.pdf:
         print("MCP PDF export passed.")
