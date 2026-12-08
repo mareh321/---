@@ -5112,6 +5112,8 @@ impl Workbench {
             editor.math = MathEditor::from_source(&editor.draft);
             editor.synced_draft = editor.draft.clone();
         }
+        let menu_id = egui::Id::new(("dialog_formula_context", self.generation));
+        let menu_was_open = egui::Popup::is_id_open(ctx, menu_id);
         let result = egui::Modal::new(egui::Id::new("formula_editor")).show(ctx, |ui| {
             ui.set_width(520.);
             ui.horizontal(|ui| {
@@ -5157,9 +5159,11 @@ impl Workbench {
                     index_color: INDEX_INK,
                     placeholder_bg: PALE,
                 };
+                let menu_available = !self.tool_search.is_blocking_sheet(ctx);
                 if editor.focus {
                     editor.focus = false;
-                } else if !self.tool_search.is_blocking_sheet(ctx)
+                } else if menu_available
+                    && !egui::Popup::is_id_open(ctx, menu_id)
                     && math_view::handle_keyboard(ctx, &mut editor.math)
                 {
                     editor.draft = editor.math.to_source();
@@ -5181,14 +5185,20 @@ impl Workbench {
                     box_rect.left() + 10.0,
                     box_rect.center().y - metrics.height() * 0.5,
                 );
-                math_view::paint_editor(
+                let caret = math_view::paint_editor(
                     &ui.painter().with_clip_rect(box_rect.shrink(3.0)),
                     origin,
                     &mut editor.math,
                     style,
-                    Some(&response),
-                    true,
+                    menu_available.then_some(&response),
+                    menu_available,
                 );
+                if menu_available
+                    && math_view::editor_context_menu(&response, &mut editor.math, menu_id, caret)
+                {
+                    editor.draft = editor.math.to_source();
+                    editor.synced_draft = editor.draft.clone();
+                }
                 ui.add_space(4.);
                 ui.label(
                     RichText::new(format!("Запись: {}", editor.draft))
@@ -5235,7 +5245,10 @@ impl Workbench {
             self.editor = Some(editor);
             return;
         }
-        let apply = result.inner.0 || ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter));
+        let apply = result.inner.0
+            || (!menu_was_open
+                && !egui::Popup::is_id_open(ctx, menu_id)
+                && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter)));
         if apply {
             let before = self.document.snapshot();
             match self.document.apply_formula(editor.index, &editor.draft) {
@@ -9615,7 +9628,9 @@ impl Workbench {
 
         let search_blocks =
             self.formula_catalog.is_some() || self.tool_search.is_blocking_sheet(ui.ctx());
-        let formula_shortcuts = !search_blocks && !matrix_popup_open;
+        let menu_id = egui::Id::new(("inline_formula_context", self.generation));
+        let menu_available = !search_blocks && !matrix_popup_open;
+        let formula_shortcuts = menu_available && !egui::Popup::is_id_open(ui.ctx(), menu_id);
         let (field, enter) = if *text_mode {
             self.last_inline_caret = None;
             let field = Rect::from_min_size(point, size.expect("formula size"));
@@ -9696,6 +9711,11 @@ impl Workbench {
                 (!search_blocks).then_some(&response),
                 !search_blocks,
             );
+            if menu_available && math_view::editor_context_menu(&response, math, menu_id, caret) {
+                *text = math.to_source();
+                insert.error = None;
+                ui.ctx().request_repaint();
+            }
             let position = (math.cursor.clone(), field.size());
             if !search_blocks
                 && (insert.focus || self.last_inline_caret.as_ref() != Some(&position))
@@ -9710,7 +9730,7 @@ impl Workbench {
                 ui.scroll_to_rect(target, None);
             }
             self.last_inline_caret = Some(position);
-            let enter = formula_shortcuts && ui.input(|input| {
+            let enter = formula_shortcuts && !egui::Popup::is_id_open(ui.ctx(), menu_id) && ui.input(|input| {
                 input.events.iter().any(|event| {
                     matches!(event, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift)
                 })
@@ -14487,6 +14507,149 @@ mod tests {
         );
         assert!(!app.tool_search.open);
         assert!(app.document.sheet.regions.is_empty());
+    }
+
+    #[test]
+    fn formula_context_menu_edits_the_draft_in_both_editors() {
+        for inline in [true, false] {
+            let ctx = egui::Context::default();
+            let mut app = Workbench::new(&ctx, None).unwrap();
+            let index = app
+                .document
+                .insert(Pos2::new(25., 35.), editing::NewRegion::Formula("2 + 3 ="))
+                .unwrap();
+            let source = app.document.xml.clone();
+            let menu_id = if inline {
+                app.start_formula_inline(index);
+                egui::Id::new(("inline_formula_context", app.generation))
+            } else {
+                app.start_formula(index);
+                egui::Id::new(("dialog_formula_context", app.generation))
+            };
+            let frame = |app: &mut Workbench, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.update(ctx, &[], false, |_| {}),
+                )
+            };
+            let math = |app: &mut Workbench| {
+                let math = if inline {
+                    let DraftRegion::Formula { math, .. } =
+                        &mut app.insertion.as_mut().unwrap().draft
+                    else {
+                        unreachable!()
+                    };
+                    math
+                } else {
+                    &mut app.editor.as_mut().unwrap().math
+                };
+                math.selected_items().map(|slot| slot.to_source())
+            };
+            let key = |key, modifiers, pressed| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            let open = |app: &mut Workbench| {
+                frame(app, vec![key(Key::F10, egui::Modifiers::SHIFT, true)]);
+                assert!(egui::Popup::is_id_open(&ctx, menu_id));
+                frame(app, vec![key(Key::F10, egui::Modifiers::SHIFT, false)])
+            };
+            let click = |app: &mut Workbench, output: &egui::FullOutput, caption| {
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == caption => {
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+                frame(app, vec![button(false)])
+            };
+
+            frame(&mut app, Vec::new());
+            frame(&mut app, vec![key(Key::A, egui::Modifiers::CTRL, true)]);
+            let selected = math(&mut app).unwrap();
+            frame(&mut app, vec![key(Key::A, egui::Modifiers::CTRL, false)]);
+            let output = if inline {
+                let field = ctx
+                    .read_response(egui::Id::new(("inline_math", app.generation)))
+                    .unwrap();
+                let pos = field.rect.center();
+                for pressed in [true, false] {
+                    frame(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Secondary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+                assert!(egui::Popup::is_id_open(&ctx, menu_id));
+                assert_eq!(math(&mut app).as_deref(), Some(selected.as_str()));
+                frame(&mut app, Vec::new())
+            } else {
+                open(&mut app)
+            };
+            let cut = click(&mut app, &output, "Вырезать");
+            assert!(cut
+                .platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(selected.clone())));
+            assert!(math(&mut app).is_none());
+            assert_eq!(app.document.xml, source);
+
+            let output = open(&mut app);
+            let paste = click(&mut app, &output, "Вставить");
+            assert!(paste.viewport_output.values().any(|output| {
+                output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::RequestPaste))
+            }));
+            frame(&mut app, vec![egui::Event::Paste(selected.clone())]);
+            let output = open(&mut app);
+            click(&mut app, &output, "Отменить");
+            let output = open(&mut app);
+            click(&mut app, &output, "Повторить");
+            open(&mut app);
+            frame(
+                &mut app,
+                vec![key(Key::Escape, egui::Modifiers::NONE, true)],
+            );
+            assert!(!egui::Popup::is_id_open(&ctx, menu_id));
+            assert_eq!(app.document.xml, source);
+            let text = if inline {
+                let DraftRegion::Formula { text, .. } = &app.insertion.as_ref().unwrap().draft
+                else {
+                    unreachable!()
+                };
+                text
+            } else {
+                &app.editor.as_ref().unwrap().draft
+            };
+            assert_eq!(text, &selected);
+        }
     }
 
     #[test]

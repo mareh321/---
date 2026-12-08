@@ -407,7 +407,11 @@ pub fn paint_editor(
             || response.drag_stopped_by(PointerButton::Primary);
         if let Some(target) = response
             .interact_pointer_pos()
-            .filter(|_| dragging || response.clicked())
+            .filter(|_| {
+                dragging
+                    || response.clicked()
+                    || (response.secondary_clicked() && !editor.has_selection())
+            })
             .and_then(|pos| hit_cursor(&hits, pos, dragging))
         {
             if dragging || shift {
@@ -1071,24 +1075,99 @@ fn draw_caret(painter: &Painter, x: f32, baseline: f32, font_size: f32, color: C
     );
 }
 
+fn copy_selection(ctx: &egui::Context, editor: &mut MathEditor, cut: bool) -> bool {
+    let Some(slot) = editor.selected_items() else {
+        return false;
+    };
+    let source = slot.to_source();
+    ctx.copy_text(source.clone());
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("formula_clipboard"), (source, slot)));
+    cut && editor.edit(|editor| {
+        editor.delete_selection();
+    })
+}
+
+pub fn editor_context_menu(
+    response: &Response,
+    editor: &mut MathEditor,
+    id: egui::Id,
+    caret: Option<Rect>,
+) -> bool {
+    let ctx = &response.ctx;
+    let keyboard = ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::F10));
+    let anchor = if keyboard {
+        Some(caret.unwrap_or(response.rect).left_bottom())
+    } else if response.secondary_clicked() {
+        response.interact_pointer_pos()
+    } else {
+        None
+    };
+    if let Some(anchor) = anchor {
+        ctx.data_mut(|data| data.insert_temp(id, anchor));
+        egui::Popup::open_id(ctx, id);
+    }
+    let Some(anchor) = ctx.data(|data| data.get_temp::<Pos2>(id)) else {
+        return false;
+    };
+    egui::Popup::new(id, ctx.clone(), anchor, response.layer_id)
+        .open_memory(None)
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .show(|ui| {
+            let selected = editor.has_selection();
+            if ui
+                .add_enabled(selected, egui::Button::new("Вырезать"))
+                .clicked()
+            {
+                ui.close();
+                return copy_selection(ctx, editor, true);
+            }
+            if ui
+                .add_enabled(selected, egui::Button::new("Копировать"))
+                .clicked()
+            {
+                copy_selection(ctx, editor, false);
+                ui.close();
+            }
+            if ui.button("Вставить").clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ui.close();
+            }
+            if ui
+                .add_enabled(!editor.is_empty(), egui::Button::new("Выделить всё"))
+                .clicked()
+            {
+                editor.select_slot(Vec::new());
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(editor.can_undo(), egui::Button::new("Отменить"))
+                .clicked()
+            {
+                ui.close();
+                return editor.undo();
+            }
+            if ui
+                .add_enabled(editor.can_redo(), egui::Button::new("Повторить"))
+                .clicked()
+            {
+                ui.close();
+                return editor.redo();
+            }
+            false
+        })
+        .is_some_and(|result| result.inner)
+}
+
 pub fn handle_keyboard(ctx: &egui::Context, editor: &mut MathEditor) -> bool {
     let events = ctx.input(|i| i.events.clone());
     let clipboard = egui::Id::new("formula_clipboard");
     let mut changed = false;
     for event in events {
         match event {
-            Event::Copy | Event::Cut => {
-                if let Some(slot) = editor.selected_items() {
-                    let source = slot.to_source();
-                    ctx.copy_text(source.clone());
-                    ctx.data_mut(|data| data.insert_temp(clipboard, (source, slot)));
-                    if event == Event::Cut {
-                        changed |= editor.edit(|editor| {
-                            editor.delete_selection();
-                        });
-                    }
-                }
-            }
+            Event::Copy | Event::Cut => changed |= copy_selection(ctx, editor, event == Event::Cut),
             Event::Text(text) if !text.is_empty() => {
                 changed |= editor.edit(|editor| editor.insert_text(&text));
             }
