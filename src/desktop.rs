@@ -9856,22 +9856,25 @@ impl Workbench {
         }
         let no_modal = no_modal && !self.has_modal();
         if no_modal {
-            if let Some(mode) = ctx.input(|i| {
-                if !i.modifiers.ctrl || i.modifiers.shift {
-                    return None;
-                }
-                if i.key_pressed(Key::F) {
-                    Some(SheetSearchMode::Find)
-                } else if i.key_pressed(Key::H) {
-                    Some(SheetSearchMode::Replace(String::new()))
-                } else if i.key_pressed(Key::G) {
-                    Some(SheetSearchMode::Page(
-                        self.document.page_settings.first_page,
-                    ))
-                } else {
-                    None
-                }
-            }) {
+            let search_mode = ctx.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.ctrl && !modifiers.shift => match key {
+                        Key::F => Some(SheetSearchMode::Find),
+                        Key::H => Some(SheetSearchMode::Replace(String::new())),
+                        Key::G => Some(SheetSearchMode::Page(
+                            self.document.page_settings.first_page,
+                        )),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+            });
+            if let Some(mode) = search_mode {
                 self.open_sheet_search(mode);
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K)) {
@@ -11878,6 +11881,37 @@ mod tests {
         assert_eq!(app.undo_stack.len(), 1);
         app.undo();
         assert_eq!(app.document.xml, original);
+    }
+
+    #[test]
+    fn region_search_shortcuts_use_the_modifiers_on_the_key_press() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        for key in [Key::F, Key::H, Key::G] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: [true, false]
+                        .into_iter()
+                        .map(|pressed| egui::Event::Key {
+                            key,
+                            physical_key: Some(key),
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::CTRL,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            );
+            let mode = app.region_search.take().map(|search| search.mode);
+            assert!(matches!(
+                (key, mode),
+                (Key::F, Some(SheetSearchMode::Find))
+                    | (Key::H, Some(SheetSearchMode::Replace(_)))
+                    | (Key::G, Some(SheetSearchMode::Page(1)))
+            ));
+        }
     }
 
     #[test]
