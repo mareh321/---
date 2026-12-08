@@ -8018,8 +8018,15 @@ impl Workbench {
                 return;
             }
         };
+        let editable = index.is_some_and(|index| {
+            if self.is_selected_index(index) {
+                self.selection_is_editable()
+            } else {
+                self.document.require_region_edit(index).is_ok()
+            }
+        });
         if ui
-            .add_enabled(index.is_some(), egui::Button::new("Вырезать"))
+            .add_enabled(editable, egui::Button::new("Вырезать"))
             .clicked()
         {
             ui.close();
@@ -8207,11 +8214,14 @@ impl Workbench {
             }
         }
         if ui
-            .button(if group {
-                "Удалить регионы"
-            } else {
-                "Удалить регион"
-            })
+            .add_enabled(
+                editable,
+                egui::Button::new(if group {
+                    "Удалить регионы"
+                } else {
+                    "Удалить регион"
+                }),
+            )
             .clicked()
         {
             ui.close();
@@ -11929,6 +11939,89 @@ mod tests {
         app.undo();
         assert!(app.document.areas[0].collapsed);
         assert_eq!(app.document.xml, before);
+    }
+
+    #[test]
+    fn sheet_context_menu_disables_destructive_commands_for_protected_selection() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let first = app
+            .document
+            .insert(Pos2::new(25., 35.), editing::NewRegion::Text("Первый"))
+            .unwrap();
+        let second = app
+            .document
+            .insert(Pos2::new(25., 95.), editing::NewRegion::Text("Второй"))
+            .unwrap();
+        let id = app.document.sheet.regions[second].source_id.clone();
+        app.apply_region_properties(&RegionPropertiesDialog {
+            ids: vec![id],
+            draft: RegionProperties {
+                protected: true,
+                ..RegionProperties::default()
+            },
+            common: CommonRegionProperties::default(),
+            error: None,
+        })
+        .unwrap();
+        app.select(first);
+        app.toggle_select(second);
+        let menu = SheetMenu {
+            anchor: Pos2::ZERO,
+            at: Pos2::ZERO,
+            target: SheetMenuTarget::Region(app.document.sheet.regions[first].source_id.clone()),
+        };
+        let frame = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.sheet_menu_items(ui, &menu));
+                },
+            )
+        };
+        let click = |app: &mut Workbench, caption| {
+            let frame_output = frame(app, Vec::new());
+            let pos = frame_output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == caption => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(app, vec![button(false)])
+        };
+
+        let before = app.document.xml.clone();
+        let undo_count = app.undo_stack.len();
+        click(&mut app, "Вырезать");
+        click(&mut app, "Удалить регионы");
+        assert!(app.error.is_none());
+        assert_eq!(app.document.xml, before);
+        assert_eq!(app.undo_stack.len(), undo_count);
+        assert_eq!(app.selected_ids.len(), 2);
+
+        let copy = click(&mut app, "Копировать");
+        assert!(copy.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text.contains("Первый") && text.contains("Второй"))
+        }));
+
+        app.select(first);
+        click(&mut app, "Удалить регион");
+        assert_eq!(app.document.sheet.regions.len(), 1);
     }
 
     #[test]
