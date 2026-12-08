@@ -1411,7 +1411,14 @@ enum InsertCommand {
 struct SheetMenu {
     anchor: Pos2,
     at: Pos2,
-    region_id: Option<String>,
+    target: SheetMenuTarget,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SheetMenuTarget {
+    Blank,
+    Region(String),
+    Area(String),
 }
 
 enum DraftRegion {
@@ -1766,6 +1773,18 @@ struct AreaDialog {
     top: f32,
     height: f32,
     error: Option<String>,
+}
+
+impl AreaDialog {
+    fn for_area(area: &editing::AreaSpec) -> Self {
+        Self {
+            id: Some(area.id.clone()),
+            title: area.title.clone(),
+            top: area.top,
+            height: area.bottom - area.top,
+            error: None,
+        }
+    }
 }
 
 struct AnimationState {
@@ -7850,6 +7869,22 @@ impl Workbench {
         true
     }
 
+    fn area_bar(&self, page: Rect, zoom: f32, top: f32) -> Rect {
+        let y = page.top() + (top - self.document.origin.y + 20.) * zoom;
+        Rect::from_min_max(
+            Pos2::new(page.left() + 10., y),
+            Pos2::new(page.right() - 10., y + 20. * zoom),
+        )
+    }
+
+    fn toggle_area(&mut self, ctx: &egui::Context, id: &str) {
+        let before = self.document.snapshot();
+        if self.document.toggle_area(id).is_ok() {
+            self.record_undo(before);
+            ctx.request_repaint();
+        }
+    }
+
     fn sheet_menu_id(&self) -> egui::Id {
         egui::Id::new(("sheet_context_menu", self.generation))
     }
@@ -7892,15 +7927,26 @@ impl Workbench {
         let context_key = !self.tool_search.is_blocking_sheet(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F10));
         if let Some(anchor) = context_click {
-            let index = regions
+            let target = regions
                 .iter()
                 .rev()
                 .find(|(_, rect)| rect.contains(anchor))
-                .map(|(index, _)| *index);
+                .map(|(index, _)| {
+                    SheetMenuTarget::Region(self.document.sheet.regions[*index].source_id.clone())
+                })
+                .or_else(|| {
+                    self.document
+                        .areas
+                        .iter()
+                        .rev()
+                        .find(|area| self.area_bar(page, zoom, area.top).contains(anchor))
+                        .map(|area| SheetMenuTarget::Area(area.id.clone()))
+                })
+                .unwrap_or(SheetMenuTarget::Blank);
             let menu = SheetMenu {
                 anchor,
                 at: self.sheet_position(page, zoom, anchor),
-                region_id: index.map(|index| self.document.sheet.regions[index].source_id.clone()),
+                target,
             };
             ui.ctx().data_mut(|data| data.insert_temp(id, menu));
             egui::Popup::open_id(ui.ctx(), id);
@@ -7924,8 +7970,9 @@ impl Workbench {
             let menu = SheetMenu {
                 anchor,
                 at: self.position_for_insert(),
-                region_id: selected
-                    .map(|index| self.document.sheet.regions[index].source_id.clone()),
+                target: selected.map_or(SheetMenuTarget::Blank, |index| {
+                    SheetMenuTarget::Region(self.document.sheet.regions[index].source_id.clone())
+                }),
             };
             ui.ctx().data_mut(|data| data.insert_temp(id, menu));
             egui::Popup::open_id(ui.ctx(), id);
@@ -7946,10 +7993,27 @@ impl Workbench {
     }
 
     fn sheet_menu_items(&mut self, ui: &mut egui::Ui, menu: &SheetMenu) {
-        let index = menu
-            .region_id
-            .as_deref()
-            .and_then(|id| self.document.by_id(id).ok());
+        let index = match &menu.target {
+            SheetMenuTarget::Blank => None,
+            SheetMenuTarget::Region(id) => self.document.by_id(id).ok(),
+            SheetMenuTarget::Area(id) => {
+                if let Some(area) = self.document.areas.iter().find(|area| &area.id == id) {
+                    let toggle = if area.collapsed {
+                        "Развернуть область"
+                    } else {
+                        "Свернуть область"
+                    };
+                    if ui.button(toggle).clicked() {
+                        ui.close();
+                        self.toggle_area(ui.ctx(), id);
+                    } else if ui.button("Свойства области…").clicked() {
+                        ui.close();
+                        self.area_dialog = Some(AreaDialog::for_area(area));
+                    }
+                }
+                return;
+            }
+        };
         if ui
             .add_enabled(index.is_some(), egui::Button::new("Вырезать"))
             .clicked()
@@ -8395,12 +8459,8 @@ impl Workbench {
         let mut toggle_area_id: Option<String> = None;
         let mut delete_area_id: Option<String> = None;
         for area in &self.document.areas {
-            let y_top = page.min.y + ((area.top - self.document.origin.y) + 20.) * zoom;
+            let bar = self.area_bar(page, zoom, area.top);
             let y_bot = page.min.y + ((area.bottom - self.document.origin.y) + 26.) * zoom;
-            let bar = Rect::from_min_max(
-                Pos2::new(page.left() + 10., y_top),
-                Pos2::new(page.right() - 10., y_top + 20. * zoom),
-            );
             if !area.collapsed && y_bot > bar.bottom() {
                 let body_rect = Rect::from_min_max(
                     Pos2::new(bar.left(), bar.bottom()),
@@ -8453,13 +8513,7 @@ impl Workbench {
                 .on_hover_text("Свойства области…")
                 .clicked()
             {
-                self.area_dialog = Some(AreaDialog {
-                    id: Some(area.id.clone()),
-                    title: area.title.clone(),
-                    top: area.top,
-                    height: area.bottom - area.top,
-                    error: None,
-                });
+                self.area_dialog = Some(AreaDialog::for_area(area));
             }
             if ui
                 .put(del_rect, egui::Button::new("×").small())
@@ -9433,11 +9487,7 @@ impl Workbench {
             self.sheet_context_menu(ui, page, zoom, &screen_rects);
         }
         if let Some(id) = toggle_area_id {
-            let before = self.document.snapshot();
-            if self.document.toggle_area(&id).is_ok() {
-                self.record_undo(before);
-                ui.ctx().request_repaint();
-            }
+            self.toggle_area(ui.ctx(), &id);
         }
         if let Some(id) = delete_area_id {
             let before = self.document.snapshot();
@@ -11756,7 +11806,7 @@ mod tests {
         let id = app.sheet_menu_id();
         assert!(egui::Popup::is_id_open(&ctx, id));
         let menu = ctx.data(|data| data.get_temp::<SheetMenu>(id)).unwrap();
-        assert_eq!(menu.region_id.as_deref(), Some(selected[0].as_str()));
+        assert_eq!(menu.target, SheetMenuTarget::Region(selected[0].clone()));
         assert_eq!(app.selected_ids, selected);
         assert_eq!(app.document.xml, before);
         assert!(app.undo_stack.is_empty());
@@ -11775,7 +11825,7 @@ mod tests {
         assert!(!egui::Popup::is_id_open(&ctx, id));
         click(&mut app, Pos2::new(690., 370.));
         let menu = ctx.data(|data| data.get_temp::<SheetMenu>(id)).unwrap();
-        assert!(menu.region_id.is_none());
+        assert_eq!(menu.target, SheetMenuTarget::Blank);
         app.paste_clipboard_at(menu.at);
         assert_eq!(app.undo_stack.len(), 1);
         assert_eq!(app.selected_ids.len(), 2);
@@ -11784,6 +11834,95 @@ mod tests {
         assert!((pasted.left - menu.at.x).abs() <= 0.1);
         assert!((pasted.top - menu.at.y).abs() <= 0.1);
         app.undo();
+        assert_eq!(app.document.xml, before);
+    }
+
+    #[test]
+    fn sheet_context_menu_targets_the_area_header_and_toggles_with_undo() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-region-geometry.xmcd"),
+                "Проверка области".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let area = &app.document.areas[0];
+        let id = area.id.clone();
+        let pos = Pos2::new(120., (area.top - app.document.origin.y + 30.) * NORMAL_ZOOM);
+        let before = app.document.xml.clone();
+        let frame = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(880., 760.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.workspace(ctx),
+            )
+        };
+        let click = |app: &mut Workbench, pos, button| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+
+        frame(&mut app, Vec::new());
+        click(&mut app, pos, egui::PointerButton::Secondary);
+        let menu = ctx
+            .data(|data| data.get_temp::<SheetMenu>(app.sheet_menu_id()))
+            .unwrap();
+        assert_eq!(menu.target, SheetMenuTarget::Area(id));
+        assert_eq!(app.document.xml, before);
+        assert!(app.undo_stack.is_empty());
+
+        let caption_position = |popup: &egui::FullOutput, caption: &str| {
+            popup.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == caption => {
+                    Some(shape.shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        let popup = frame(&mut app, Vec::new());
+        assert!(caption_position(&popup, "Вставить пустую строку").is_none());
+        click(
+            &mut app,
+            caption_position(&popup, "Развернуть область").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(!app.document.areas[0].collapsed);
+        assert_eq!(app.undo_stack.len(), 1);
+        click(&mut app, pos, egui::PointerButton::Secondary);
+        let popup = frame(&mut app, Vec::new());
+        assert!(caption_position(&popup, "Свернуть область").is_some());
+        click(
+            &mut app,
+            caption_position(&popup, "Свойства области…").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        let dialog = app.area_dialog.take().unwrap();
+        assert_eq!(
+            dialog.id.as_deref(),
+            Some(app.document.areas[0].id.as_str())
+        );
+        assert_eq!(dialog.title, app.document.areas[0].title);
+        assert_eq!(app.undo_stack.len(), 1);
+        app.undo();
+        assert!(app.document.areas[0].collapsed);
         assert_eq!(app.document.xml, before);
     }
 
@@ -14588,7 +14727,9 @@ mod tests {
             let menu = SheetMenu {
                 anchor: Pos2::ZERO,
                 at: Pos2::ZERO,
-                region_id: Some(app.document.sheet.regions[index].source_id.clone()),
+                target: SheetMenuTarget::Region(
+                    app.document.sheet.regions[index].source_id.clone(),
+                ),
             };
             let tick = |app: &mut Workbench, events| {
                 ctx.run(
@@ -14789,7 +14930,7 @@ mod tests {
         let menu = SheetMenu {
             anchor: Pos2::ZERO,
             at: Pos2::ZERO,
-            region_id: Some(region_id.clone()),
+            target: SheetMenuTarget::Region(region_id.clone()),
         };
         let tick = |app: &mut Workbench, events| {
             ctx.run(
