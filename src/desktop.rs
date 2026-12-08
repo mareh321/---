@@ -296,6 +296,60 @@ fn paragraph_anchor(rect: Rect, alignment: TextAlignment) -> (f32, Align) {
     }
 }
 
+fn text_selection_menu(
+    field: &mut egui::text_edit::TextEditOutput,
+    selection: Option<egui::text::CCursorRange>,
+) {
+    let response = &field.response;
+    let ctx = &response.ctx;
+    let id = response.id.with("text_selection_menu");
+    let keyboard = response.has_focus()
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::F10));
+    let anchor = if keyboard {
+        Some(response.rect.left_bottom())
+    } else if response.secondary_clicked() {
+        response.interact_pointer_pos()
+    } else {
+        None
+    };
+    if let Some(anchor) = anchor {
+        ctx.data_mut(|data| data.insert_temp(id, anchor));
+        egui::Popup::open_id(ctx, id);
+    }
+    let Some(anchor) = ctx.data(|data| data.get_temp::<Pos2>(id)) else {
+        return;
+    };
+    if let Some(command) = egui::Popup::new(id, ctx.clone(), anchor, response.layer_id)
+        .open_memory(None)
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .show(|ui| {
+            let selected = selection.is_some_and(|range| !range.is_empty());
+            for (label, available, command) in [
+                ("Вырезать", selected, egui::ViewportCommand::RequestCut),
+                ("Копировать", selected, egui::ViewportCommand::RequestCopy),
+                ("Вставить", true, egui::ViewportCommand::RequestPaste),
+            ] {
+                if ui
+                    .add_enabled(available, egui::Button::new(label))
+                    .clicked()
+                {
+                    ui.close();
+                    return Some(command);
+                }
+            }
+            None
+        })
+        .and_then(|popup| popup.inner)
+    {
+        field.state.cursor.set_char_range(selection);
+        field.state.clone().store(ctx, response.id);
+        response.request_focus();
+        ctx.send_viewport_cmd(command);
+    }
+}
+
 fn fragment_format_controls(ui: &mut egui::Ui, format: &mut TextFormat) {
     egui::ComboBox::from_id_salt("fragment_font")
         .width(122.)
@@ -4338,10 +4392,22 @@ impl Workbench {
                         field.response.request_focus();
                         insert.focus = false;
                     }
+                    if field.response.contains_pointer()
+                        && ui.input(|input| {
+                            input.pointer.button_pressed(egui::PointerButton::Secondary)
+                        })
+                    {
+                        if let Some(selected) = selection.filter(|range| !range.is_empty()) {
+                            field.cursor_range = Some(selected);
+                            field.state.cursor.set_char_range(Some(selected));
+                            field.state.clone().store(ui.ctx(), field.response.id);
+                        }
+                    }
                     if field.response.has_focus() {
                         *selection = field.cursor_range;
                         *link_input = None;
                     }
+                    text_selection_menu(&mut field, *selection);
                     if let Some(rich) = rich.as_mut() {
                         rich.sync(body);
                         if ui
@@ -11946,6 +12012,55 @@ mod tests {
     }
 
     #[test]
+    fn sheet_context_menu_offers_actions_for_the_result_kind() {
+        let ctx = egui::Context::default();
+        for (xml, region_id, formula_action, table_export) in [
+            (
+                include_str!("../fixtures/editor-context-focus.xmcd"),
+                "3",
+                true,
+                false,
+            ),
+            (
+                include_str!("../fixtures/editor-context-focus.xmcd"),
+                "4",
+                false,
+                false,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-output-table.xmcd"),
+                "2",
+                true,
+                true,
+            ),
+        ] {
+            let mut app = Workbench::new(&ctx, None).unwrap();
+            app.replace(Worksheet::load(xml, "Проверка меню результата".into(), None).unwrap());
+            let menu = SheetMenu {
+                anchor: Pos2::ZERO,
+                at: Pos2::ZERO,
+                target: SheetMenuTarget::Region(region_id.into()),
+            };
+            let original = app.document.xml.clone();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.sheet_menu_items(ui, &menu));
+            });
+            let has = |caption: &str| {
+                output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == caption)
+            })
+            };
+            assert!(has("Копировать"));
+            assert!(has("Свойства региона…"));
+            assert_eq!(has("Изменить формулу"), formula_action);
+            assert_eq!(has("Вывод в файл CSV или PRN…"), table_export);
+            assert!(!has("Изменить таблицу…"));
+            assert_eq!(app.document.xml, original);
+            assert!(app.undo_stack.is_empty());
+        }
+    }
+
+    #[test]
     fn sheet_context_menu_opens_or_copies_the_web_link_without_editing_the_note() {
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
@@ -13954,6 +14069,157 @@ mod tests {
         assert_eq!(html.matches("<ol ").count(), 2);
         assert_eq!(html.matches("<li>").count(), 6);
         assert!(html.contains("</li></ul><ol "));
+    }
+
+    #[test]
+    fn text_selection_menu_uses_editor_clipboard_without_changing_other_styles() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-page-clipboard.xmcd"),
+                "Проверка текстового меню".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let before = app.document.xml.clone();
+        app.edit_text(app.document.by_id("1").unwrap());
+        let tick = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.insert_dialog(ctx),
+            )
+        };
+        let key = |key, modifiers, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        tick(&mut app, Vec::new());
+        let output = tick(&mut app, Vec::new());
+        let field = output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "тест и тест" => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let point = |index| {
+            field.pos
+                + field
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(index))
+                    .center()
+                    .to_vec2()
+        };
+        let pointer = |pos, button, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let primary = egui::PointerButton::Primary;
+        let secondary = egui::PointerButton::Secondary;
+        let start = point(0);
+        let end = point(4);
+        tick(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(start),
+                pointer(start, primary, true),
+            ],
+        );
+        tick(&mut app, vec![egui::Event::PointerMoved(end)]);
+        tick(&mut app, vec![pointer(end, primary, false)]);
+        let selection = |app: &Workbench| {
+            let DraftRegion::Text { selection, .. } = &app.insertion.as_ref().unwrap().draft else {
+                unreachable!()
+            };
+            selection.map(|range| range.as_sorted_char_range())
+        };
+        assert_eq!(selection(&app), Some(0..4));
+        let center = point(2);
+        tick(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(center),
+                pointer(center, secondary, true),
+            ],
+        );
+        tick(&mut app, vec![pointer(center, secondary, false)]);
+        assert_eq!(selection(&app), Some(0..4));
+        let menu = tick(&mut app, Vec::new());
+        let button = |output: &egui::FullOutput, caption| {
+            output
+                .shapes
+                .iter()
+                .rev()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == caption => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let copy = button(&menu, "Копировать");
+        tick(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(copy),
+                pointer(copy, primary, true),
+            ],
+        );
+        let output = tick(&mut app, vec![pointer(copy, primary, false)]);
+        assert!(output.viewport_output.values().any(|output| {
+            output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::RequestCopy))
+        }));
+        let output = tick(&mut app, vec![egui::Event::Copy]);
+        assert!(output
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::CopyText("тест".into())));
+
+        tick(&mut app, vec![key(Key::F10, egui::Modifiers::SHIFT, true)]);
+        let output = tick(&mut app, vec![key(Key::F10, egui::Modifiers::SHIFT, false)]);
+        let paste = button(&output, "Вставить");
+        tick(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(paste),
+                pointer(paste, primary, true),
+            ],
+        );
+        let output = tick(&mut app, vec![pointer(paste, primary, false)]);
+        assert!(output.viewport_output.values().any(|output| {
+            output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::ViewportCommand::RequestPaste))
+        }));
+        tick(&mut app, vec![egui::Event::Paste("новый".into())]);
+        let DraftRegion::Text { body, rich, .. } = &app.insertion.as_ref().unwrap().draft else {
+            unreachable!()
+        };
+        assert_eq!(body, "новый и тест");
+        let rich = rich.as_ref().unwrap();
+        assert!(rich.format_at(0).bold);
+        assert!(rich.format_at(8).italic);
+        assert_eq!(app.document.xml, before);
     }
 
     #[test]
