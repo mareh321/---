@@ -1,4 +1,6 @@
-use super::{math_view::PaletteTab, tool_ribbon, Calc, Open, Workbench, Worksheet, MENU_BG};
+use super::{
+    desktop_panels, math_view::PaletteTab, tool_ribbon, Calc, Open, Workbench, Worksheet, MENU_BG,
+};
 use eframe::egui::{self, Frame, Key, Modifiers};
 use list_rs::mcp_json::{parse_json, Json};
 use std::path::{Path, PathBuf};
@@ -26,6 +28,7 @@ struct PanelSettings {
     inputs: bool,
     grid: bool,
     outlines: bool,
+    additional: desktop_panels::Layout,
 }
 
 impl PanelSettings {
@@ -39,6 +42,7 @@ impl PanelSettings {
             inputs: editor.show_inputs,
             grid: editor.show_grid,
             outlines: editor.show_regions,
+            additional: editor.additional_panels,
         }
     }
 
@@ -51,6 +55,7 @@ impl PanelSettings {
         editor.show_inputs = self.inputs;
         editor.show_grid = self.grid;
         editor.show_regions = self.outlines;
+        editor.additional_panels = self.additional;
     }
 
     fn from_json(json: &Json, defaults: Self) -> Self {
@@ -69,6 +74,11 @@ impl PanelSettings {
             inputs: get("inputs", defaults.inputs),
             grid: get("grid", defaults.grid),
             outlines: get("outlines", defaults.outlines),
+            additional: json
+                .get("additional")
+                .map_or(defaults.additional, |layout| {
+                    desktop_panels::Layout::from_json(layout, defaults.additional)
+                }),
         }
     }
 
@@ -85,6 +95,7 @@ impl PanelSettings {
             ("inputs", Json::Bool(self.inputs)),
             ("grid", Json::Bool(self.grid)),
             ("outlines", Json::Bool(self.outlines)),
+            ("additional", self.additional.to_json()),
         ])
     }
 }
@@ -1116,7 +1127,13 @@ mod tests {
         session.editors[1].show_toolbar = false;
         session.editors[1].show_format_bar = false;
         session.editors[1].palette_tab = PaletteTab::Matrix;
+        let layout = desktop_panels::Layout::from_json(
+            &parse_json(r#"{"debug":"bottom","symbols":"top"}"#).unwrap(),
+            desktop_panels::Layout::default(),
+        );
+        session.editors[1].additional_panels = layout;
         session.switch(0, &ctx);
+        assert!(session.editors[0].additional_panels == layout);
         assert!(session.editors[0].show_grid);
         assert!(!session.editors[0].show_toolbar);
         assert!(!session.editors[0].show_format_bar);
@@ -1131,6 +1148,7 @@ mod tests {
         assert!(!fresh.editors[0].show_toolbar);
         assert!(!fresh.editors[0].show_format_bar);
         assert_eq!(fresh.editors[0].palette_tab, PaletteTab::Matrix);
+        assert!(fresh.editors[0].additional_panels == layout);
         assert!(same_path(&fresh.prefs.recent[0], &sheet));
         std::fs::remove_file(settings).unwrap();
         std::fs::remove_file(sheet).unwrap();

@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+           xmlns:ml="http://schemas.mathsoft.com/math30"
+           xmlns:ls="urn:list-rs:worksheet" version="3.0.3">
+  <pointReleaseData>
+    <ls:page first-page="7" page-height="560" page-numbers="true"/>
+  </pointReleaseData>
+  <settings>
+    <presentation>
+      <textRendering>
+        <textStyles>
+          <textStyle name="Обычный">
+            <blockAttr text-align="left"/>
+            <inlineAttr font-family="Arial" font-size="10" font-weight="normal" font-style="normal"/>
+          </textStyle>
+        </textStyles>
+      </textRendering>
+    </presentation>
+  </settings>
+  <regions>
+    <region region-id="1" left="25" top="35" width="210" height="34">
+      <text><p style="Обычный" xml:space="preserve"><b>тест</b> и <i>тест</i></p></text>
+    </region>
+    <region region-id="2" left="165" top="98" width="115" height="35">
+      <math><ml:define><ml:id>x</ml:id><ml:real>3</ml:real></ml:define></math>
+    </region>
+    <region region-id="3" left="12" top="260" width="560" height="18">
+      <pageBreak/>
+    </region>
+    <region region-id="4" left="25" top="325" width="135" height="35">
+      <math><ml:eval><ml:apply><ml:pow/><ml:id>x</ml:id><ml:real>2</ml:real></ml:apply></ml:eval></math>
+    </region>
+    <region region-id="5" left="25" top="386" width="230" height="34">
+      <text><p style="Обычный">Контрольная заметка страницы 8</p></text>
+    </region>
+  </regions>
+</worksheet>

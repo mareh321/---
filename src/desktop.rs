@@ -2,6 +2,7 @@
 
 mod chart_view;
 mod command_icons;
+mod desktop_panels;
 mod desktop_session;
 mod formula_catalog;
 mod math_view;
@@ -1852,6 +1853,7 @@ struct Workbench {
     show_inputs: bool,
     show_toolbar: bool,
     show_format_bar: bool,
+    additional_panels: desktop_panels::Layout,
     status: String,
     error: Option<String>,
     editor: Option<FormulaEditor>,
@@ -1932,6 +1934,7 @@ impl Workbench {
             show_inputs: false,
             show_toolbar: true,
             show_format_bar: true,
+            additional_panels: desktop_panels::Layout::default(),
             status,
             error,
             editor: None,
@@ -6288,6 +6291,7 @@ impl Workbench {
                         ui.checkbox(&mut self.show_format_bar, "Полоса форматирования");
                         ui.checkbox(&mut self.show_palette, "Панель инструментов");
                         ui.checkbox(&mut self.show_inputs, "Панель входов и инспектор");
+                        ui.menu_button("Дополнительные панели", |ui| self.additional_panels.menu(ui));
                         ui.separator();
                         if ui.button("Масштаб 100 %").clicked() {
                             self.fit = false;
@@ -10013,6 +10017,7 @@ impl Workbench {
             }
         }
         self.footer(ctx);
+        self.show_additional_panels(ctx, session_modal);
         self.sidebar(ctx);
         let draft = if session_modal {
             self.insertion.take()
@@ -12196,25 +12201,20 @@ mod tests {
     fn replacing_visible_text_keeps_individual_styles_and_is_undoable() {
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
-        let note = app
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-page-clipboard.xmcd"),
+                "Проверка замены и страниц".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let note = app.document.by_id("1").unwrap();
+        let hidden = app
             .document
-            .insert(Pos2::new(25., 15.), editing::NewRegion::Text("тест и тест"))
-            .unwrap();
-        let id = app.document.sheet.regions[note].source_id.clone();
-        let mut rich = StyledText::plain("тест и тест", TextFormat::for_heading(0));
-        rich.apply(0..4, |format| format.bold = true);
-        rich.apply(7..11, |format| format.italic = true);
-        let xml = editing::replace_rich_text_region(
-            &app.document.xml,
-            &id,
-            &rich,
-            editing::TextStyle::Normal,
-        )
-        .unwrap();
-        app.document = app.document.rebuild(&xml, None).unwrap();
-        app.document
             .insert(Pos2::new(25., 200.), editing::NewRegion::Text("тест скрыт"))
             .unwrap();
+        let hidden_id = app.document.sheet.regions[hidden].source_id.clone();
         let area = app.document.insert_area("Скрытый", 150., 250.).unwrap();
         app.document.toggle_area(&area).unwrap();
         let before = app.document.xml.clone();
@@ -12235,9 +12235,34 @@ mod tests {
         assert!(replaced.format_at(0).bold);
         assert!(replaced.format_at(11).italic);
         assert_eq!(
-            app.document.sheet.regions[1].text.as_deref(),
+            app.document.sheet.regions[app.document.by_id(&hidden_id).unwrap()]
+                .text
+                .as_deref(),
             Some("тест скрыт")
         );
+
+        let saved = app.document.export().unwrap();
+        let reopened = Worksheet::load(&saved, "Копия".into(), None).unwrap();
+        let pages = reopened.print_pages();
+        assert_eq!(reopened.page_settings.first_page, 7);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].break_region, Some(reopened.by_id("3").unwrap()));
+        assert_eq!(pages[1].top_y, 278.);
+        assert_eq!(
+            reopened
+                .sheet
+                .display(reopened.by_id("4").unwrap())
+                .unwrap(),
+            "9"
+        );
+        let text = reopened.sheet.regions[reopened.by_id("1").unwrap()]
+            .visual
+            .rich_text
+            .as_ref()
+            .unwrap();
+        assert_eq!(text.body, "проверка и проверка");
+        assert!(text.format_at(0).bold && text.format_at(11).italic);
+
         app.undo();
         assert_eq!(app.document.xml, before);
     }
