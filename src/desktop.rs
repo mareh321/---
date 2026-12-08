@@ -1420,6 +1420,7 @@ enum SheetMenuTarget {
     Blank,
     Region(String),
     Area(String),
+    Link { region_id: String, link: WebLink },
 }
 
 enum DraftRegion {
@@ -7912,6 +7913,7 @@ impl Workbench {
         page: Rect,
         zoom: f32,
         regions: &[(usize, Rect)],
+        clicked_link: Option<(usize, WebLink)>,
     ) {
         let id = self.sheet_menu_id();
         if self.insertion.is_some()
@@ -7944,12 +7946,21 @@ impl Workbench {
         let context_key = !self.tool_search.is_blocking_sheet(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::F10));
         if let Some(anchor) = context_click {
-            let target = regions
-                .iter()
-                .rev()
-                .find(|(_, rect)| rect.contains(anchor))
-                .map(|(index, _)| {
-                    SheetMenuTarget::Region(self.document.sheet.regions[*index].source_id.clone())
+            let target = clicked_link
+                .map(|(index, link)| SheetMenuTarget::Link {
+                    region_id: self.document.sheet.regions[index].source_id.clone(),
+                    link,
+                })
+                .or_else(|| {
+                    regions
+                        .iter()
+                        .rev()
+                        .find(|(_, rect)| rect.contains(anchor))
+                        .map(|(index, _)| {
+                            SheetMenuTarget::Region(
+                                self.document.sheet.regions[*index].source_id.clone(),
+                            )
+                        })
                 })
                 .or_else(|| {
                     self.document
@@ -8013,6 +8024,16 @@ impl Workbench {
         let index = match &menu.target {
             SheetMenuTarget::Blank => None,
             SheetMenuTarget::Region(id) => self.document.by_id(id).ok(),
+            SheetMenuTarget::Link { region_id, link } => {
+                let Ok(index) = self.document.by_id(region_id) else {
+                    return;
+                };
+                if Self::text_link_menu_items(ui, link) {
+                    return;
+                }
+                ui.separator();
+                Some(index)
+            }
             SheetMenuTarget::Area(id) => {
                 if let Some(area) = self.document.areas.iter().find(|area| &area.id == id) {
                     let toggle = if area.collapsed {
@@ -8113,6 +8134,37 @@ impl Workbench {
         }
         if !group {
             let region = &self.document.sheet.regions[index];
+            if matches!(menu.target, SheetMenuTarget::Region(_)) {
+                if let Some(rich) = &region.visual.rich_text {
+                    let mut links = Vec::new();
+                    for link in rich
+                        .paragraphs()
+                        .flat_map(|paragraph| paragraph.runs)
+                        .filter_map(|run| run.link)
+                    {
+                        if !links.contains(&link) {
+                            links.push(link);
+                        }
+                    }
+                    match links.as_slice() {
+                        [] => {}
+                        [link] => {
+                            if Self::text_link_menu_items(ui, link) {
+                                return;
+                            }
+                        }
+                        _ => {
+                            ui.menu_button("Ссылки текста", |ui| {
+                                for link in links {
+                                    ui.menu_button(link.as_str(), |ui| {
+                                        Self::text_link_menu_items(ui, link);
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+            }
             let target = &region.visual.properties.link;
             if !target.is_empty() && ui.button(format!("Перейти к региону #{target}")).clicked()
             {
@@ -8241,6 +8293,20 @@ impl Workbench {
             self.select_for_menu(index);
             self.remove_selected(false, ui.ctx());
         }
+    }
+
+    fn text_link_menu_items(ui: &mut egui::Ui, link: &WebLink) -> bool {
+        if ui.button("Открыть ссылку").clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(link.as_str()));
+            ui.close();
+            return true;
+        }
+        if ui.button("Копировать адрес ссылки").clicked() {
+            ui.ctx().copy_text(link.as_str().to_owned());
+            ui.close();
+            return true;
+        }
+        false
     }
 
     fn select_for_menu(&mut self, index: usize) {
@@ -8480,6 +8546,7 @@ impl Workbench {
         let mut edit_region: Option<(usize, u8)> = None;
         let mut drag_start: Option<(usize, Pos2)> = None;
         let mut screen_rects: Vec<(usize, Rect)> = Vec::with_capacity(self.document.rects.len());
+        let mut clicked_link = None;
         let clip = ui.clip_rect();
         let ctrl_held = ui.input(|i| i.modifiers.ctrl);
         // Draw collapsible area bars and collect toggle/delete actions
@@ -9110,7 +9177,10 @@ impl Workbench {
                         egui::Id::new((self.generation, index)),
                         Sense::click_and_drag(),
                     );
-                    let link = response.hover_pos().and_then(|pointer| {
+                    let pointer = response
+                        .interact_pointer_pos()
+                        .or_else(|| response.hover_pos());
+                    let link = pointer.and_then(|pointer| {
                         let rich = rendered.as_ref()?;
                         galleys.iter().find_map(|(anchor, galley, start)| {
                             let start = (*start)?;
@@ -9133,6 +9203,9 @@ impl Workbench {
                             rich.link_at(start + index)
                         })
                     });
+                    if response.secondary_clicked() {
+                        clicked_link = link.cloned().map(|link| (index, link));
+                    }
                     if ctrl_held && link.is_some() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -9511,7 +9584,7 @@ impl Workbench {
         if zoom_selecting {
             egui::Popup::close_id(ui.ctx(), self.sheet_menu_id());
         } else {
-            self.sheet_context_menu(ui, page, zoom, &screen_rects);
+            self.sheet_context_menu(ui, page, zoom, &screen_rects, clicked_link);
         }
         if let Some(id) = toggle_area_id {
             self.toggle_area(ui.ctx(), &id);
@@ -11870,6 +11943,115 @@ mod tests {
         assert!((pasted.top - menu.at.y).abs() <= 0.1);
         app.undo();
         assert_eq!(app.document.xml, before);
+    }
+
+    #[test]
+    fn sheet_context_menu_opens_or_copies_the_web_link_without_editing_the_note() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-context-focus.xmcd"),
+                "Проверка меню и фокуса".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let before = app.document.xml.clone();
+        let menu_id = app.sheet_menu_id();
+        let link_index = app.document.by_id("1").unwrap();
+        assert_eq!(
+            app.document.sheet.regions[link_index]
+                .visual
+                .rich_text
+                .as_ref()
+                .and_then(|rich| rich.link_at(0))
+                .map(WebLink::as_str),
+            Some("https://example.com/worksheet")
+        );
+        let frame = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.workspace(ctx),
+            )
+        };
+        let position = |output: &egui::FullOutput, caption| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == caption => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let click = |app: &mut Workbench, pos, button| {
+            let event = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos), event(true)]);
+            frame(app, vec![event(false)])
+        };
+
+        let field = frame(&mut app, Vec::new());
+        let link_pos = position(&field, "Контрольная ссылка");
+        click(&mut app, link_pos, egui::PointerButton::Secondary);
+        let menu = ctx
+            .data(|data| data.get_temp::<SheetMenu>(menu_id))
+            .unwrap();
+        let address = "https://example.com/worksheet";
+        assert_eq!(
+            menu.target,
+            SheetMenuTarget::Link {
+                region_id: "1".into(),
+                link: WebLink::parse(address).unwrap(),
+            }
+        );
+        let output = frame(&mut app, Vec::new());
+        let copied = click(
+            &mut app,
+            position(&output, "Копировать адрес ссылки"),
+            egui::PointerButton::Primary,
+        );
+        assert!(copied
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::CopyText(address.into())));
+
+        app.select(app.document.by_id("1").unwrap());
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::F10,
+                physical_key: Some(Key::F10),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        let output = frame(&mut app, Vec::new());
+        let opened = click(
+            &mut app,
+            position(&output, "Открыть ссылку"),
+            egui::PointerButton::Primary,
+        );
+        assert!(opened
+            .platform_output
+            .commands
+            .contains(&egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab(
+                address
+            ))));
+        assert_eq!(app.document.xml, before);
+        assert!(app.undo_stack.is_empty());
     }
 
     #[test]

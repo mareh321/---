@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+           xmlns:ml="http://schemas.mathsoft.com/math30"
+           xmlns:ls="urn:list-rs:worksheet" version="3.0.3">
+  <settings>
+    <presentation>
+      <textRendering>
+        <textStyles>
+          <textStyle name="Обычный">
+            <blockAttr text-align="left"/>
+            <inlineAttr font-family="Arial" font-size="10" font-weight="normal" font-style="normal"/>
+          </textStyle>
+        </textStyles>
+      </textRendering>
+    </presentation>
+  </settings>
+  <regions>
+    <region region-id="1" left="25" top="35" width="220" height="32">
+      <text><p style="Обычный"><f ls:href="https://example.com/worksheet">Контрольная ссылка</f></p></text>
+    </region>
+    <region region-id="2" left="25" top="92" width="220" height="32">
+      <text><p style="Обычный">Обычная заметка для выделения</p></text>
+    </region>
+    <region region-id="3" left="25" top="146" width="170" height="55">
+      <math><ml:eval><ml:apply><ml:div/><ml:real>9</ml:real><ml:real>3</ml:real></ml:apply></ml:eval></math>
+    </region>
+    <region region-id="4" left="25" top="223" width="250" height="42">
+      <component>
+        <inputs/><outputs><ml:id>legacyValue</ml:id></outputs>
+      </component>
+    </region>
+    <region region-id="5" left="25" top="290" width="170" height="32">
+      <math><ml:eval><ml:id>legacyValue</ml:id></ml:eval></math>
+    </region>
+  </regions>
+</worksheet>
