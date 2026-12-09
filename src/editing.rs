@@ -2205,6 +2205,14 @@ pub struct AreaSpec {
 }
 
 impl AreaSpec {
+    pub fn contains_top(&self, top: f32) -> bool {
+        (self.top..=self.bottom).contains(&top)
+    }
+
+    pub fn intersects_band(&self, top: f32, bottom: f32) -> bool {
+        self.top <= bottom && self.bottom >= top
+    }
+
     fn xml(&self) -> String {
         format!(
             "<ls:area xmlns:ls=\"{LIST_NS}\" id=\"{}\" title=\"{}\" top=\"{}\" bottom=\"{}\" collapsed=\"{}\"/>",
@@ -2655,14 +2663,7 @@ pub fn insert_area(xml: &str, title: &str, top: f32, bottom: f32) -> Calc<(Strin
     if !(top.is_finite() && bottom.is_finite()) || bottom <= top + 10. {
         return Err("нижняя граница области должна быть ниже верхней".into());
     }
-    let existing = areas(xml)?;
-    let next_num = existing
-        .iter()
-        .filter_map(|a| a.id.parse::<u32>().ok())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let id = next_num.to_string();
+    let id = next_area_id(xml)?;
     let spec = AreaSpec {
         id: id.clone(),
         title: title.into(),
@@ -2670,11 +2671,27 @@ pub fn insert_area(xml: &str, title: &str, top: f32, bottom: f32) -> Calc<(Strin
         bottom,
         collapsed: false,
     };
+    Ok((append_area(xml, &spec)?, id))
+}
+
+fn next_area_id(xml: &str) -> Calc<String> {
+    areas(xml)?
+        .iter()
+        .filter_map(|area| area.id.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .map(|id| id.to_string())
+        .ok_or_else(|| "нет свободного номера области".into())
+}
+
+fn append_area(xml: &str, spec: &AreaSpec) -> Calc<String> {
     let doc = document(xml)?;
     let root = doc.root_element();
     let data = spec.xml();
-    let updated = if let Some(point) = elements(root).find(|&n| named(n, WS, "pointReleaseData")) {
-        patch(xml, vec![append_child(xml, point, &data)])?
+    let point = elements(root).find(|&n| named(n, WS, "pointReleaseData"));
+    if let Some(point) = point {
+        patch(xml, vec![append_child(xml, point, &data)])
     } else {
         let first = elements(root).next().ok_or("пустой лист XMCD")?;
         let at = first.range().start;
@@ -2684,9 +2701,8 @@ pub fn insert_area(xml: &str, title: &str, top: f32, bottom: f32) -> Calc<(Strin
                 at..at,
                 format!("<pointReleaseData xmlns=\"{WS}\">{data}</pointReleaseData>\n  "),
             )],
-        )?
-    };
-    Ok((updated, id))
+        )
+    }
 }
 
 pub fn toggle_area(xml: &str, area_id: &str) -> Calc<String> {
@@ -4247,6 +4263,14 @@ pub fn decode_region_clipboard(text: &str) -> Calc<Vec<ClipboardRegion>> {
     if header.trim_end_matches('\r') != REGION_CLIPBOARD_HEADER || xml.len() > 32 * 1024 * 1024 {
         return Err("Неверный формат регионов в буфере".into());
     }
+    let ids = clipboard_region_ids(xml)?;
+    if ids.is_empty() {
+        return Err("В буфере нет регионов «Листа»".into());
+    }
+    copy_regions(xml, &ids)
+}
+
+fn clipboard_region_ids(xml: &str) -> Calc<Vec<String>> {
     let doc = document(xml)?;
     let regions = elements(doc.root_element())
         .find(|&node| named(node, WS, "regions"))
@@ -4257,14 +4281,139 @@ pub fn decode_region_clipboard(text: &str) -> Calc<Vec<ClipboardRegion>> {
     {
         return Err("Подключения к файлам вставляются через буфер листа".into());
     }
-    let ids: Vec<_> = elements(regions)
+    Ok(elements(regions)
         .filter(|&node| named(node, WS, "region"))
         .filter_map(|node| node.attribute("region-id").map(str::to_owned))
-        .collect();
-    if ids.is_empty() {
-        return Err("В буфере нет регионов «Листа»".into());
+        .collect())
+}
+
+pub const AREA_CLIPBOARD_HEADER: &str = "List-rs area v1";
+
+fn area_members(xml: &str, id: &str) -> Calc<(AreaSpec, Vec<String>)> {
+    let list = areas(xml)?;
+    let area = list
+        .iter()
+        .find(|area| area.id == id)
+        .ok_or("область не найдена")?;
+    if list
+        .iter()
+        .any(|other| other.id != id && other.intersects_band(area.top, area.bottom))
+    {
+        return Err("Для переноса выберите область с отдельными границами".into());
     }
-    copy_regions(xml, &ids)
+    let doc = document(xml)?;
+    let container = elements(doc.root_element())
+        .find(|&node| named(node, WS, "regions"))
+        .ok_or("лист без блока regions")?;
+    let ids = elements(container)
+        .filter(|&node| named(node, WS, "region"))
+        .filter(|&node| area.contains_top(parse_coord(node, "top").unwrap_or(0.)))
+        .map(|node| {
+            node.attribute("region-id")
+                .map(str::to_owned)
+                .ok_or_else(|| "Регион области без номера".into())
+        })
+        .collect::<Calc<Vec<_>>>()?;
+    Ok((area.clone(), ids))
+}
+
+pub fn encode_area_clipboard(xml: &str, id: &str) -> Calc<String> {
+    let (area, members) = area_members(xml, id)?;
+    let mut items = copy_regions(xml, &members)?;
+    for item in &mut items {
+        // Keep vertical positions relative to the header, including empty space.
+        item.rel_top = item.old_top - area.top;
+    }
+    let (staging, _) = paste_regions(crate::BLANK, &items, 0., 0.)?;
+    let normalized = AreaSpec {
+        id: "1".into(),
+        top: 0.,
+        bottom: area.bottom - area.top,
+        ..area
+    };
+    if normalized.bottom > MAX_REGION_COORDINATE {
+        return Err("Область превышает высоту листа".into());
+    }
+    let staging = append_area(&staging, &normalized)?;
+    clipboard_region_ids(&staging)?;
+    if staging.len() > 32 * 1024 * 1024 {
+        return Err("Область превышает допустимый размер буфера".into());
+    }
+    Ok(format!("{AREA_CLIPBOARD_HEADER}\n{staging}"))
+}
+
+pub fn cut_area(xml: &str, id: &str) -> Calc<(String, Vec<String>)> {
+    let (_, ids) = area_members(xml, id)?;
+    let xml = delete_area(&delete_regions(xml, &ids)?, id)?;
+    Ok((xml, ids))
+}
+
+pub fn paste_area_clipboard(xml: &str, text: &str, left: f32, top: f32) -> Calc<(String, String)> {
+    let (header, payload) = text
+        .split_once('\n')
+        .ok_or("В буфере нет области «Листа»")?;
+    if header.trim_end_matches('\r') != AREA_CLIPBOARD_HEADER || payload.len() > 32 * 1024 * 1024 {
+        return Err("Неверный формат области в буфере".into());
+    }
+    let mut source = areas(payload)?;
+    let [area] = source.as_mut_slice() else {
+        return Err("В буфере должна быть одна область".into());
+    };
+    if area.top != 0. {
+        return Err("Неверное начало области в буфере".into());
+    }
+    let ids = clipboard_region_ids(payload)?;
+    let mut items = copy_regions(payload, &ids)?;
+    let bottom = top + area.bottom;
+    let payload_doc = document(payload)?;
+    let payload_regions = elements(payload_doc.root_element())
+        .find(|&node| named(node, WS, "regions"))
+        .ok_or("В буфере нет регионов «Листа»")?;
+    let content_bottom = elements(payload_regions)
+        .filter(|&node| named(node, WS, "region"))
+        .map(|node| {
+            parse_coord(node, "top").unwrap_or(0.)
+                + parse_coord(node, "height").unwrap_or(26.).max(23.)
+        })
+        .fold(area.bottom, f32::max);
+    let occupied_bottom = top + content_bottom;
+    if !top.is_finite()
+        || !(0. ..=MAX_REGION_COORDINATE).contains(&left)
+        || top < 0.
+        || occupied_bottom > MAX_REGION_COORDINATE
+        || items.iter().any(|item| {
+            !(0. ..=area.bottom).contains(&item.old_top)
+                || left + item.rel_left > MAX_REGION_COORDINATE
+        })
+    {
+        return Err("Область выйдет за границы листа".into());
+    }
+    let doc = document(xml)?;
+    let regions = elements(doc.root_element())
+        .find(|&node| named(node, WS, "regions"))
+        .ok_or("лист без блока regions")?;
+    let occupied = elements(regions)
+        .filter(|&node| named(node, WS, "region"))
+        .any(|node| {
+            let start = parse_coord(node, "top").unwrap_or(0.);
+            let end = start + parse_coord(node, "height").unwrap_or(26.).max(23.);
+            start <= occupied_bottom && end > top
+        });
+    if occupied
+        || areas(xml)?
+            .iter()
+            .any(|other| other.intersects_band(top, occupied_bottom))
+    {
+        return Err("Для вставки области выберите свободную полосу листа".into());
+    }
+    for item in &mut items {
+        item.rel_top = item.old_top;
+    }
+    let (target, _) = paste_regions(xml, &items, left, top)?;
+    area.id = next_area_id(xml)?;
+    area.top = top;
+    area.bottom = bottom;
+    Ok((append_area(&target, area)?, area.id.clone()))
 }
 
 pub fn paste_regions(
@@ -5855,6 +6004,52 @@ mod tests {
         };
         let xml2 = replace_plot3d(&xml, &id, &updated).unwrap();
         assert_eq!(plots3d(&xml2).unwrap().get(&id), Some(&updated));
+    }
+
+    #[test]
+    fn area_clipboard_supports_empty_areas_and_rejects_occupied_or_protected_edits() {
+        let source = include_str!("../fixtures/editor-region-geometry.xmcd");
+        let payload = encode_area_clipboard(source, "1").unwrap();
+        assert!(paste_area_clipboard(source, &payload, 20., 280.)
+            .unwrap_err()
+            .contains("свободную полосу"));
+        assert!(paste_area_clipboard(source, &payload, 20., 390.).is_err());
+        assert!(paste_area_clipboard(source, &payload, 20., MAX_REGION_COORDINATE).is_err());
+        let taller = resize_region(source, "5", 155., 110.).unwrap();
+        let taller = encode_area_clipboard(&taller, "1").unwrap();
+        let (occupied, _) =
+            insert_region(source, 20., 700., NewRegion::Text("Ниже границы области")).unwrap();
+        assert!(paste_area_clipboard(&occupied, &taller, 20., 560.).is_err());
+        let (pasted, id) = paste_area_clipboard(source, &payload, 20., 560.).unwrap();
+        assert_eq!(id, "2");
+        assert!(areas(&pasted).unwrap()[1].collapsed);
+        assert!(pasted.contains(r#"top="600""#));
+
+        let protected = set_region_properties(
+            source,
+            "5",
+            &crate::sheet::RegionProperties {
+                protected: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(cut_area(&protected, "1").is_err());
+        assert!(encode_area_clipboard(&protected, "1").is_ok());
+        let (removed, ids) = cut_area(source, "1").unwrap();
+        assert_eq!(ids, ["5"]);
+        assert!(areas(&removed).unwrap().is_empty());
+        assert!(removed.contains(r#"region-id="4""#));
+
+        let (empty, id) = insert_area(crate::BLANK, "Пустая область", 40., 140.).unwrap();
+        let payload = encode_area_clipboard(&empty, &id).unwrap();
+        let (pasted, _) = paste_area_clipboard(crate::BLANK, &payload, 20., 700.).unwrap();
+        assert_eq!(areas(&pasted).unwrap()[0].bottom, 800.);
+        assert!(clipboard_region_ids(&pasted).unwrap().is_empty());
+
+        let (overlapped, _) = insert_area(source, "Пересечение", 405., 480.).unwrap();
+        assert!(encode_area_clipboard(&overlapped, "1").is_err());
+        assert!(cut_area(&overlapped, "1").is_err());
     }
 
     #[test]

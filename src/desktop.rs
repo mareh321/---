@@ -807,6 +807,14 @@ impl Worksheet {
             })
             .collect();
         let areas = editing::areas(xml)?;
+        for area in &areas {
+            let outer_edge = if area.collapsed {
+                area.top + 20.
+            } else {
+                area.bottom
+            };
+            extent.y = extent.y.max(outer_edge - top + 58.);
+        }
         let skipped_visual = sheet
             .regions
             .iter()
@@ -1269,7 +1277,12 @@ impl Worksheet {
 
     fn delete_regions(&mut self, ids: &[String]) -> Calc<()> {
         let xml = editing::delete_regions(&self.xml, ids)?;
-        let mut candidate = self.load_edited_xml(&xml)?;
+        *self = self.rebuild_after_removing_regions(&xml, ids)?;
+        Ok(())
+    }
+
+    fn rebuild_after_removing_regions(&self, xml: &str, ids: &[String]) -> Calc<Self> {
+        let mut candidate = self.load_edited_xml(xml)?;
         for &old in &self.input_indices {
             if !self.sheet.edited(old) {
                 continue;
@@ -1290,8 +1303,7 @@ impl Worksheet {
         candidate.update_calculations();
         candidate.formula_changed = true;
         candidate.unsaved = true;
-        *self = candidate;
-        Ok(())
+        Ok(candidate)
     }
 
     fn paste_regions(
@@ -2436,9 +2448,51 @@ impl Workbench {
         Ok(())
     }
 
+    fn copy_area_to_clipboard(&mut self, ctx: &egui::Context, id: &str, cut: bool) {
+        let result = (|| {
+            let payload = editing::encode_area_clipboard(&self.document.export()?, id)?;
+            if cut {
+                let (xml, ids) = editing::cut_area(&self.document.xml, id)?;
+                let candidate = self.document.rebuild_after_removing_regions(&xml, &ids)?;
+                let before = self.document.snapshot();
+                self.document = candidate;
+                self.record_undo(before);
+                self.sync_selection_from_ids();
+                ctx.memory_mut(|memory| memory.surrender_focus(self.area_toggle_id(id)));
+            }
+            ctx.copy_text(payload);
+            Ok::<_, String>(())
+        })();
+        match result {
+            Ok(()) => {
+                self.error = None;
+                self.status = if cut {
+                    "Область вырезана"
+                } else {
+                    "Область скопирована"
+                }
+                .into();
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     fn paste_system_text(&mut self, text: &str, at: Pos2, mode: SheetPaste) -> Calc<()> {
         if text.trim().is_empty() {
             return Err("В буфере нет текста для вставки".into());
+        }
+        if mode == SheetPaste::Auto && text.lines().next() == Some(editing::AREA_CLIPBOARD_HEADER) {
+            let (xml, _) = editing::paste_area_clipboard(&self.document.xml, text, at.x, at.y)?;
+            let candidate = self.document.rebuild(&xml, None)?;
+            let before = self.document.snapshot();
+            self.document = candidate;
+            self.record_undo(before);
+            self.selected = None;
+            self.selected_ids.clear();
+            self.caret = None;
+            self.error = None;
+            self.status = "Область вставлена".into();
+            return Ok(());
         }
         if mode == SheetPaste::Auto && text.lines().next() == Some(editing::REGION_CLIPBOARD_HEADER)
         {
@@ -2523,6 +2577,23 @@ impl Workbench {
             self.paste_clipboard_at(at);
             ui.close();
         }
+    }
+
+    fn route_area_clipboard(&mut self, ctx: &egui::Context) -> bool {
+        let Some(id) = self.focused_area(ctx).map(|area| area.id.clone()) else {
+            return false;
+        };
+        let cut = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Copy => Some(false),
+                egui::Event::Cut => Some(true),
+                _ => None,
+            })
+        });
+        if let Some(cut) = cut {
+            self.copy_area_to_clipboard(ctx, &id, cut);
+        }
+        cut.is_some()
     }
 
     fn route_sheet_clipboard(&mut self, ctx: &egui::Context) -> bool {
@@ -7965,6 +8036,14 @@ impl Workbench {
         egui::Id::new(("area_toggle", self.generation, id))
     }
 
+    fn focused_area(&self, ctx: &egui::Context) -> Option<&editing::AreaSpec> {
+        let id = ctx.memory(|memory| memory.focused())?;
+        self.document
+            .areas
+            .iter()
+            .find(|area| self.area_toggle_id(&area.id) == id)
+    }
+
     fn toggle_area(&mut self, ctx: &egui::Context, id: &str) {
         let before = self.document.snapshot();
         if self.document.toggle_area(id).is_ok() {
@@ -8049,13 +8128,7 @@ impl Workbench {
             ui.ctx().data_mut(|data| data.insert_temp(id, menu));
             egui::Popup::open_id(ui.ctx(), id);
         } else if context_key {
-            let focused_area = ui.ctx().memory(|memory| memory.focused()).and_then(|id| {
-                self.document
-                    .areas
-                    .iter()
-                    .find(|area| self.area_toggle_id(&area.id) == id)
-            });
-            let (anchor, target) = if let Some(area) = focused_area {
+            let (anchor, target) = if let Some(area) = self.focused_area(ui.ctx()) {
                 (
                     self.area_bar(page, zoom, area.top).left_bottom(),
                     SheetMenuTarget::Area(area.id.clone()),
@@ -8114,17 +8187,40 @@ impl Workbench {
             }
             SheetMenuTarget::Area(id) => {
                 if let Some(area) = self.document.areas.iter().find(|area| &area.id == id) {
-                    let toggle = if area.collapsed {
-                        "Развернуть область"
-                    } else {
-                        "Свернуть область"
-                    };
-                    if ui.button(toggle).clicked() {
+                    let copy_allowed = !self.document.areas.iter().any(|other| {
+                        other.id != *id && other.intersects_band(area.top, area.bottom)
+                    });
+                    let cut_allowed = copy_allowed
+                        && !self.document.sheet.regions.iter().any(|region| {
+                            !region.imported
+                                && region.visual.properties.protected
+                                && area.contains_top(region.visual.top)
+                        });
+                    if ui
+                        .add_enabled(cut_allowed, egui::Button::new("Вырезать область"))
+                        .clicked()
+                    {
                         ui.close();
-                        self.toggle_area(ui.ctx(), id);
+                        self.copy_area_to_clipboard(ui.ctx(), id, true);
+                    } else if ui
+                        .add_enabled(copy_allowed, egui::Button::new("Копировать область"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.copy_area_to_clipboard(ui.ctx(), id, false);
                     } else if ui.button("Свойства области…").clicked() {
                         ui.close();
                         self.area_dialog = Some(AreaDialog::for_area(area));
+                    } else if ui
+                        .button(if area.collapsed {
+                            "Развернуть область"
+                        } else {
+                            "Свернуть область"
+                        })
+                        .clicked()
+                    {
+                        ui.close();
+                        self.toggle_area(ui.ctx(), id);
                     }
                 }
                 return;
@@ -10157,7 +10253,13 @@ impl Workbench {
             && !self.chart_zoom.as_ref().is_some_and(|zoom| zoom.selecting)
         {
             self.route_sheet_typing(ctx);
-            if self.insertion.is_none()
+            let area_clipboard = self.insertion.is_none()
+                && !self.tool_search.is_blocking_sheet(ctx)
+                && !egui::Popup::is_id_open(ctx, self.sheet_menu_id())
+                && self.route_area_clipboard(ctx);
+            if area_clipboard {
+                ctx.request_repaint();
+            } else if self.insertion.is_none()
                 && !ctx.wants_keyboard_input()
                 && !self.tool_search.is_blocking_sheet(ctx)
                 && !egui::Popup::is_id_open(ctx, self.sheet_menu_id())
@@ -12281,6 +12383,115 @@ mod tests {
         app.undo();
         assert!(app.document.areas[0].collapsed);
         assert_eq!(app.document.xml, before);
+    }
+
+    #[test]
+    fn focused_area_clipboard_preserves_contents_overrides_and_undo_across_editors() {
+        let ctx = egui::Context::default();
+        let mut source = Workbench::new(&ctx, None).unwrap();
+        source.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-region-geometry.xmcd"),
+                "Область".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        source
+            .document
+            .insert(Pos2::new(54., 460.), editing::NewRegion::Formula("m := 4"))
+            .unwrap();
+        let x = source.document.by_id("3").unwrap();
+        let m = source.document.by_id("6").unwrap();
+        source.document.update_input(x, Some(5.)).unwrap();
+        source.document.update_input(m, Some(7.)).unwrap();
+        let original = source.document.xml.clone();
+        let focus_id = source.area_toggle_id("1");
+        let clipboard_event = |source: &mut Workbench, event| {
+            let frame = ctx.run(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.memory_mut(|memory| memory.request_focus(focus_id));
+                    source.update(ctx, &[], false, |_| {});
+                },
+            );
+            frame
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|command| {
+                    if let egui::OutputCommand::CopyText(text) = command {
+                        Some(text)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap()
+        };
+        let copied = clipboard_event(&mut source, egui::Event::Copy);
+        assert!(source.undo_stack.is_empty());
+        assert_eq!(source.document.xml, original);
+        let payload = clipboard_event(&mut source, egui::Event::Cut);
+        assert_eq!(payload, copied);
+        assert!(payload.starts_with(editing::AREA_CLIPBOARD_HEADER));
+        assert!(source.document.areas.is_empty());
+        assert_eq!(source.document.sheet.regions.len(), 4);
+        assert_eq!(
+            source
+                .document
+                .sheet
+                .display(source.document.by_id("4").unwrap())
+                .unwrap(),
+            "25"
+        );
+
+        let target_ctx = egui::Context::default();
+        let mut target = Workbench::new(&target_ctx, None).unwrap();
+        target.caret = Some(Pos2::new(40., 100.));
+        let _ = target_ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Paste(payload)],
+                ..Default::default()
+            },
+            |ctx| target.update(ctx, &[], false, |_| {}),
+        );
+        let area = &target.document.areas[0];
+        assert_eq!((area.top, area.bottom, area.collapsed), (100., 220., true));
+        let regions = &target.document.sheet.regions;
+        assert_eq!((regions[0].visual.left, regions[0].visual.top), (40., 140.));
+        assert_eq!((regions[1].visual.left, regions[1].visual.top), (70., 180.));
+        assert_eq!(target.document.sheet.input_value(1), Some(7.));
+        let saved = target.document.export().unwrap();
+        let reopened = Worksheet::load(&saved, "Копия".into(), None).unwrap();
+        assert!(reopened.areas[0].collapsed);
+        assert_eq!(reopened.sheet.input_value(1), Some(7.));
+        let undo_key = || egui::RawInput {
+            modifiers: egui::Modifiers::CTRL,
+            events: vec![egui::Event::Key {
+                key: Key::Z,
+                physical_key: Some(Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        let _ = target_ctx.run(undo_key(), |ctx| target.update(ctx, &[], false, |_| {}));
+        assert!(target.document.areas.is_empty());
+        assert!(target.document.sheet.regions.is_empty());
+
+        let _ = ctx.run(undo_key(), |ctx| source.update(ctx, &[], false, |_| {}));
+        assert_eq!(source.document.xml, original);
+        assert_eq!(
+            source
+                .document
+                .sheet
+                .input_value(source.document.by_id("6").unwrap()),
+            Some(7.)
+        );
     }
 
     #[test]
