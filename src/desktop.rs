@@ -7961,6 +7961,10 @@ impl Workbench {
         )
     }
 
+    fn area_toggle_id(&self, id: &str) -> egui::Id {
+        egui::Id::new(("area_toggle", self.generation, id))
+    }
+
     fn toggle_area(&mut self, ctx: &egui::Context, id: &str) {
         let before = self.document.snapshot();
         if self.document.toggle_area(id).is_ok() {
@@ -8045,28 +8049,36 @@ impl Workbench {
             ui.ctx().data_mut(|data| data.insert_temp(id, menu));
             egui::Popup::open_id(ui.ctx(), id);
         } else if context_key {
-            let selected = self
-                .selected
-                .filter(|&index| regions.iter().any(|&(i, _)| i == index));
-            let anchor = selected
-                .and_then(|index| {
-                    regions
-                        .iter()
-                        .find(|(i, _)| *i == index)
-                        .map(|(_, rect)| rect.left_bottom())
-                })
-                .unwrap_or_else(|| {
+            let focused_area = ui.ctx().memory(|memory| memory.focused()).and_then(|id| {
+                self.document
+                    .areas
+                    .iter()
+                    .find(|area| self.area_toggle_id(&area.id) == id)
+            });
+            let (anchor, target) = if let Some(area) = focused_area {
+                (
+                    self.area_bar(page, zoom, area.top).left_bottom(),
+                    SheetMenuTarget::Area(area.id.clone()),
+                )
+            } else if let Some((index, rect)) =
+                regions.iter().find(|(i, _)| Some(*i) == self.selected)
+            {
+                (
+                    rect.left_bottom(),
+                    SheetMenuTarget::Region(self.document.sheet.regions[*index].source_id.clone()),
+                )
+            } else {
+                (
                     page.min
                         + ((self.position_for_insert() - self.document.origin) + vec2(25., 26.))
-                            * zoom
-                })
-                .clamp(visible.min, visible.max);
+                            * zoom,
+                    SheetMenuTarget::Blank,
+                )
+            };
             let menu = SheetMenu {
-                anchor,
+                anchor: anchor.clamp(visible.min, visible.max),
                 at: self.position_for_insert(),
-                target: selected.map_or(SheetMenuTarget::Blank, |index| {
-                    SheetMenuTarget::Region(self.document.sheet.regions[index].source_id.clone())
-                }),
+                target,
             };
             ui.ctx().data_mut(|data| data.insert_temp(id, menu));
             egui::Popup::open_id(ui.ctx(), id);
@@ -8259,17 +8271,22 @@ impl Workbench {
             }
         }
         if group {
-            ui.menu_button("Выровнять", |ui| {
-                if ui.button("По верхнему краю").clicked() {
-                    ui.close();
-                    self.align_selected(true);
-                }
-                if ui.button("По левому краю").clicked() {
-                    ui.close();
-                    self.align_selected(false);
-                }
+            ui.add_enabled_ui(editable, |ui| {
+                ui.menu_button("Выровнять", |ui| {
+                    if ui.button("По верхнему краю").clicked() {
+                        ui.close();
+                        self.align_selected(true);
+                    }
+                    if ui.button("По левому краю").clicked() {
+                        ui.close();
+                        self.align_selected(false);
+                    }
+                });
             });
-            if ui.button("Раздвинуть перекрытия вниз").clicked() {
+            if ui
+                .add_enabled(editable, egui::Button::new("Раздвинуть перекрытия вниз"))
+                .clicked()
+            {
                 ui.close();
                 self.separate_selected_overlaps();
                 return;
@@ -8649,7 +8666,7 @@ impl Workbench {
             ui.painter().text(
                 Pos2::new(bar.left() + 8., bar.center().y),
                 egui::Align2::LEFT_CENTER,
-                label,
+                &label,
                 FontId::proportional(11.5 * zoom),
                 ACCENT,
             );
@@ -8660,12 +8677,20 @@ impl Workbench {
             let props_rect = del_rect.translate(vec2(-21. * zoom, 0.));
             let toggle_rect =
                 Rect::from_min_max(bar.min, Pos2::new(props_rect.left() - 2., bar.bottom()));
-            let t_resp = ui.interact(
-                toggle_rect,
-                egui::Id::new(("area_toggle", self.generation, &area.id)),
-                Sense::click(),
-            );
+            let t_resp = ui.interact(toggle_rect, self.area_toggle_id(&area.id), Sense::click());
+            t_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str())
+            });
+            if t_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    toggle_rect.shrink(2.),
+                    2.,
+                    Stroke::new(1.5_f32, ACCENT),
+                    StrokeKind::Inside,
+                );
+            }
             if t_resp.clicked() {
+                t_resp.request_focus();
                 toggle_area_id = Some(area.id.clone());
             }
             if ui
@@ -12259,16 +12284,80 @@ mod tests {
     }
 
     #[test]
+    fn sheet_context_menu_targets_the_keyboard_focused_area() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-region-geometry.xmcd"),
+                "Проверка области".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        app.select(0);
+        let area_id = app.document.areas[0].id.clone();
+        let focus_id = app.area_toggle_id(&area_id);
+        let frame = |app: &mut Workbench, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(880., 760.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.workspace(ctx),
+            );
+        };
+        frame(&mut app, Vec::new());
+        let pos = Pos2::new(
+            120.,
+            (app.document.areas[0].top - app.document.origin.y + 30.) * NORMAL_ZOOM,
+        );
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(ctx.memory(|memory| memory.has_focus(focus_id)));
+        assert!(!app.document.areas[0].collapsed);
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::F10,
+                physical_key: Some(Key::F10),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        let menu = ctx
+            .data(|data| data.get_temp::<SheetMenu>(app.sheet_menu_id()))
+            .unwrap();
+        assert_eq!(menu.target, SheetMenuTarget::Area(area_id));
+        assert!(!app.document.areas[0].collapsed);
+        assert_eq!(app.undo_stack.len(), 1);
+    }
+
+    #[test]
     fn sheet_context_menu_disables_destructive_commands_for_protected_selection() {
         let ctx = egui::Context::default();
         let mut app = Workbench::new(&ctx, None).unwrap();
         let first = app
             .document
-            .insert(Pos2::new(25., 35.), editing::NewRegion::Text("Первый"))
+            .insert(Pos2::new(75., 35.), editing::NewRegion::Text("Первый"))
             .unwrap();
         let second = app
             .document
-            .insert(Pos2::new(25., 95.), editing::NewRegion::Text("Второй"))
+            .insert(Pos2::new(25., 40.), editing::NewRegion::Text("Второй"))
             .unwrap();
         let id = app.document.sheet.regions[second].source_id.clone();
         app.apply_region_properties(&RegionPropertiesDialog {
@@ -12326,6 +12415,7 @@ mod tests {
         let undo_count = app.undo_stack.len();
         click(&mut app, "Вырезать");
         click(&mut app, "Удалить регионы");
+        click(&mut app, "Раздвинуть перекрытия вниз");
         assert!(app.error.is_none());
         assert_eq!(app.document.xml, before);
         assert_eq!(app.undo_stack.len(), undo_count);
