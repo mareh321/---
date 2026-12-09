@@ -2623,6 +2623,32 @@ impl Workbench {
         true
     }
 
+    fn route_sheet_history(&mut self, ctx: &egui::Context) -> bool {
+        let redo = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key: Key::Z,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl => Some(modifiers.shift),
+                egui::Event::Key {
+                    key: Key::Y,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.ctrl => Some(true),
+                _ => None,
+            })
+        });
+        match redo {
+            Some(false) => self.undo(),
+            Some(true) => self.redo(),
+            None => return false,
+        }
+        true
+    }
+
     fn select_all_regions(&mut self) {
         self.selected_ids = self
             .region_search_results("")
@@ -10269,34 +10295,25 @@ impl Workbench {
             && !self.chart_zoom.as_ref().is_some_and(|zoom| zoom.selecting)
         {
             self.route_sheet_typing(ctx);
-            let area_clipboard = self.insertion.is_none()
-                && !self.tool_search.is_blocking_sheet(ctx)
-                && !egui::Popup::is_id_open(ctx, self.sheet_menu_id())
-                && self.route_area_clipboard(ctx);
-            if area_clipboard {
-                ctx.request_repaint();
-            } else if self.insertion.is_none()
-                && !ctx.wants_keyboard_input()
+            if self.insertion.is_none()
                 && !self.tool_search.is_blocking_sheet(ctx)
                 && !egui::Popup::is_id_open(ctx, self.sheet_menu_id())
             {
-                if self.route_sheet_clipboard(ctx) {
+                let area_focused = self.focused_area(ctx).is_some();
+                let sheet_focused = !ctx.wants_keyboard_input();
+                if self.route_area_clipboard(ctx)
+                    || (sheet_focused && self.route_sheet_clipboard(ctx))
+                    || ((area_focused || sheet_focused) && self.route_sheet_history(ctx))
+                {
                     ctx.request_repaint();
-                } else if ctx
-                    .input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::A))
-                {
-                    self.select_all_regions();
-                } else if ctx
-                    .input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::Z))
-                {
-                    self.undo();
-                } else if ctx.input(|i| {
-                    i.modifiers.ctrl
-                        && (i.key_pressed(Key::Y) || (i.modifiers.shift && i.key_pressed(Key::Z)))
-                }) {
-                    self.redo();
-                } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                    self.remove_selected(false, ctx);
+                } else if sheet_focused {
+                    if ctx
+                        .input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(Key::A))
+                    {
+                        self.select_all_regions();
+                    } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                        self.remove_selected(false, ctx);
+                    }
                 }
             }
             if self.sheet_commands_available(ctx)
@@ -12508,6 +12525,59 @@ mod tests {
                 .input_value(source.document.by_id("6").unwrap()),
             Some(7.)
         );
+    }
+
+    #[test]
+    fn focused_area_history_uses_the_modifiers_on_each_shortcut() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-region-geometry.xmcd"),
+                "Область".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let original = app.document.xml.clone();
+        app.toggle_area(&ctx, "1");
+        let expanded = app.document.xml.clone();
+        assert_ne!(original, expanded);
+        let focus_id = app.area_toggle_id("1");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.update(ctx, &[], false, |_| {});
+        });
+        ctx.memory_mut(|memory| memory.request_focus(focus_id));
+
+        for (key, modifiers, expected) in [
+            (Key::Z, egui::Modifiers::CTRL, &original),
+            (Key::Y, egui::Modifiers::CTRL, &expanded),
+            (Key::Z, egui::Modifiers::CTRL, &original),
+            (
+                Key::Z,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                &expanded,
+            ),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: [true, false]
+                        .into_iter()
+                        .map(|pressed| egui::Event::Key {
+                            key,
+                            physical_key: Some(key),
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            );
+            assert_eq!(&app.document.xml, expected);
+            assert!(ctx.memory(|memory| memory.has_focus(focus_id)));
+        }
     }
 
     #[test]
