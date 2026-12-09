@@ -8080,6 +8080,22 @@ impl Workbench {
             return;
         }
 
+        if egui::Popup::is_id_open(ui.ctx(), id) {
+            let menu = ui.ctx().data(|data| data.get_temp::<SheetMenu>(id));
+            if let Some(SheetMenu {
+                target: SheetMenuTarget::Area(area_id),
+                ..
+            }) = menu
+            {
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                    egui::Popup::close_id(ui.ctx(), id);
+                    ui.ctx()
+                        .memory_mut(|memory| memory.request_focus(self.area_toggle_id(&area_id)));
+                    return;
+                }
+            }
+        }
+
         let visible = page.intersect(ui.clip_rect());
         if !visible.is_positive() {
             return;
@@ -12556,6 +12572,27 @@ mod tests {
         assert_eq!(menu.target, SheetMenuTarget::Area(area_id));
         assert!(!app.document.areas[0].collapsed);
         assert_eq!(app.undo_stack.len(), 1);
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!egui::Popup::is_id_open(&ctx, app.sheet_menu_id()));
+        assert!(ctx.memory(|memory| memory.has_focus(focus_id)));
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Cut],
+                ..Default::default()
+            },
+            |ctx| app.update(ctx, &[], false, |_| {}),
+        );
+        assert!(app.document.areas.is_empty());
+        assert_eq!(app.undo_stack.len(), 2);
     }
 
     #[test]
