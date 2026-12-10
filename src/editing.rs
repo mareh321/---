@@ -2195,6 +2195,44 @@ impl Plot3dSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AreaDisplay {
+    pub show_border: bool,
+    pub show_icon: bool,
+    pub show_title: bool,
+}
+
+impl Default for AreaDisplay {
+    fn default() -> Self {
+        Self {
+            show_border: true,
+            show_icon: true,
+            show_title: true,
+        }
+    }
+}
+
+impl AreaDisplay {
+    fn from_xml(node: Xml<'_, '_>) -> Self {
+        Self {
+            show_border: node.attribute("show-border") != Some("false"),
+            show_icon: node.attribute("show-icon") != Some("false"),
+            show_title: node.attribute("show-title") != Some("false"),
+        }
+    }
+
+    fn write_to_tag(self, mut tag: String) -> String {
+        for (attribute, visible) in [
+            ("show-border", self.show_border),
+            ("show-icon", self.show_icon),
+            ("show-title", self.show_title),
+        ] {
+            tag = set_xml_attr(&tag, attribute, if visible { "true" } else { "false" });
+        }
+        tag
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AreaSpec {
     pub id: String,
@@ -2202,6 +2240,7 @@ pub struct AreaSpec {
     pub top: f32,
     pub bottom: f32,
     pub collapsed: bool,
+    pub display: AreaDisplay,
 }
 
 impl AreaSpec {
@@ -2214,14 +2253,19 @@ impl AreaSpec {
     }
 
     fn xml(&self) -> String {
-        format!(
+        let tag = format!(
             "<ls:area xmlns:ls=\"{LIST_NS}\" id=\"{}\" title=\"{}\" top=\"{}\" bottom=\"{}\" collapsed=\"{}\"/>",
             escape(&self.id),
             escape(self.title.trim()),
             self.top.clamp(0., 1_000_000.),
             self.bottom.clamp(0., 1_000_000.),
             if self.collapsed { "true" } else { "false" }
-        )
+        );
+        if self.display == AreaDisplay::default() {
+            tag
+        } else {
+            self.display.write_to_tag(tag)
+        }
     }
 }
 
@@ -2649,6 +2693,7 @@ pub fn areas(xml: &str) -> Calc<Vec<AreaSpec>> {
             top,
             bottom: bottom.max(top + 20.),
             collapsed: node.attribute("collapsed") == Some("true"),
+            display: AreaDisplay::from_xml(node),
         });
     }
     result.sort_by(|a, b| a.top.total_cmp(&b.top));
@@ -2670,6 +2715,7 @@ pub fn insert_area(xml: &str, title: &str, top: f32, bottom: f32) -> Calc<(Strin
         top,
         bottom,
         collapsed: false,
+        display: AreaDisplay::default(),
     };
     Ok((append_area(xml, &spec)?, id))
 }
@@ -2758,6 +2804,23 @@ pub fn update_area(xml: &str, id: &str, title: &str, top: f32, bottom: f32) -> C
     let mut tag = set_xml_attr(&xml[start..end], "title", title);
     tag = set_xml_attr(&tag, "top", &top.to_string());
     tag = set_xml_attr(&tag, "bottom", &bottom.to_string());
+    patch(xml, vec![(start..end, tag)])
+}
+
+pub fn set_area_display(xml: &str, id: &str, display: AreaDisplay) -> Calc<String> {
+    let doc = document(xml)?;
+    let node = elements(doc.root_element())
+        .find(|&node| named(node, WS, "pointReleaseData"))
+        .and_then(|point| {
+            elements(point)
+                .find(|&node| named(node, LIST_NS, "area") && node.attribute("id") == Some(id))
+        })
+        .ok_or("область не найдена")?;
+    if AreaDisplay::from_xml(node) == display {
+        return Ok(xml.into());
+    }
+    let (start, end) = region_open_range(xml, node)?;
+    let tag = display.write_to_tag(xml[start..end].to_owned());
     patch(xml, vec![(start..end, tag)])
 }
 
@@ -6004,6 +6067,31 @@ mod tests {
         };
         let xml2 = replace_plot3d(&xml, &id, &updated).unwrap();
         assert_eq!(plots3d(&xml2).unwrap().get(&id), Some(&updated));
+    }
+
+    #[test]
+    fn area_display_survives_clipboard_toggling_and_geometry_updates() {
+        let source = include_str!("../fixtures/editor-region-geometry.xmcd");
+        assert_eq!(areas(source).unwrap()[0].display, AreaDisplay::default());
+        let display = AreaDisplay {
+            show_icon: false,
+            show_title: false,
+            ..AreaDisplay::default()
+        };
+        let changed = set_area_display(source, "1", display).unwrap();
+        assert_eq!(set_area_display(&changed, "1", display).unwrap(), changed);
+        assert!(set_area_display(&changed, "999", display).is_err());
+        let changed = update_area(&changed, "1", "Проверка", 380., 500.).unwrap();
+        let changed = toggle_area(&changed, "1").unwrap();
+        let payload = encode_area_clipboard(&changed, "1").unwrap();
+        let (pasted, _) = paste_area_clipboard(crate::BLANK, &payload, 42., 100.).unwrap();
+        let pasted = areas(&pasted).unwrap().remove(0);
+        assert_eq!(pasted.display, display);
+        assert_eq!(pasted.title, "Проверка");
+        assert_eq!(
+            (pasted.top, pasted.bottom, pasted.collapsed),
+            (100., 220., false)
+        );
     }
 
     #[test]

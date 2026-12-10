@@ -1840,6 +1840,7 @@ struct AreaDialog {
     title: String,
     top: f32,
     height: f32,
+    display: editing::AreaDisplay,
     error: Option<String>,
 }
 
@@ -1850,6 +1851,7 @@ impl AreaDialog {
             title: area.title.clone(),
             top: area.top,
             height: area.bottom - area.top,
+            display: area.display,
             error: None,
         }
     }
@@ -3782,6 +3784,12 @@ impl Workbench {
                 ui.label("Высота:");
                 ui.add(egui::DragValue::new(&mut dlg.height).range(30.0..=5000.0));
             });
+            if dlg.id.is_some() {
+                ui.separator();
+                ui.checkbox(&mut dlg.display.show_border, "Показывать границы");
+                ui.checkbox(&mut dlg.display.show_icon, "Показывать значок");
+                ui.checkbox(&mut dlg.display.show_title, "Показывать название");
+            }
             if let Some(err) = &dlg.error {
                 ui.label(RichText::new(err).color(ERROR_DARK));
             }
@@ -3802,6 +3810,7 @@ impl Workbench {
             let bottom = dlg.top + dlg.height;
             let changed = if let Some(id) = &dlg.id {
                 editing::update_area(&self.document.xml, id, &dlg.title, dlg.top, bottom)
+                    .and_then(|xml| editing::set_area_display(&xml, id, dlg.display))
                     .and_then(|xml| self.document.rebuild(&xml, None))
                     .map(|candidate| self.document = candidate)
             } else {
@@ -6178,6 +6187,7 @@ impl Workbench {
                         title: "Область расчёта".into(),
                         top: self.position_for_insert().y,
                         height: 180.0,
+                        display: editing::AreaDisplay::default(),
                         error: None,
                     });
                 }
@@ -8776,7 +8786,7 @@ impl Workbench {
         for area in &self.document.areas {
             let bar = self.area_bar(page, zoom, area.top);
             let y_bot = page.min.y + ((area.bottom - self.document.origin.y) + 26.) * zoom;
-            if !area.collapsed && y_bot > bar.bottom() {
+            if area.display.show_border && !area.collapsed && y_bot > bar.bottom() {
                 let body_rect = Rect::from_min_max(
                     Pos2::new(bar.left(), bar.bottom()),
                     Pos2::new(bar.right(), y_bot),
@@ -8788,26 +8798,45 @@ impl Workbench {
                     StrokeKind::Inside,
                 );
             }
+            let header_stroke = if area.display.show_border {
+                Stroke::new(1.0_f32, ACCENT)
+            } else {
+                Stroke::NONE
+            };
             ui.painter().rect(
                 bar,
                 4.,
                 Color32::from_rgb(232, 241, 253),
-                Stroke::new(1.0_f32, ACCENT),
+                header_stroke,
                 StrokeKind::Inside,
             );
             let arrow = if area.collapsed { "▸" } else { "▾" };
-            let label = if area.collapsed {
-                format!("{arrow}  {} (свёрнуто)", area.title)
+            let title = if area.collapsed {
+                format!("{} (свёрнуто)", area.title)
             } else {
-                format!("{arrow}  {}", area.title)
+                area.title.clone()
             };
-            ui.painter().text(
-                Pos2::new(bar.left() + 8., bar.center().y),
-                egui::Align2::LEFT_CENTER,
-                &label,
-                FontId::proportional(11.5 * zoom),
-                ACCENT,
-            );
+            let mut text_x = bar.left() + 8.;
+            let font = FontId::proportional(11.5 * zoom);
+            if area.display.show_icon {
+                let icon_rect = ui.painter().text(
+                    Pos2::new(text_x, bar.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    arrow,
+                    font.clone(),
+                    ACCENT,
+                );
+                text_x = icon_rect.right() + 5. * zoom;
+            }
+            if area.display.show_title {
+                ui.painter().text(
+                    Pos2::new(text_x, bar.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &title,
+                    font,
+                    ACCENT,
+                );
+            }
             let del_rect = Rect::from_min_max(
                 Pos2::new(bar.right() - 22. * zoom, bar.top() + 2.),
                 Pos2::new(bar.right() - 4., bar.bottom() - 2.),
@@ -8815,9 +8844,11 @@ impl Workbench {
             let props_rect = del_rect.translate(vec2(-21. * zoom, 0.));
             let toggle_rect =
                 Rect::from_min_max(bar.min, Pos2::new(props_rect.left() - 2., bar.bottom()));
-            let t_resp = ui.interact(toggle_rect, self.area_toggle_id(&area.id), Sense::click());
+            let t_resp = ui
+                .interact(toggle_rect, self.area_toggle_id(&area.id), Sense::click())
+                .on_hover_text(&title);
             t_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_str())
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title.as_str())
             });
             if t_resp.has_focus() {
                 ui.painter().rect_stroke(
@@ -12525,6 +12556,110 @@ mod tests {
                 .input_value(source.document.by_id("6").unwrap()),
             Some(7.)
         );
+    }
+
+    #[test]
+    fn area_properties_offer_independent_display_controls() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-region-geometry.xmcd"),
+                "Свойства области".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let original = app.document.xml.clone();
+        let original_display = app.document.areas[0].display;
+        assert_eq!(original_display, editing::AreaDisplay::default());
+        app.area_dialog = Some(AreaDialog::for_area(&app.document.areas[0]));
+        let raw = |events| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 680.))),
+            events,
+            ..Default::default()
+        };
+        let frame =
+            |app: &mut Workbench, events| ctx.run(raw(events), |ctx| app.area_setup_dialog(ctx));
+        let click = |app: &mut Workbench, caption: &str| {
+            let output = frame(app, Vec::new());
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == caption => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Нет элемента «{caption}»"));
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let _ = frame(&mut app, Vec::new());
+        for (caption, visible) in [
+            ("Показывать границы", (false, true, true)),
+            ("Показывать значок", (false, false, true)),
+            ("Показывать название", (false, false, false)),
+        ] {
+            click(&mut app, caption);
+            let display = app.area_dialog.as_ref().unwrap().display;
+            assert_eq!(
+                (display.show_border, display.show_icon, display.show_title),
+                visible
+            );
+        }
+        click(&mut app, "Применить");
+        assert!(app.area_dialog.is_none());
+        let display = app.document.areas[0].display;
+        assert!(!display.show_border && !display.show_icon && !display.show_title);
+        assert!(app.document.areas[0].collapsed);
+        assert_eq!(app.undo_stack.len(), 1);
+        let saved = app.document.export().unwrap();
+        let reopened = Worksheet::load(&saved, "Область".into(), None).unwrap();
+        assert_eq!(reopened.areas[0].display, display);
+        let sheet = ctx.run(raw(Vec::new()), |ctx| app.workspace(ctx));
+        assert!(!sheet.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Свёрнутая область (свёрнуто)" || text.galley.text() == "▸")
+        }));
+        let header = Pos2::new(
+            120.,
+            (app.document.areas[0].top - app.document.origin.y + 30.) * NORMAL_ZOOM,
+        );
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                raw(vec![
+                    egui::Event::PointerMoved(header),
+                    egui::Event::PointerButton {
+                        pos: header,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ctx| app.workspace(ctx),
+            );
+        }
+        let target = ctx
+            .data(|data| data.get_temp::<SheetMenu>(app.sheet_menu_id()))
+            .unwrap()
+            .target;
+        assert_eq!(target, SheetMenuTarget::Area("1".into()));
+        app.undo();
+        assert_eq!(app.document.xml, original);
+        assert_eq!(app.document.areas[0].display, original_display);
     }
 
     #[test]
