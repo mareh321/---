@@ -860,6 +860,9 @@ impl Worksheet {
 
     fn require_region_edit(&self, index: usize) -> Calc<()> {
         let region = self.sheet.regions.get(index).ok_or("Регион не найден")?;
+        if !region.imported {
+            editing::require_unlocked_position(&self.areas, region.visual.top)?;
+        }
         if region.visual.properties.protected {
             return Err(format!(
                 "Регион #{} защищён. Снимите защиту в свойствах региона.",
@@ -2178,10 +2181,11 @@ impl Workbench {
 
     fn selection_is_editable(&self) -> bool {
         !self.selected_ids.is_empty()
-            && !self.document.sheet.regions.iter().any(|region| {
-                !region.imported
-                    && region.visual.properties.protected
-                    && self.selected_ids.contains(&region.source_id)
+            && self.selected_ids.iter().all(|id| {
+                self.document
+                    .by_id(id)
+                    .and_then(|index| self.document.require_region_edit(index))
+                    .is_ok()
             })
     }
 
@@ -2820,7 +2824,7 @@ impl Workbench {
         let mut count = 0;
         for index in self.region_search_results("") {
             let region = &self.document.sheet.regions[index];
-            if region.visual.properties.protected {
+            if self.document.require_region_edit(index).is_err() {
                 continue;
             }
             let Some(text) = region.text.as_deref().filter(|text| text.contains(query)) else {
@@ -3050,13 +3054,12 @@ impl Workbench {
                                     action = Some(SheetSearchAction::Page(page.top_y));
                                 }
                                 if let Some(index) = page.break_region {
-                                    let region = &self.document.sheet.regions[index];
                                     if ui.button("Ручной разрыв").clicked() {
                                         action = Some(SheetSearchAction::ShowDefinition(index));
                                     }
                                     if ui
                                         .add_enabled(
-                                            !region.visual.properties.protected,
+                                            self.document.require_region_edit(index).is_ok(),
                                             egui::Button::new("Удалить разрыв"),
                                         )
                                         .clicked()
@@ -5587,7 +5590,7 @@ impl Workbench {
         };
         if !ui
             .add_enabled(
-                available && !region.visual.properties.protected,
+                available && self.document.require_region_edit(index).is_ok(),
                 egui::Button::new(label),
             )
             .on_disabled_hover_text("Завершите текущую правку и проверьте защиту региона")
@@ -6824,7 +6827,7 @@ impl Workbench {
         let region = self.document.sheet.regions.get(index)?;
         if region.imported
             || region.visual.graphical
-            || region.visual.properties.protected
+            || self.document.require_region_edit(index).is_err()
             || region.is_page_break()
             || region.label == "Ссылка"
         {
@@ -8005,7 +8008,7 @@ impl Workbench {
             && !region.visual.graphical
             && !region.is_page_break()
             && region.label != "Ссылка";
-        if region.visual.properties.protected
+        if self.document.require_region_edit(index).is_err()
             || (!plot && !text && !self.document.images.contains_key(&index))
         {
             self.resize_drag = None;
@@ -8085,6 +8088,28 @@ impl Workbench {
         if self.document.toggle_area(id).is_ok() {
             self.record_undo(before);
             ctx.request_repaint();
+        }
+    }
+
+    fn set_area_locked(&mut self, ctx: &egui::Context, id: &str, locked: bool) {
+        let changed = editing::set_area_locked(&self.document.xml, id, locked)
+            .and_then(|xml| self.document.rebuild(&xml, None));
+        match changed {
+            Ok(candidate) => {
+                let before = self.document.snapshot();
+                self.document = candidate;
+                self.record_undo(before);
+                self.error = None;
+                self.status = if locked {
+                    "Область заблокирована"
+                } else {
+                    "Область разблокирована"
+                }
+                .into();
+                ctx.memory_mut(|memory| memory.request_focus(self.area_toggle_id(id)));
+                ctx.request_repaint();
+            }
+            Err(error) => self.error = Some(error),
         }
     }
 
@@ -8243,6 +8268,7 @@ impl Workbench {
                         other.id != *id && other.intersects_band(area.top, area.bottom)
                     });
                     let cut_allowed = copy_allowed
+                        && !area.locked
                         && !self.document.sheet.regions.iter().any(|region| {
                             !region.imported
                                 && region.visual.properties.protected
@@ -8260,15 +8286,32 @@ impl Workbench {
                     {
                         ui.close();
                         self.copy_area_to_clipboard(ui.ctx(), id, false);
-                    } else if ui.button("Свойства области…").clicked() {
+                    } else if ui
+                        .add_enabled(!area.locked, egui::Button::new("Свойства области…"))
+                        .clicked()
+                    {
                         ui.close();
                         self.area_dialog = Some(AreaDialog::for_area(area));
                     } else if ui
-                        .button(if area.collapsed {
-                            "Развернуть область"
+                        .button(if area.locked {
+                            "Разблокировать область"
                         } else {
-                            "Свернуть область"
+                            "Блокировать область"
                         })
+                        .clicked()
+                    {
+                        let locked = !area.locked;
+                        ui.close();
+                        self.set_area_locked(ui.ctx(), id, locked);
+                    } else if ui
+                        .add_enabled(
+                            !area.locked,
+                            egui::Button::new(if area.collapsed {
+                                "Развернуть область"
+                            } else {
+                                "Свернуть область"
+                            }),
+                        )
                         .clicked()
                     {
                         ui.close();
@@ -8404,7 +8447,7 @@ impl Workbench {
             if let Some(image) = self.document.images.get(&index) {
                 if ui
                     .add_enabled(
-                        !region.visual.properties.protected,
+                        self.document.require_region_edit(index).is_ok(),
                         egui::Button::new(format!(
                             "Исходный размер · {} × {}",
                             image.width, image.height
@@ -8439,12 +8482,8 @@ impl Workbench {
                 self.separate_selected_overlaps();
                 return;
             }
-        } else if self.document.sheet.regions[index]
-            .visual
-            .properties
-            .protected
-        {
-            ui.label("Регион защищён от правки");
+        } else if let Err(message) = self.document.require_region_edit(index) {
+            ui.label(message);
         } else if self.document.plots.contains_key(&index) {
             if ui.button("Формат…").clicked() {
                 ui.close();
@@ -8811,11 +8850,14 @@ impl Workbench {
                 StrokeKind::Inside,
             );
             let arrow = if area.collapsed { "▸" } else { "▾" };
-            let title = if area.collapsed {
+            let mut title = if area.collapsed {
                 format!("{} (свёрнуто)", area.title)
             } else {
                 area.title.clone()
             };
+            if area.locked {
+                title.push_str(" · заблокирована");
+            }
             let mut text_x = bar.left() + 8.;
             let font = FontId::proportional(11.5 * zoom);
             if area.display.show_icon {
@@ -8860,17 +8902,25 @@ impl Workbench {
             }
             if t_resp.clicked() {
                 t_resp.request_focus();
-                toggle_area_id = Some(area.id.clone());
+                if !area.locked {
+                    toggle_area_id = Some(area.id.clone());
+                }
             }
             if ui
-                .put(props_rect, egui::Button::new("⋯").small())
+                .add_enabled_ui(!area.locked, |ui| {
+                    ui.put(props_rect, egui::Button::new("⋯").small())
+                })
+                .inner
                 .on_hover_text("Свойства области…")
                 .clicked()
             {
                 self.area_dialog = Some(AreaDialog::for_area(area));
             }
             if ui
-                .put(del_rect, egui::Button::new("×").small())
+                .add_enabled_ui(!area.locked, |ui| {
+                    ui.put(del_rect, egui::Button::new("×").small())
+                })
+                .inner
                 .on_hover_text("Удалить границу области (регионы сохранятся)")
                 .clicked()
             {
@@ -12447,6 +12497,34 @@ mod tests {
         app.undo();
         assert!(app.document.areas[0].collapsed);
         assert_eq!(app.document.xml, before);
+
+        click(&mut app, pos, egui::PointerButton::Secondary);
+        let popup = frame(&mut app, Vec::new());
+        click(
+            &mut app,
+            caption_position(&popup, "Блокировать область").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.document.areas[0].locked);
+        click(&mut app, pos, egui::PointerButton::Secondary);
+        let popup = frame(&mut app, Vec::new());
+        click(
+            &mut app,
+            caption_position(&popup, "Развернуть область").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.document.areas[0].collapsed);
+        let popup = frame(&mut app, Vec::new());
+        click(
+            &mut app,
+            caption_position(&popup, "Разблокировать область").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(!app.document.areas[0].locked);
+        app.undo();
+        assert!(app.document.areas[0].locked);
+        app.undo();
+        assert_eq!(app.document.xml, before);
     }
 
     #[test]
@@ -12556,6 +12634,40 @@ mod tests {
                 .input_value(source.document.by_id("6").unwrap()),
             Some(7.)
         );
+    }
+
+    #[test]
+    fn area_lock_persists_on_reopen_and_undo_preserves_input() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let source = include_str!("../fixtures/editor-region-geometry.xmcd");
+        let (xml, id) = editing::insert_area(source, "Вход", 180., 240.).unwrap();
+        app.replace(Worksheet::load(&xml, "Проверка".into(), None).unwrap());
+        let input = app.document.by_id("3").unwrap();
+        app.document.update_input(input, Some(5.)).unwrap();
+        app.set_area_locked(&ctx, &id, true);
+        assert_eq!(app.undo_stack.len(), 1);
+        assert_eq!(app.document.sheet.input_value(input), Some(5.));
+        assert!(app.document.update_input(input, Some(7.)).is_err());
+        let copy = app.document.export().unwrap();
+        let mut reopened = Worksheet::load(&copy, "Копия".into(), None).unwrap();
+        assert!(reopened
+            .areas
+            .iter()
+            .any(|area| area.id == id && area.locked));
+        let input = reopened.by_id("3").unwrap();
+        assert!(reopened.update_input(input, Some(7.)).is_err());
+        assert_eq!(
+            reopened
+                .sheet
+                .display(reopened.by_id("4").unwrap())
+                .unwrap(),
+            "25"
+        );
+        app.undo();
+        assert_eq!(app.document.xml, xml);
+        assert_eq!(app.document.sheet.input_value(input), Some(5.));
+        app.document.update_input(input, Some(7.)).unwrap();
     }
 
     #[test]

@@ -2240,6 +2240,7 @@ pub struct AreaSpec {
     pub top: f32,
     pub bottom: f32,
     pub collapsed: bool,
+    pub locked: bool,
     pub display: AreaDisplay,
 }
 
@@ -2261,12 +2262,29 @@ impl AreaSpec {
             self.bottom.clamp(0., 1_000_000.),
             if self.collapsed { "true" } else { "false" }
         );
+        let tag = if self.locked {
+            set_xml_attr(&tag, "locked", "true")
+        } else {
+            tag
+        };
         if self.display == AreaDisplay::default() {
             tag
         } else {
             self.display.write_to_tag(tag)
         }
     }
+}
+
+const AREA_LOCKED: &str = "Область заблокирована. Разблокируйте её через меню заголовка.";
+
+pub fn require_unlocked_position(areas: &[AreaSpec], top: f32) -> Calc<()> {
+    if areas
+        .iter()
+        .any(|area| area.locked && area.contains_top(top))
+    {
+        return Err(AREA_LOCKED.into());
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2654,6 +2672,7 @@ pub fn plots3d(xml: &str) -> Calc<std::collections::HashMap<String, Plot3dSpec>>
 pub fn replace_plot3d(xml: &str, id: &str, spec: &Plot3dSpec) -> Calc<String> {
     let doc = document(xml)?;
     let root = doc.root_element();
+    require_unlocked_region_by_id(root, id)?;
     let data = spec.xml(id);
     if let Some(point) = elements(root).find(|&n| named(n, WS, "pointReleaseData")) {
         if let Some(node) = elements(point)
@@ -2674,25 +2693,49 @@ pub fn replace_plot3d(xml: &str, id: &str, spec: &Plot3dSpec) -> Calc<String> {
     )
 }
 
+fn area_nodes<'a, 'input>(root: Xml<'a, 'input>) -> impl Iterator<Item = Xml<'a, 'input>> {
+    elements(root)
+        .find(|&node| named(node, WS, "pointReleaseData"))
+        .into_iter()
+        .flat_map(elements)
+        .filter(|&node| named(node, LIST_NS, "area"))
+}
+
+fn area_bounds(node: Xml<'_, '_>) -> (f32, f32) {
+    let top = parse_coord(node, "top").unwrap_or(0.);
+    let bottom = parse_coord(node, "bottom").unwrap_or(top + 120.);
+    (top, bottom.max(top + 20.))
+}
+
+fn area_is_locked(node: Xml<'_, '_>) -> bool {
+    node.attribute("locked") == Some("true")
+}
+
+fn require_unlocked_xml_position(root: Xml<'_, '_>, top: f32) -> Calc<()> {
+    if area_nodes(root).any(|node| {
+        let (start, end) = area_bounds(node);
+        area_is_locked(node) && (start..=end).contains(&top)
+    }) {
+        return Err(AREA_LOCKED.into());
+    }
+    Ok(())
+}
+
 pub fn areas(xml: &str) -> Calc<Vec<AreaSpec>> {
     let doc = document(xml)?;
     let mut result = Vec::new();
-    let Some(point) = elements(doc.root_element()).find(|&n| named(n, WS, "pointReleaseData"))
-    else {
-        return Ok(result);
-    };
-    for node in elements(point).filter(|&n| named(n, LIST_NS, "area")) {
+    for node in area_nodes(doc.root_element()) {
         let Some(id) = node.attribute("id") else {
             continue;
         };
-        let top = parse_coord(node, "top").unwrap_or(0.);
-        let bottom = parse_coord(node, "bottom").unwrap_or(top + 120.);
+        let (top, bottom) = area_bounds(node);
         result.push(AreaSpec {
             id: id.into(),
             title: node.attribute("title").unwrap_or("Область").into(),
             top,
-            bottom: bottom.max(top + 20.),
+            bottom,
             collapsed: node.attribute("collapsed") == Some("true"),
+            locked: area_is_locked(node),
             display: AreaDisplay::from_xml(node),
         });
     }
@@ -2715,6 +2758,7 @@ pub fn insert_area(xml: &str, title: &str, top: f32, bottom: f32) -> Calc<(Strin
         top,
         bottom,
         collapsed: false,
+        locked: false,
         display: AreaDisplay::default(),
     };
     Ok((append_area(xml, &spec)?, id))
@@ -2753,13 +2797,12 @@ fn append_area(xml: &str, spec: &AreaSpec) -> Calc<String> {
 
 pub fn toggle_area(xml: &str, area_id: &str) -> Calc<String> {
     let doc = document(xml)?;
-    let Some(point) = elements(doc.root_element()).find(|&n| named(n, WS, "pointReleaseData"))
-    else {
-        return Err("область не найдена".into());
-    };
-    let node = elements(point)
-        .find(|&n| named(n, LIST_NS, "area") && n.attribute("id") == Some(area_id))
+    let node = area_nodes(doc.root_element())
+        .find(|node| node.attribute("id") == Some(area_id))
         .ok_or("область не найдена")?;
+    if area_is_locked(node) {
+        return Err(AREA_LOCKED.into());
+    }
     let (start, end) = region_open_range(xml, node)?;
     let value = if node.attribute("collapsed") == Some("true") {
         "false"
@@ -2773,6 +2816,23 @@ pub fn toggle_area(xml: &str, area_id: &str) -> Calc<String> {
             set_xml_attr(&xml[start..end], "collapsed", value),
         )],
     )
+}
+
+pub fn set_area_locked(xml: &str, area_id: &str, locked: bool) -> Calc<String> {
+    let doc = document(xml)?;
+    let node = area_nodes(doc.root_element())
+        .find(|node| node.attribute("id") == Some(area_id))
+        .ok_or("область не найдена")?;
+    if area_is_locked(node) == locked {
+        return Ok(xml.into());
+    }
+    let (start, end) = region_open_range(xml, node)?;
+    let tag = set_xml_attr(
+        &xml[start..end],
+        "locked",
+        if locked { "true" } else { "false" },
+    );
+    patch(xml, vec![(start..end, tag)])
 }
 
 pub fn update_area(xml: &str, id: &str, title: &str, top: f32, bottom: f32) -> Calc<String> {
@@ -2793,13 +2853,12 @@ pub fn update_area(xml: &str, id: &str, title: &str, top: f32, bottom: f32) -> C
         return Err("Границы области должны находиться на листе, высота — от 20".into());
     }
     let doc = document(xml)?;
-    let node = elements(doc.root_element())
-        .find(|&node| named(node, WS, "pointReleaseData"))
-        .and_then(|point| {
-            elements(point)
-                .find(|&node| named(node, LIST_NS, "area") && node.attribute("id") == Some(id))
-        })
+    let node = area_nodes(doc.root_element())
+        .find(|node| node.attribute("id") == Some(id))
         .ok_or("область не найдена")?;
+    if area_is_locked(node) {
+        return Err(AREA_LOCKED.into());
+    }
     let (start, end) = region_open_range(xml, node)?;
     let mut tag = set_xml_attr(&xml[start..end], "title", title);
     tag = set_xml_attr(&tag, "top", &top.to_string());
@@ -2809,13 +2868,12 @@ pub fn update_area(xml: &str, id: &str, title: &str, top: f32, bottom: f32) -> C
 
 pub fn set_area_display(xml: &str, id: &str, display: AreaDisplay) -> Calc<String> {
     let doc = document(xml)?;
-    let node = elements(doc.root_element())
-        .find(|&node| named(node, WS, "pointReleaseData"))
-        .and_then(|point| {
-            elements(point)
-                .find(|&node| named(node, LIST_NS, "area") && node.attribute("id") == Some(id))
-        })
+    let node = area_nodes(doc.root_element())
+        .find(|node| node.attribute("id") == Some(id))
         .ok_or("область не найдена")?;
+    if area_is_locked(node) {
+        return Err(AREA_LOCKED.into());
+    }
     if AreaDisplay::from_xml(node) == display {
         return Ok(xml.into());
     }
@@ -2826,13 +2884,12 @@ pub fn set_area_display(xml: &str, id: &str, display: AreaDisplay) -> Calc<Strin
 
 pub fn delete_area(xml: &str, area_id: &str) -> Calc<String> {
     let doc = document(xml)?;
-    let Some(point) = elements(doc.root_element()).find(|&n| named(n, WS, "pointReleaseData"))
-    else {
-        return Ok(xml.into());
-    };
     if let Some(node) =
-        elements(point).find(|&n| named(n, LIST_NS, "area") && n.attribute("id") == Some(area_id))
+        area_nodes(doc.root_element()).find(|node| node.attribute("id") == Some(area_id))
     {
+        if area_is_locked(node) {
+            return Err(AREA_LOCKED.into());
+        }
         return patch(xml, vec![(node.range(), String::new())]);
     }
     Ok(xml.into())
@@ -3326,6 +3383,7 @@ pub fn insert_region(
     }
     let left = left.clamp(0., 1_000_000.);
     let top = top.clamp(0., 1_000_000.);
+    require_unlocked_xml_position(root, top)?;
     let mut extras = Vec::new();
     let header_comment = match &region {
         NewRegion::Table(_, headers) => table_header_comment(&table_header_record(headers)),
@@ -3472,6 +3530,7 @@ pub fn replace_chart_with_options(
 ) -> Calc<String> {
     let doc = document(xml)?;
     let root = doc.root_element();
+    require_unlocked_region_by_id(root, id)?;
     let data = spec.xml_with_options(id, options);
     if let Some(point) = elements(root).find(|&n| named(n, WS, "pointReleaseData")) {
         if let Some(node) = elements(point)
@@ -3625,6 +3684,10 @@ pub fn set_region_properties_many<'a>(
         if *properties == previous {
             continue;
         }
+        require_unlocked_xml_position(
+            doc.root_element(),
+            parse_coord(region, "top").unwrap_or(0.),
+        )?;
         if properties.link != previous.link
             && !properties.link.is_empty()
             && (properties.link == id
@@ -3651,6 +3714,22 @@ fn require_unprotected(region: Xml<'_, '_>) -> Calc<()> {
             "Регион #{} защищён. Снимите защиту в свойствах региона.",
             region.attribute("region-id").unwrap_or("?")
         ));
+    }
+    require_unlocked_xml_position(
+        region.document().root_element(),
+        parse_coord(region, "top").unwrap_or(0.),
+    )
+}
+
+fn require_unlocked_region_by_id(root: Xml<'_, '_>, id: &str) -> Calc<()> {
+    if let Some(region) = elements(root)
+        .find(|&node| named(node, WS, "regions"))
+        .and_then(|container| {
+            elements(container)
+                .find(|&node| named(node, WS, "region") && node.attribute("region-id") == Some(id))
+        })
+    {
+        require_unlocked_xml_position(root, parse_coord(region, "top").unwrap_or(0.))?;
     }
     Ok(())
 }
@@ -3967,6 +4046,10 @@ pub fn move_regions(xml: &str, moves: &[(String, f32, f32)]) -> Calc<String> {
             continue;
         };
         require_unprotected(node)?;
+        require_unlocked_xml_position(
+            doc.root_element(),
+            new_top.clamp(0., MAX_REGION_COORDINATE),
+        )?;
         let range = node.range();
         let region_xml = &xml[range.clone()];
         let open_end = find_open_tag_end(region_xml).ok_or("некорректный тег region")?;
@@ -4064,6 +4147,9 @@ pub fn shift_sheet_rows(xml: &str, top: f32, height: f32, insert: bool) -> Calc<
             };
             if (new_start, new_end) == (start, end) {
                 continue;
+            }
+            if area_is_locked(node) {
+                return Err(AREA_LOCKED.into());
             }
             if new_end - new_start < 20. || !new_end.is_finite() || new_end > 2_000_000. {
                 return Err("Измените строку так, чтобы сохранить границы области".into());
@@ -4406,7 +4492,10 @@ pub fn encode_area_clipboard(xml: &str, id: &str) -> Calc<String> {
 }
 
 pub fn cut_area(xml: &str, id: &str) -> Calc<(String, Vec<String>)> {
-    let (_, ids) = area_members(xml, id)?;
+    let (area, ids) = area_members(xml, id)?;
+    if area.locked {
+        return Err(AREA_LOCKED.into());
+    }
     let xml = delete_area(&delete_regions(xml, &ids)?, id)?;
     Ok((xml, ids))
 }
@@ -4521,6 +4610,7 @@ pub fn paste_regions(
     for (item, id) in items.iter().zip(&new_ids) {
         let new_left = (base_left + item.rel_left).clamp(0., 1_000_000.);
         let new_top = (base_top + item.rel_top).clamp(0., 1_000_000.);
+        require_unlocked_xml_position(root, new_top)?;
         let mut rewritten = rewrite_region_open_tag(
             &item.xml,
             Some(id),
@@ -4737,6 +4827,7 @@ pub fn set_display_unit(xml: &str, region_id: &str, unit_expr: Option<&str>) -> 
     let region = elements(container)
         .find(|&n| named(n, WS, "region") && n.attribute("region-id") == Some(region_id))
         .ok_or("не найден регион на листе")?;
+    require_unlocked_xml_position(doc.root_element(), parse_coord(region, "top").unwrap_or(0.))?;
     let math = elements(region)
         .find(|&n| named(n, WS, "math"))
         .ok_or("единицу вывода можно задать только для формулы")?;
@@ -6067,6 +6158,29 @@ mod tests {
         };
         let xml2 = replace_plot3d(&xml, &id, &updated).unwrap();
         assert_eq!(plots3d(&xml2).unwrap().get(&id), Some(&updated));
+    }
+
+    #[test]
+    fn locked_area_rejects_sheet_edits_to_its_content_and_bounds() {
+        let source = include_str!("../fixtures/editor-region-geometry.xmcd");
+        let locked = source.replace("collapsed=\"true\"", "collapsed=\"true\" locked=\"true\"");
+        assert!(insert_region(&locked, 50., 440., NewRegion::Text("Новая заметка")).is_err());
+        assert!(resize_region(&locked, "5", 200., 60.).is_err());
+        assert!(move_regions(&locked, &[("5".into(), 50., 250.)]).is_err());
+        assert!(move_regions(&locked, &[("1".into(), 50., 430.)]).is_err());
+        assert!(delete_regions(&locked, &["5".into()]).is_err());
+        assert!(cut_area(&locked, "1").is_err());
+        assert!(delete_area(&locked, "1").is_err());
+        assert!(toggle_area(&locked, "1").is_err());
+        assert!(update_area(&locked, "1", "Новое имя", 380., 500.).is_err());
+        assert!(shift_sheet_rows(&locked, 390., 20., true).is_err());
+        assert!(insert_region(&locked, 50., 600., NewRegion::Text("За областью")).is_ok());
+        let payload = encode_area_clipboard(&locked, "1").unwrap();
+        let (pasted, _) = paste_area_clipboard(crate::BLANK, &payload, 42., 100.).unwrap();
+        assert!(areas(&pasted).unwrap()[0].locked);
+        assert!(delete_regions(&pasted, &["1".into()]).is_err());
+        let open = set_area_locked(&pasted, "1", false).unwrap();
+        assert!(delete_regions(&open, &["1".into()]).is_ok());
     }
 
     #[test]

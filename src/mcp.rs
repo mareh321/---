@@ -17,6 +17,7 @@ const SERVER_INSTRUCTIONS: &str = "Сервер MCP для инженерной 
 
 struct ActiveSheet {
     sheet: Sheet,
+    areas: Vec<editing::AreaSpec>,
     xml: String,
     name: String,
     path: Option<PathBuf>,
@@ -33,9 +34,11 @@ impl ActiveSheet {
         sheet.full();
         let precision = editing::read_sheet_precision(xml)?;
         let page_settings = editing::read_page_settings(xml)?;
+        let areas = editing::areas(xml)?;
         let disk_fingerprint = path.as_ref().map(|_| fingerprint(xml));
         Ok(Self {
             sheet,
+            areas,
             xml: xml.into(),
             name,
             path,
@@ -98,8 +101,22 @@ impl ActiveSheet {
             .iter()
             .filter(|r| !r.imported)
             .map(|r| r.visual.top + r.visual.height)
+            .chain(
+                self.areas
+                    .iter()
+                    .filter(|area| area.locked)
+                    .map(|area| area.bottom),
+            )
             .fold(0.0f32, f32::max);
         (12.0, bottom + 14.0)
+    }
+
+    fn require_unlocked_region(&self, index: usize) -> Calc<()> {
+        let region = &self.sheet.regions[index];
+        if region.imported {
+            return Ok(());
+        }
+        editing::require_unlocked_position(&self.areas, region.visual.top)
     }
 
     fn rebuild(&self, xml: &str, replacing: Option<usize>) -> Calc<Self> {
@@ -186,7 +203,12 @@ impl ActiveSheet {
             ("kind", Json::s(kind_str)),
             ("label", Json::s(&region.label)),
             ("imported", Json::Bool(region.imported)),
-            ("editable", Json::Bool(self.sheet.editable(index))),
+            (
+                "editable",
+                Json::Bool(
+                    self.sheet.editable(index) && self.require_unlocked_region(index).is_ok(),
+                ),
+            ),
             ("edited", Json::Bool(self.sheet.edited(index))),
             ("left", Json::f(f64::from(region.visual.left))),
             ("top", Json::f(f64::from(region.visual.top))),
@@ -638,6 +660,7 @@ impl McpServer {
 
     fn tool_set_input(&mut self, args: &Json) -> Calc<Json> {
         let idx = self.doc.resolve_region(args)?;
+        self.doc.require_unlocked_region(idx)?;
         let value = args
             .get("value")
             .and_then(Json::as_f64)
@@ -660,6 +683,7 @@ impl McpServer {
 
     fn tool_reset_input(&mut self, args: &Json) -> Calc<Json> {
         let idx = self.doc.resolve_region(args)?;
+        self.doc.require_unlocked_region(idx)?;
         self.doc.sheet.set(idx, None, None)?;
         let recalculated = self.doc.sheet.incremental();
         Ok(Json::obj(vec![
@@ -781,6 +805,7 @@ impl McpServer {
 
     fn tool_edit_formula(&mut self, args: &Json) -> Calc<Json> {
         let idx = self.doc.resolve_region(args)?;
+        self.doc.require_unlocked_region(idx)?;
         let source = required_str(args, "formula")?;
         let edit = self.doc.sheet.regions[idx]
             .visual
@@ -1735,6 +1760,43 @@ mod tests {
             .and_then(Json::as_str)
             .unwrap();
         parse_json(text).unwrap()
+    }
+
+    #[test]
+    fn mcp_locked_area_preserves_calculation_and_rejects_input_and_formula_edits() {
+        let mut server = ready_server();
+        let source = include_str!("../fixtures/editor-region-geometry.xmcd");
+        let (xml, id) = editing::insert_area(source, "Вход", 180., 240.).unwrap();
+        let xml = editing::set_area_locked(&xml, &id, true).unwrap();
+        server.doc = ActiveSheet::load(&xml, "Проверка".into(), None).unwrap();
+        let args = Json::obj(vec![
+            ("region_id", Json::s("3")),
+            ("value", Json::i(5)),
+            ("formula", Json::s("x := 5")),
+        ]);
+        assert!(server
+            .tool_set_input(&args)
+            .unwrap_err()
+            .contains("заблокирована"));
+        assert!(server
+            .tool_reset_input(&args)
+            .unwrap_err()
+            .contains("заблокирована"));
+        assert!(server
+            .tool_edit_formula(&args)
+            .unwrap_err()
+            .contains("заблокирована"));
+        let result = call_tool(
+            &mut server,
+            1,
+            "eval_expr",
+            Json::obj(vec![
+                ("expression", Json::s("x^2 =")),
+                ("use_current_sheet", Json::Bool(true)),
+            ]),
+        );
+        assert_eq!(result.get("value").and_then(Json::as_str), Some("9"));
+        assert_eq!(server.doc.xml, xml);
     }
 
     #[test]

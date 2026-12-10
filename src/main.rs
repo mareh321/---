@@ -1,4 +1,4 @@
-use list_rs::{number, plot, read_xml, sheet::Sheet, Calc, DEMO};
+use list_rs::{editing, number, plot, read_xml, sheet::Sheet, Calc, DEMO};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -16,7 +16,7 @@ const HELP: &str = "list-rs [путь.xmcd или путь.xmcdz] [--once | --ch
     help               Показать команды\n\
     quit               Выйти";
 
-fn list(sheet: &Sheet) -> usize {
+fn list(sheet: &Sheet, areas: &[editing::AreaSpec]) -> usize {
     let mut issues = 0;
     for (index, region) in sheet.regions.iter().enumerate() {
         if region.imported {
@@ -28,7 +28,13 @@ fn list(sheet: &Sheet) -> usize {
             println!("  #{number:<3} [{source}] {text}");
             continue;
         }
-        let editable = if sheet.editable(index) { '*' } else { ' ' };
+        let editable = if sheet.editable(index)
+            && editing::require_unlocked_position(areas, region.visual.top).is_ok()
+        {
+            '*'
+        } else {
+            ' '
+        };
         let label = &region.label;
         match sheet.display(index) {
             Ok(result) => println!("{editable} #{number:<3} [{source}] {label} = {result}"),
@@ -99,12 +105,19 @@ fn benchmark(xml: &str, index: usize, a: f64, b: f64) -> Calc<()> {
     Ok(())
 }
 
-fn process(sheet: &mut Sheet, xml: &str, command: &str) -> Calc<bool> {
+fn process(sheet: &mut Sheet, xml: &str, areas: &[editing::AreaSpec], command: &str) -> Calc<bool> {
+    let editable_index = |token| {
+        let index = region_number(token)?;
+        if let Some(region) = sheet.regions.get(index).filter(|region| !region.imported) {
+            editing::require_unlocked_position(areas, region.visual.top)?;
+        }
+        Ok::<_, String>(index)
+    };
     let tokens: Vec<_> = command.split_whitespace().collect();
     match tokens.as_slice() {
         [] => {}
         ["list"] => {
-            list(sheet);
+            list(sheet, areas);
         }
         ["help"] => println!("{HELP}"),
         ["show", index] => println!("{}", sheet.details(region_number(index)?)?),
@@ -121,18 +134,16 @@ fn process(sheet: &mut Sheet, xml: &str, command: &str) -> Calc<bool> {
         ["quit" | "exit"] => return Ok(false),
         ["bench", index, a, b] => benchmark(xml, region_number(index)?, number(a)?, number(b)?)?,
         ["set", index, value, unit @ ..] if unit.len() <= 1 => {
-            sheet.set(
-                region_number(index)?,
-                Some(number(value)?),
-                unit.first().copied(),
-            )?;
+            let index = editable_index(index)?;
+            sheet.set(index, Some(number(value)?), unit.first().copied())?;
             println!("Пересчитано формул: {}", sheet.incremental());
-            list(sheet);
+            list(sheet, areas);
         }
         ["reset", index] => {
-            sheet.set(region_number(index)?, None, None)?;
+            let index = editable_index(index)?;
+            sheet.set(index, None, None)?;
             println!("Пересчитано формул: {}", sheet.incremental());
-            list(sheet);
+            list(sheet, areas);
         }
         _ => return Err("неизвестная команда или неверные аргументы. Введите help".into()),
     }
@@ -189,7 +200,8 @@ fn run() -> Calc<bool> {
         import_time.as_secs_f64() * 1e3,
         calc_time.as_secs_f64() * 1e3
     );
-    let issues = list(&sheet);
+    let areas = editing::areas(&xml)?;
+    let issues = list(&sheet, &areas);
     let verified = if check {
         sheet.verify_snapshots()
     } else {
@@ -214,7 +226,7 @@ fn run() -> Calc<bool> {
         {
             break;
         }
-        match process(&mut sheet, &xml, &command) {
+        match process(&mut sheet, &xml, &areas, &command) {
             Ok(true) => {}
             Ok(false) => break,
             Err(reason) => eprintln!("Ошибка: {reason}"),
