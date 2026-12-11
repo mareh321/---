@@ -2241,7 +2241,14 @@ pub struct AreaSpec {
     pub bottom: f32,
     pub collapsed: bool,
     pub locked: bool,
+    pub allow_locked_toggle: bool,
     pub display: AreaDisplay,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AreaLockOptions {
+    pub collapse: bool,
+    pub allow_toggle: bool,
 }
 
 impl AreaSpec {
@@ -2251,6 +2258,10 @@ impl AreaSpec {
 
     pub fn intersects_band(&self, top: f32, bottom: f32) -> bool {
         self.top <= bottom && self.bottom >= top
+    }
+
+    pub fn can_toggle(&self) -> bool {
+        !self.locked || self.allow_locked_toggle
     }
 
     fn xml(&self) -> String {
@@ -2264,6 +2275,11 @@ impl AreaSpec {
         );
         let tag = if self.locked {
             set_xml_attr(&tag, "locked", "true")
+        } else {
+            tag
+        };
+        let tag = if self.locked && self.allow_locked_toggle {
+            set_xml_attr(&tag, "allow-toggle", "true")
         } else {
             tag
         };
@@ -2736,6 +2752,8 @@ pub fn areas(xml: &str) -> Calc<Vec<AreaSpec>> {
             bottom,
             collapsed: node.attribute("collapsed") == Some("true"),
             locked: area_is_locked(node),
+            allow_locked_toggle: area_is_locked(node)
+                && node.attribute("allow-toggle") == Some("true"),
             display: AreaDisplay::from_xml(node),
         });
     }
@@ -2759,6 +2777,7 @@ pub fn insert_area(xml: &str, title: &str, top: f32, bottom: f32) -> Calc<(Strin
         bottom,
         collapsed: false,
         locked: false,
+        allow_locked_toggle: false,
         display: AreaDisplay::default(),
     };
     Ok((append_area(xml, &spec)?, id))
@@ -2800,7 +2819,7 @@ pub fn toggle_area(xml: &str, area_id: &str) -> Calc<String> {
     let node = area_nodes(doc.root_element())
         .find(|node| node.attribute("id") == Some(area_id))
         .ok_or("область не найдена")?;
-    if area_is_locked(node) {
+    if area_is_locked(node) && node.attribute("allow-toggle") != Some("true") {
         return Err(AREA_LOCKED.into());
     }
     let (start, end) = region_open_range(xml, node)?;
@@ -2819,19 +2838,33 @@ pub fn toggle_area(xml: &str, area_id: &str) -> Calc<String> {
 }
 
 pub fn set_area_locked(xml: &str, area_id: &str, locked: bool) -> Calc<String> {
+    set_area_lock(xml, area_id, locked.then(AreaLockOptions::default))
+}
+
+pub fn set_area_lock(xml: &str, area_id: &str, options: Option<AreaLockOptions>) -> Calc<String> {
     let doc = document(xml)?;
     let node = area_nodes(doc.root_element())
         .find(|node| node.attribute("id") == Some(area_id))
         .ok_or("область не найдена")?;
+    let locked = options.is_some();
     if area_is_locked(node) == locked {
         return Ok(xml.into());
     }
     let (start, end) = region_open_range(xml, node)?;
-    let tag = set_xml_attr(
+    let mut tag = set_xml_attr(
         &xml[start..end],
         "locked",
         if locked { "true" } else { "false" },
     );
+    if options.is_some_and(|options| options.allow_toggle)
+        || node.attribute("allow-toggle").is_some()
+    {
+        let allow = options.is_some_and(|options| options.allow_toggle);
+        tag = set_xml_attr(&tag, "allow-toggle", if allow { "true" } else { "false" });
+    }
+    if options.is_some_and(|options| options.collapse) {
+        tag = set_xml_attr(&tag, "collapsed", "true");
+    }
     patch(xml, vec![(start..end, tag)])
 }
 
@@ -6158,6 +6191,35 @@ mod tests {
         };
         let xml2 = replace_plot3d(&xml, &id, &updated).unwrap();
         assert_eq!(plots3d(&xml2).unwrap().get(&id), Some(&updated));
+    }
+
+    #[test]
+    fn locked_area_can_toggle_without_allowing_edits_when_enabled() {
+        let source = include_str!("../fixtures/editor-region-geometry.xmcd");
+        let locked = source.replace(
+            "collapsed=\"true\"",
+            "collapsed=\"true\" locked=\"true\" allow-toggle=\"true\"",
+        );
+        let expanded = toggle_area(&locked, "1").unwrap();
+        assert!(areas(&expanded).unwrap()[0].locked);
+        assert!(!areas(&expanded).unwrap()[0].collapsed);
+        assert!(resize_region(&expanded, "5", 200., 60.).is_err());
+        assert!(areas(&toggle_area(&expanded, "1").unwrap()).unwrap()[0].collapsed);
+
+        let initial = toggle_area(source, "1").unwrap();
+        let options = AreaLockOptions {
+            collapse: true,
+            allow_toggle: true,
+        };
+        let xml = set_area_lock(&initial, "1", Some(options)).unwrap();
+        let copied = encode_area_clipboard(&xml, "1").unwrap();
+        let (pasted, id) = paste_area_clipboard(crate::BLANK, &copied, 42., 100.).unwrap();
+        let area = areas(&pasted).unwrap().remove(0);
+        assert!(area.locked && area.collapsed && area.can_toggle());
+        let unlocked = set_area_lock(&pasted, &id, None).unwrap();
+        assert!(!areas(&unlocked).unwrap()[0].locked);
+        let relocked = set_area_locked(&unlocked, &id, true).unwrap();
+        assert!(toggle_area(&relocked, &id).is_err());
     }
 
     #[test]

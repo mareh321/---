@@ -1959,6 +1959,7 @@ struct Workbench {
     chart_trace: Option<ChartTrace>,
     chart_zoom: Option<ChartZoom>,
     area_dialog: Option<AreaDialog>,
+    area_lock_dialog: Option<(String, editing::AreaLockOptions)>,
     region_properties: Option<RegionPropertiesDialog>,
     textures: HashMap<String, Option<egui::TextureHandle>>,
     auto_reload: bool,
@@ -2040,6 +2041,7 @@ impl Workbench {
             chart_trace: None,
             chart_zoom: None,
             area_dialog: None,
+            area_lock_dialog: None,
             region_properties: None,
             textures: HashMap::new(),
             auto_reload: true,
@@ -2153,6 +2155,7 @@ impl Workbench {
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
+            || self.area_lock_dialog.is_some()
             || self.animation.is_some()
             || self.drag.is_some()
             || self.marquee.is_some()
@@ -2205,6 +2208,7 @@ impl Workbench {
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
+            || self.area_lock_dialog.is_some()
             || self.region_properties.is_some()
             || self
                 .insertion
@@ -3837,6 +3841,35 @@ impl Workbench {
         self.area_dialog = Some(dlg);
     }
 
+    fn area_lock_setup_dialog(&mut self, ctx: &egui::Context) {
+        let Some((id, mut options)) = self.area_lock_dialog.take() else {
+            return;
+        };
+        let dialog = egui::Modal::new(egui::Id::new("area_lock_dialog")).show(ctx, |ui| {
+            ui.set_width(390.);
+            ui.heading("Блокировка области");
+            ui.checkbox(&mut options.collapse, "Свернуть при блокировке");
+            ui.checkbox(
+                &mut options.allow_toggle,
+                "Разрешить сворачивать и разворачивать",
+            );
+            ui.horizontal(|ui| {
+                (
+                    ui.button("Блокировать").clicked(),
+                    ui.button("Отмена").clicked(),
+                )
+            })
+            .inner
+        });
+        if dialog.inner.0 {
+            self.set_area_lock(ctx, &id, Some(options));
+        } else if dialog.inner.1 || dialog.should_close() {
+            ctx.memory_mut(|memory| memory.request_focus(self.area_toggle_id(&id)));
+        } else {
+            self.area_lock_dialog = Some((id, options));
+        }
+    }
+
     fn ensure_image_texture(
         &mut self,
         ctx: &egui::Context,
@@ -4149,6 +4182,7 @@ impl Workbench {
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
+            || self.area_lock_dialog.is_some()
             || self.animation.is_some()
         {
             ctx.request_repaint();
@@ -8091,8 +8125,13 @@ impl Workbench {
         }
     }
 
-    fn set_area_locked(&mut self, ctx: &egui::Context, id: &str, locked: bool) {
-        let changed = editing::set_area_locked(&self.document.xml, id, locked)
+    fn set_area_lock(
+        &mut self,
+        ctx: &egui::Context,
+        id: &str,
+        options: Option<editing::AreaLockOptions>,
+    ) {
+        let changed = editing::set_area_lock(&self.document.xml, id, options)
             .and_then(|xml| self.document.rebuild(&xml, None));
         match changed {
             Ok(candidate) => {
@@ -8100,7 +8139,7 @@ impl Workbench {
                 self.document = candidate;
                 self.record_undo(before);
                 self.error = None;
-                self.status = if locked {
+                self.status = if options.is_some() {
                     "Область заблокирована"
                 } else {
                     "Область разблокирована"
@@ -8135,6 +8174,7 @@ impl Workbench {
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
+            || self.area_lock_dialog.is_some()
             || self.animation.is_some()
         {
             egui::Popup::close_id(ui.ctx(), id);
@@ -8302,10 +8342,15 @@ impl Workbench {
                     {
                         let locked = !area.locked;
                         ui.close();
-                        self.set_area_locked(ui.ctx(), id, locked);
+                        if locked {
+                            self.area_lock_dialog =
+                                Some((id.clone(), editing::AreaLockOptions::default()));
+                        } else {
+                            self.set_area_lock(ui.ctx(), id, None);
+                        }
                     } else if ui
                         .add_enabled(
-                            !area.locked,
+                            area.can_toggle(),
                             egui::Button::new(if area.collapsed {
                                 "Развернуть область"
                             } else {
@@ -8902,7 +8947,7 @@ impl Workbench {
             }
             if t_resp.clicked() {
                 t_resp.request_focus();
-                if !area.locked {
+                if area.can_toggle() {
                     toggle_area_id = Some(area.id.clone());
                 }
             }
@@ -10466,6 +10511,7 @@ impl Workbench {
             self.report_export_dialog(ctx);
             self.insert_dialog(ctx);
             self.area_setup_dialog(ctx);
+            self.area_lock_setup_dialog(ctx);
             self.region_properties_dialog(ctx);
             self.animation_window(ctx);
             self.formula_catalog_dialog(ctx);
@@ -12433,7 +12479,10 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| app.workspace(ctx),
+                |ctx| {
+                    app.workspace(ctx);
+                    app.area_lock_setup_dialog(ctx);
+                },
             )
         };
         let click = |app: &mut Workbench, pos, button| {
@@ -12505,6 +12554,20 @@ mod tests {
             caption_position(&popup, "Блокировать область").unwrap(),
             egui::PointerButton::Primary,
         );
+        assert!(!app.document.areas[0].locked);
+        let dialog = frame(&mut app, Vec::new());
+        assert!(caption_position(&dialog, "Свернуть при блокировке").is_some());
+        click(
+            &mut app,
+            caption_position(&dialog, "Разрешить сворачивать и разворачивать").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        let dialog = frame(&mut app, Vec::new());
+        click(
+            &mut app,
+            caption_position(&dialog, "Блокировать").unwrap(),
+            egui::PointerButton::Primary,
+        );
         assert!(app.document.areas[0].locked);
         click(&mut app, pos, egui::PointerButton::Secondary);
         let popup = frame(&mut app, Vec::new());
@@ -12513,7 +12576,13 @@ mod tests {
             caption_position(&popup, "Развернуть область").unwrap(),
             egui::PointerButton::Primary,
         );
-        assert!(app.document.areas[0].collapsed);
+        assert!(!app.document.areas[0].collapsed);
+        assert!(app.document.areas[0].locked);
+        assert!(app
+            .document
+            .require_region_edit(app.document.by_id("5").unwrap())
+            .is_err());
+        click(&mut app, pos, egui::PointerButton::Secondary);
         let popup = frame(&mut app, Vec::new());
         click(
             &mut app,
@@ -12523,6 +12592,8 @@ mod tests {
         assert!(!app.document.areas[0].locked);
         app.undo();
         assert!(app.document.areas[0].locked);
+        app.undo();
+        assert!(app.document.areas[0].collapsed);
         app.undo();
         assert_eq!(app.document.xml, before);
     }
@@ -12645,7 +12716,7 @@ mod tests {
         app.replace(Worksheet::load(&xml, "Проверка".into(), None).unwrap());
         let input = app.document.by_id("3").unwrap();
         app.document.update_input(input, Some(5.)).unwrap();
-        app.set_area_locked(&ctx, &id, true);
+        app.set_area_lock(&ctx, &id, Some(editing::AreaLockOptions::default()));
         assert_eq!(app.undo_stack.len(), 1);
         assert_eq!(app.document.sheet.input_value(input), Some(5.));
         assert!(app.document.update_input(input, Some(7.)).is_err());
