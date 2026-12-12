@@ -10452,7 +10452,7 @@ impl Workbench {
             if let Some(mode) = search_mode {
                 self.open_sheet_search(mode);
             }
-            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K)) {
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, Key::K)) {
                 self.show_palette = true;
                 self.tool_search.request_focus(ctx);
             }
@@ -10474,6 +10474,22 @@ impl Workbench {
             }
         }
         self.check_external_file_change(ctx);
+        // egui schedules focus traversal before drawing the first button.
+        // Leave Tab and arrows in the event stream for the 2D editor only.
+        if no_modal
+            && matches!(
+                self.insertion.as_ref().map(|insert| &insert.draft),
+                Some(DraftRegion::Formula {
+                    text_mode: false,
+                    ..
+                })
+            )
+            && !self.tool_search.is_blocking_sheet(ctx)
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.wants_keyboard_input()
+        {
+            ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        }
         self.menu_bar(ctx, recent);
         self.toolbar(ctx);
         self.format_bar(ctx);
@@ -16694,6 +16710,66 @@ mod tests {
         assert!(app.document.sheet.regions.is_empty());
         app.undo();
         assert_eq!(app.document.sheet.input_value(0), Some(2.));
+    }
+
+    #[test]
+    fn inline_matrix_navigation_does_not_activate_the_menu_bar() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let tick = |app: &mut Workbench, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 680.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            );
+        };
+        // The user can release Ctrl before the next frame is drawn.
+        let key = |key, modifiers| {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .to_vec()
+        };
+        let plain = |k| key(k, egui::Modifiers::NONE);
+        tick(&mut app, vec![]);
+        tick(&mut app, key(Key::K, egui::Modifiers::CTRL));
+        tick(&mut app, vec![egui::Event::Text("матр".into())]);
+        tick(&mut app, plain(Key::Enter));
+        assert_eq!(app.palette_tab, math_view::PaletteTab::Matrix);
+        assert!(app.insertion.is_none());
+        assert!(app.document.sheet.regions.is_empty());
+        app.apply_tool_action(tool_ribbon::ToolAction::Math(
+            math_view::PaletteAction::Matrix(2, 2),
+        ));
+        tick(&mut app, vec![]);
+        tick(&mut app, vec![]);
+        for digit in 1..=4 {
+            tick(&mut app, vec![egui::Event::Text(digit.to_string())]);
+            tick(
+                &mut app,
+                plain(if digit == 4 {
+                    Key::ArrowRight
+                } else {
+                    Key::Tab
+                }),
+            );
+        }
+        tick(&mut app, vec![egui::Event::Text("=".into())]);
+        tick(&mut app, plain(Key::Enter));
+        assert!(!egui::Popup::is_any_open(&ctx), "Enter opened a popup");
+        assert!(app.insertion.is_none());
+        assert_eq!(app.document.sheet.display(0).unwrap(), "2×2 [1, 2; 3, 4]");
+        assert!(!ctx.wants_keyboard_input());
+        tick(&mut app, key(Key::Z, egui::Modifiers::CTRL));
+        assert!(app.document.sheet.regions.is_empty());
     }
 
     #[test]
