@@ -297,12 +297,21 @@ fn paragraph_anchor(rect: Rect, alignment: TextAlignment) -> (f32, Align) {
 }
 
 fn text_selection_menu(
+    id: egui::Id,
     field: &mut egui::text_edit::TextEditOutput,
     selection: Option<egui::text::CCursorRange>,
 ) {
     let response = &field.response;
     let ctx = &response.ctx;
-    let id = response.id.with("text_selection_menu");
+    if egui::Popup::is_id_open(ctx, id)
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
+        egui::Popup::close_id(ctx, id);
+        field.state.cursor.set_char_range(selection);
+        field.state.clone().store(ctx, response.id);
+        response.request_focus();
+        return;
+    }
     let keyboard = response.has_focus()
         && ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::F10));
     let anchor = if keyboard {
@@ -326,18 +335,34 @@ fn text_selection_menu(
         .style(egui::containers::menu::menu_style)
         .show(|ui| {
             let selected = selection.is_some_and(|range| !range.is_empty());
+            let mut enabled = Vec::with_capacity(3);
             for (label, available, command) in [
                 ("Вырезать", selected, egui::ViewportCommand::RequestCut),
                 ("Копировать", selected, egui::ViewportCommand::RequestCopy),
                 ("Вставить", true, egui::ViewportCommand::RequestPaste),
             ] {
-                if ui
-                    .add_enabled(available, egui::Button::new(label))
-                    .clicked()
-                {
+                let item = ui.add_enabled(available, egui::Button::new(label));
+                if item.clicked() {
                     ui.close();
                     return Some(command);
                 }
+                if available {
+                    enabled.push(item.id);
+                }
+            }
+            let up = ui.input(|input| input.key_pressed(Key::ArrowUp));
+            if up || ui.input(|input| input.key_pressed(Key::ArrowDown)) {
+                ui.memory_mut(|memory| {
+                    memory.move_focus(egui::FocusDirection::None);
+                    let current = enabled.iter().position(|id| memory.has_focus(*id));
+                    let count = enabled.len();
+                    let next = if up {
+                        (current.unwrap_or(0) + count - 1) % count
+                    } else {
+                        current.map_or(0, |i| (i + 1) % count)
+                    };
+                    memory.request_focus(enabled[next]);
+                });
             }
             None
         })
@@ -4575,6 +4600,9 @@ impl Workbench {
                 } => {
                     ui.heading("Текст на листе");
                     ui.add_space(4.);
+                    let text_id = ui.make_persistent_id("worksheet_note");
+                    let menu_id = text_id.with("text_selection_menu");
+                    let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
                     let mut layout = |ui: &egui::Ui, buffer: &dyn egui::TextBuffer, width: f32| {
                         let color = ui.visuals().text_color();
                         let mut job = egui::text::LayoutJob::default();
@@ -4594,9 +4622,21 @@ impl Workbench {
                                 egui::TextFormat::simple(FontId::proportional(14.), color),
                             );
                         }
-                        ui.fonts_mut(|fonts| fonts.layout_job(job))
+                        let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                        // Keep the original range visible while the menu owns keyboard input.
+                        if let Some(range) = selection.as_ref().filter(|_| menu_open) {
+                            egui::text_selection::visuals::paint_text_selection(
+                                &mut galley,
+                                ui.visuals(),
+                                range,
+                                None,
+                            );
+                        }
+                        galley
                     };
                     let mut field = TextEdit::multiline(body)
+                        .id(text_id)
+                        .interactive(!menu_open)
                         .desired_width(435.)
                         .desired_rows(5)
                         .char_limit(24_000)
@@ -4622,11 +4662,11 @@ impl Workbench {
                             field.state.clone().store(ui.ctx(), field.response.id);
                         }
                     }
-                    if field.response.has_focus() {
+                    if !menu_open && field.response.has_focus() {
                         *selection = field.cursor_range;
                         *link_input = None;
                     }
-                    text_selection_menu(&mut field, *selection);
+                    text_selection_menu(menu_id, &mut field, *selection);
                     if let Some(rich) = rich.as_mut() {
                         rich.sync(body);
                         if ui
@@ -15091,15 +15131,38 @@ mod tests {
                 })
                 .unwrap()
         };
-        let copy = button(&menu, "Копировать");
+        let _ = button(&menu, "Копировать");
+        // Dismiss the pointer menu, then reopen it without touching the mouse.
         tick(
             &mut app,
-            vec![
-                egui::Event::PointerMoved(copy),
-                pointer(copy, primary, true),
-            ],
+            vec![key(Key::Escape, egui::Modifiers::NONE, true)],
         );
-        let output = tick(&mut app, vec![pointer(copy, primary, false)]);
+        tick(
+            &mut app,
+            vec![key(Key::Escape, egui::Modifiers::NONE, false)],
+        );
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(selection(&app), Some(0..4));
+        tick(&mut app, vec![key(Key::F10, egui::Modifiers::SHIFT, true)]);
+        let menu = tick(&mut app, vec![key(Key::F10, egui::Modifiers::SHIFT, false)]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let _ = button(&menu, "Копировать");
+        for _ in 0..2 {
+            tick(
+                &mut app,
+                vec![key(Key::ArrowDown, egui::Modifiers::NONE, true)],
+            );
+            tick(
+                &mut app,
+                vec![key(Key::ArrowDown, egui::Modifiers::NONE, false)],
+            );
+            assert_eq!(selection(&app), Some(0..4));
+        }
+        let output = tick(&mut app, vec![key(Key::Enter, egui::Modifiers::NONE, true)]);
+        tick(
+            &mut app,
+            vec![key(Key::Enter, egui::Modifiers::NONE, false)],
+        );
         assert!(output.viewport_output.values().any(|output| {
             output
                 .commands
