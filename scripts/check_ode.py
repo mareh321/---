@@ -95,9 +95,21 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
             interpolated = (solution[10][offset] + solution[11][offset])/2
             actual = function_value(name, 0.105)
             assert math.isclose(actual, interpolated, abs_tol=1e-9, rel_tol=1e-9), (name,actual,interpolated)
+        # First segment of each published component, including projected slots.
+        def check_events():
+            for col, name in enumerate(("f", "g", "h1"), 1):
+                a, b = solution[0][col], solution[1][col]
+                assert a != b
+                level = (a + b) / 2
+                result = tool("eval_expr", expression=f"ode_event({name}, {level}) =", use_current_sheet=True)
+                assert math.isclose(float(result["value"]), 0.005, abs_tol=1e-10), result
+
+        check_events()
         tool("export_xmcd", path="native-solution-copy.xmcd")
         tool("open_sheet", path="native-solution-copy.xmcd")
         assert table("455") == solution
+        check_events()
+        print("First level reached in all three Odesolve components at t=0.005 before and after reload.")
         assert function_value("h1", 0) == 1
         assert hashlib.sha256(source.read_bytes()).digest() == original
         print(f"Full native Mathcad 15 worksheet: solution 1001x4, all three functions, interpolation and XMCD round trip passed. Independent reference max error {error:.3g}.")
@@ -186,5 +198,16 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
         assert "системы индекса 1" in str(region), region
         assert hashlib.sha256(source.read_bytes()).digest() == original
         print("Unmodified Mathcad 15 pendulum: region 1499 correctly reports the index-one limitation.")
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/ode-event.xmcd"
+        tool("open_sheet", path=str(fixture))
+        tool("export_xmcd", path="events-copy.xmcd")
+        tool("open_sheet", path="events-copy.xmcd")
+        for region, expected in [(5, 0.375), (6, 0.375), (8, 1.), (10, 1.75)]:
+            actual = tool("get_region", region_id=str(region))
+            assert float(actual["value"]) == expected, actual
+        for region in ("7", "9"):
+            actual = tool("get_region", region_id=region)
+            assert "не достигнут" in str(actual), actual
+        print("Saved event expressions: direction, endpoint, missed levels, and independent result passed.")
         server.stdin.close()
         assert server.wait(timeout=10) == 0

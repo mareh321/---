@@ -4173,6 +4173,62 @@ mod tests {
     }
 
     #[test]
+    fn native_ode_event_table_units_reverse_and_validation() {
+        let formulas = [
+            "rate(t,y) := 2*m/s",
+            "path := odesolve_table(rate, 3*s, 7*m, 0*s, 3)",
+            "ode_event(path, 4*m, -1) =",
+            "ode_event(path, 4*s) =",
+            "ode_event(path, 4*m, 2) =",
+            "ode_event([0,0;1,2;2,0],1,-1) =",
+            "ode_event([0,0;1,2;1,3],1) =",
+            "ode_event([0,0;1,2;2,0],1) =",
+            "ode_event([0,0;1,0;2,1],0) =",
+        ];
+        let mut xml = crate::BLANK.to_owned();
+        for (i, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                i as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let t = sheet.datum_for_export(2).unwrap().scalar().unwrap();
+        assert!(t.compatible(Value::constant("s").unwrap()));
+        assert!((t.number - 1.5).abs() < 1e-10);
+        assert!(sheet.display(3).unwrap_err().contains("размерности"));
+        assert!(sheet.display(4).unwrap_err().contains("направление"));
+        assert_eq!(sheet.display(5).unwrap(), "1.5");
+        assert!(sheet.display(6).unwrap_err().contains("монотонным"));
+        assert_eq!(sheet.display(7).unwrap(), "0.5");
+        assert_eq!(sheet.display(8).unwrap(), "0");
+    }
+
+    #[test]
+    fn native_ode_event_between_nodes_and_at_endpoint() {
+        let xml = include_str!("../fixtures/ode-event.xmcd");
+        for method in ["fixed", "adaptive", "radau"] {
+            let mut sheet = Sheet::import(&xml.replace("fixed", method)).unwrap();
+            sheet.full();
+            for index in [4, 5] {
+                assert_eq!(
+                    sheet.display_with_precision(index, Some(8)).unwrap(),
+                    "0.375"
+                );
+            }
+            assert!(sheet.display(6).unwrap_err().contains("направлении"));
+            assert_eq!(sheet.display_with_precision(7, Some(8)).unwrap(), "1");
+            assert!(sheet.display(8).unwrap_err().contains("не достигнут"));
+            assert_eq!(sheet.display(9).unwrap(), "1.75");
+        }
+    }
+
+    #[test]
     fn native_ode_scalar_solution_and_unsupported_method_are_local() {
         let xml = r#"
           <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"

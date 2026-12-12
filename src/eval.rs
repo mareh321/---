@@ -4057,6 +4057,80 @@ impl OdeBlock {
     }
 }
 
+// Follow the same piecewise linear trajectory as OdeSample, in integration order.
+fn ode_event(source: &Datum, level: Value, direction: f64) -> Calc<Value> {
+    let (table, column) = match source {
+        Datum::Function(f) => match &f.body {
+            Expr::OdeSample(table, slot) => (table, *slot),
+            _ => return Err("ode_event: требуется функция из блока Odesolve".into()),
+        },
+        Datum::Matrix(table) if table.cols == 2 && table.rows >= 2 => (table, 1),
+        _ => {
+            return Err("ode_event: требуется решение Odesolve или таблица из двух столбцов".into())
+        }
+    };
+    if !matches!(direction, -1.0 | 0.0 | 1.0) {
+        return Err("ode_event: направление должно быть −1, 0 или 1".into());
+    }
+    let start = table.get(0, 0)?;
+    let mut previous = start.number;
+    let ascending = start.number < table.get(table.rows - 1, 0)?.number;
+    // Validate the entire input, including rows beyond the first crossing.
+    for i in 0..table.rows {
+        let t = table.get(i, 0)?;
+        let y = table.get(i, column)?;
+        if !t.compatible(start)
+            || t.imaginary != 0.
+            || !t.number.is_finite()
+            || (i > 0
+                && if ascending {
+                    t.number <= previous
+                } else {
+                    t.number >= previous
+                })
+        {
+            return Err("ode_event: время должно быть действительным и строго монотонным".into());
+        }
+        if !y.compatible(level)
+            || y.imaginary != 0.
+            || level.imaginary != 0.
+            || !y.number.is_finite()
+            || !level.number.is_finite()
+        {
+            return Err(
+                "ode_event: нужны действительные значения одной размерности с уровнем".into(),
+            );
+        }
+        previous = t.number;
+    }
+    for i in 1..table.rows {
+        let a = table.get(i - 1, column)?.number;
+        let b = table.get(i, column)?.number;
+        if (direction > 0. && b <= a)
+            || (direction < 0. && b >= a)
+            || level.number < a.min(b)
+            || level.number > a.max(b)
+        {
+            continue;
+        }
+        let left = table.get(i - 1, 0)?;
+        let right = table.get(i, 0)?;
+        if a == level.number {
+            return Ok(left);
+        }
+        if b == level.number {
+            return Ok(right);
+        }
+        // Opposite signs can overflow b-a even for finite endpoints.
+        let scale = if (b - a).is_finite() { 1. } else { 0.5 };
+        let w = (scale * level.number - scale * a) / (scale * b - scale * a);
+        return left
+            .multiply_number(1. - w)?
+            .binary("plus", right.multiply_number(w)?);
+    }
+    Err("ode_event: уровень не достигнут в заданном направлении".into())
+}
+
 fn interpolate_ode(table: &Matrix, column: usize, at: Value) -> Calc<Value> {
     let first = table.get(0, 0)?;
     let last = table.get(table.rows - 1, 0)?;
@@ -5116,6 +5190,12 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
                 })),
                 ctx,
             )
+        }
+        ("ode_event", [source, Datum::Scalar(level)]) => {
+            ode_event(source, *level, 0.).map(Datum::from)
+        }
+        ("ode_event", [source, Datum::Scalar(level), Datum::Scalar(direction)]) => {
+            ode_event(source, *level, direction.real_scalar()?).map(Datum::from)
         }
         ("odesolve", [Datum::Function(f), Datum::Scalar(x0), y0, Datum::Scalar(x1)]) => {
             solve_ode(f, *x0, y0, *x1, 256, OdeOutput::Final, ctx)
