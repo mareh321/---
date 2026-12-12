@@ -191,6 +191,48 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
         assert table("6") == result
         print("Native Given/Odesolve index-one worksheet: automatic Radau, both states, and XMCD round trip passed.")
 
+        initial = Path(__file__).resolve().parents[1] / "fixtures/dae-initial.xmcd"
+        tool("open_sheet", path=str(initial))
+        result = table("6")
+        assert len(result) == 101 and result[0] == (0., 4., 2.), result[0]
+        assert max(abs(z - x*x) for _,z,x in result) < 1e-8
+        assert abs(result[-1][2]-2*math.exp(-1)) < 1e-8
+        tool("export_xmcd", path="dae-initial-copy.xmcd")
+        tool("open_sheet", path="dae-initial-copy.xmcd")
+        assert table("6") == result
+        midpoint_error = function_value("g", 0.005) - function_value("f", 0.005)**2
+        print(f"Between-node constraint residual at t=0.005: {midpoint_error:.9g}")
+        print("Missing z(0) recovered as 4, all 101 nodes and XMCD reload passed.")
+
+        # Add w = z + x. Leave z(0) unknown and pin w(0) in two variants.
+        coupled = initial.read_text(encoding="utf-8").replace(
+            '<m:matrix rows="2" cols="1"><m:id>g', '<m:matrix rows="3" cols="1"><m:id>h</m:id><m:id>g'
+        ).replace(
+            '<m:matrix rows="2" cols="1"><m:id>z', '<m:matrix rows="3" cols="1"><m:id>w</m:id><m:id>z'
+        )
+        constraint = """<region region-id="10" top="200"><math><m:apply><m:equal/>
+          <m:apply><m:id>w</m:id><m:id>t</m:id></m:apply>
+          <m:apply><m:plus/><m:apply><m:id>z</m:id><m:id>t</m:id></m:apply>
+          <m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply>
+          </m:apply></math></region>"""
+        for fixed in (None, 6, 7):
+            condition = "" if fixed is None else f"""<region region-id="5" top="300">
+              <math><m:apply><m:equal/><m:apply><m:id>w</m:id><m:real>0</m:real></m:apply>
+              <m:real>{fixed}</m:real></m:apply></math></region>"""
+            marker = '<region region-id="6"'
+            case = Path(work) / f"coupled-{fixed}.xmcd"
+            case.write_text(coupled.replace(marker, constraint + condition + marker), encoding="utf-8")
+            tool("open_sheet", path=case.name)
+            if fixed == 7:
+                failed = tool("get_region", region_id="6")
+                assert "согласовать" in str(failed), failed
+                assert tool("get_region", region_id="9")["value"] == "42"
+            else:
+                rows = table("6")
+                assert rows[0] == (0., 6., 4., 2.), rows[0]
+                assert max(abs(w-z-x) for _,w,z,x in rows) < 1e-8
+        print("Coupled constraints: two unknowns, one fixed, and inconsistent explicit data passed.")
+
         source = base / "Calculus_DEs/pendulum.xmcd"
         original = hashlib.sha256(source.read_bytes()).digest()
         tool("open_sheet", path=str(source))

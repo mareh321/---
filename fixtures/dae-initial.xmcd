@@ -1,0 +1,23 @@
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region region-id="1" left="25" top="60"><math><m:id>Given</m:id></math></region>
+            <region region-id="2" left="25" top="120"><math><m:apply><m:equal/>
+              <m:apply><m:id>x'</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:neg/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply>
+            </m:apply></math></region>
+            <region region-id="3" left="25" top="180"><math><m:apply><m:equal/>
+              <m:apply><m:id>z</m:id><m:id>t</m:id></m:apply>
+              <m:apply><m:pow/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply><m:real>2</m:real></m:apply>
+            </m:apply></math></region>
+            <region region-id="4" left="25" top="240"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:real>0</m:real></m:apply><m:real>2</m:real></m:apply></math></region>
+            <region region-id="6" left="25" top="360"><math><m:define>
+              <m:matrix rows="2" cols="1"><m:id>g</m:id><m:id>f</m:id></m:matrix>
+              <m:apply><m:Odesolve method="fixed"/><m:sequence>
+                <m:matrix rows="2" cols="1"><m:id>z</m:id><m:id>x</m:id></m:matrix>
+                <m:id>t</m:id><m:real>1</m:real><m:real>100</m:real>
+              </m:sequence></m:apply>
+            </m:define></math></region>
+            <region region-id="7" left="25" top="420"><math><m:eval><m:apply><m:id>f</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+            <region region-id="8" left="25" top="480"><math><m:eval><m:apply><m:id>g</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+            <region region-id="9" left="25" top="540"><math><m:eval><m:real>42</m:real></m:eval></math></region>
+          </regions></worksheet>

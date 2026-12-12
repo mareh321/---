@@ -608,12 +608,15 @@ fn compile_ode_block<'a, 'i>(
         result_slots.push(rhs.len());
         let equation = equations.remove(name);
         for order in 0..*count {
-            let (x, y) = initial_conditions
-                .remove(&(name.clone(), order))
-                .ok_or_else(|| {
-                    format!("Odesolve: нет начального условия для {name} порядка {order}")
-                })?;
-            initials.push((compiler.expression(x)?, compiler.expression(y)?));
+            initials.push(match initial_conditions.remove(&(name.clone(), order)) {
+                Some((x, y)) => Some((compiler.expression(x)?, compiler.expression(y)?)),
+                None if equation.is_none() => None,
+                None => {
+                    return Err(format!(
+                        "Odesolve: нет начального условия для {name} порядка {order}"
+                    ))
+                }
+            });
             if order + 1 < *count {
                 rhs.push(parse::ode_slot(rhs.len() + 1)?);
             }
@@ -4552,6 +4555,52 @@ mod tests {
             .display(7)
             .unwrap_err()
             .contains("алгебраическим ограничениям"));
+    }
+
+    #[test]
+    fn native_ode_missing_algebraic_initial_is_solved_but_differential_is_required() {
+        let xml = include_str!("../fixtures/dae-initial.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert!(
+            (sheet.datum_for_export(5).unwrap().scalar().unwrap().number - 2. * (-1_f64).exp())
+                .abs()
+                < 1e-8
+        );
+        assert!(
+            (sheet.datum_for_export(6).unwrap().scalar().unwrap().number - 4. * (-2_f64).exp())
+                .abs()
+                < 1e-8
+        );
+        let no_x = xml
+            .lines()
+            .filter(|l| !l.contains("region-id=\"4\""))
+            .collect::<String>();
+        let mut sheet = Sheet::import(&no_x).unwrap();
+        sheet.full();
+        assert!(sheet
+            .display(3)
+            .unwrap_err()
+            .contains("нет начального условия для x"));
+    }
+
+    #[test]
+    fn native_ode_nonlinear_initial_root_and_inconsistent_constraints() {
+        let xml = include_str!("../fixtures/dae-initial.xmcd");
+        let z = "<m:apply><m:id>z</m:id><m:id>t</m:id></m:apply>";
+        let squared = format!("<m:apply><m:pow/>{z}<m:real>2</m:real></m:apply>");
+        let mut sheet = Sheet::import(&xml.replace(z, &squared)).unwrap();
+        sheet.full();
+        assert!(
+            (sheet.datum_for_export(6).unwrap().scalar().unwrap().number - 2. * (-1_f64).exp())
+                .abs()
+                < 1e-8
+        );
+        let negative = format!("<m:apply><m:neg/>{squared}</m:apply>");
+        let mut sheet = Sheet::import(&xml.replace(z, &negative)).unwrap();
+        sheet.full();
+        assert!(sheet.display(4).unwrap_err().contains("согласовать"));
+        assert_eq!(sheet.display(7).unwrap(), "42");
     }
 
     #[test]

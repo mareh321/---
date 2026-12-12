@@ -1152,7 +1152,7 @@ pub enum Expr {
 pub struct OdeBlock {
     pub variable: String,
     pub rhs: Function,
-    pub initials: Vec<(Expr, Expr)>,
+    pub initials: Vec<Option<(Expr, Expr)>>,
     pub result_slots: Vec<usize>,
     pub algebraic_slots: Vec<usize>,
     pub end: Expr,
@@ -1522,7 +1522,7 @@ impl Expr {
             Self::Unpack(value, _) => value.shift_refs(offset),
             Self::OdeBlock(block) => {
                 block.rhs.body.shift_refs(offset);
-                for (x, y) in &mut block.initials {
+                for (x, y) in block.initials.iter_mut().flatten() {
                     x.shift_refs(offset);
                     y.shift_refs(offset);
                 }
@@ -3926,11 +3926,15 @@ fn solve_ode(
 }
 
 impl OdeBlock {
-    fn dae_mass(&self, x: Value, init: &Datum, ctx: &Context<'_>) -> Calc<Option<RadauMass>> {
+    fn dae_mass(
+        &self,
+        x: Value,
+        state: &mut [Value],
+        ctx: &Context<'_>,
+    ) -> Calc<Option<RadauMass>> {
         if self.algebraic_slots.is_empty() {
             return Ok(None);
         }
-        let state = ode_components(init)?;
         if !x.dimensionless() || state.iter().any(|value| value.real_scalar().is_err()) {
             return Err("Odesolve: для алгебраических ограничений требуется действительная безразмерная задача".into());
         }
@@ -3962,32 +3966,77 @@ impl OdeBlock {
                 .map(|&slot| ode_components(&result)?[slot].real_scalar())
                 .collect()
         };
-        let initial_residual = eval(init.clone())?;
+        let residual = |values: &[Value]| {
+            eval(Datum::Matrix(Arc::new(Matrix::from_values(
+                n,
+                1,
+                values.to_vec(),
+            )?)))
+        };
+        let norm = |r: &[f64]| r.iter().map(|v| v.abs()).fold(0., f64::max);
+        let missing = self.initials.iter().any(Option::is_none);
         let m = self.algebraic_slots.len();
-        let mut jacobian = vec![vec![0.; m]; m];
-        for (col, &slot) in self.algebraic_slots.iter().enumerate() {
-            let mut perturbed = state.to_vec();
-            let value = state[slot].number;
-            let step = f64::EPSILON.sqrt() * value.abs().max(1.);
-            perturbed[slot] = state[slot].with_number(value + step)?;
-            let changed = eval(Datum::Matrix(Arc::new(Matrix::from_values(
-                n, 1, perturbed,
-            )?)))?;
-            for row in 0..m {
-                jacobian[row][col] = (changed[row] - initial_residual[row]) / step;
+        let mut r = residual(state)?;
+        // Keep the full index-one rank check even for consistent initial data.
+        for _ in 0..32 {
+            let mut jacobian = vec![vec![0.; m]; m];
+            for (col, &slot) in self.algebraic_slots.iter().enumerate() {
+                let mut perturbed = state.to_vec();
+                let value = state[slot].number;
+                let step = f64::EPSILON.sqrt() * value.abs().max(1.);
+                perturbed[slot] = state[slot].with_number(value + step)?;
+                let changed = residual(&perturbed)?;
+                for row in 0..m {
+                    jacobian[row][col] = (changed[row] - r[row]) / step;
+                }
+            }
+            let delta = solve_linear_f64(jacobian, r.iter().map(|v| -v).collect())
+                .ok_or("Odesolve: ограничения не определяют алгебраические переменные в начальной точке. Поддерживаются системы индекса 1")?;
+            if !missing || norm(&r) <= 1e-11 {
+                return Ok(Some(mass));
+            }
+            // Damped Newton step on omitted coordinates only. Explicit values
+            // are fixed, including in trial evaluations.
+            let mut accepted = false;
+            for k in 0..16 {
+                let mut trial = state.to_vec();
+                for (&slot, &step) in self.algebraic_slots.iter().zip(&delta) {
+                    if self.initials[slot].is_none() {
+                        trial[slot] =
+                            state[slot].with_number(state[slot].number + step * 0.5_f64.powi(k))?;
+                    }
+                }
+                if let Ok(next) = residual(&trial) {
+                    if norm(&next) < norm(&r) {
+                        state.copy_from_slice(&trial);
+                        r = next;
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+            if !accepted {
+                break;
             }
         }
-        if solve_linear_f64(jacobian, vec![0.; m]).is_none() {
-            return Err("Odesolve: ограничения не определяют алгебраические переменные в начальной точке. Поддерживаются системы индекса 1".into());
-        }
-        Ok(Some(mass))
+        Err("Odesolve: не удалось согласовать начальные данные. Задайте начальные значения алгебраических переменных явно".into())
     }
 
     fn evaluate(&self, ctx: &Context<'_>) -> Calc<CachedValue> {
         let scalar = |expr: &Expr| expr.evaluate(ctx)?.scalar();
-        let x0 = scalar(&self.initials[0].0)?;
+        let (time, _) = self
+            .initials
+            .iter()
+            .flatten()
+            .next()
+            .ok_or("Odesolve: нет начальной точки")?;
+        let x0 = scalar(time)?;
         let mut initial_values = Vec::with_capacity(self.initials.len());
-        for (x, y) in &self.initials {
+        for initial in &self.initials {
+            let Some((x, y)) = initial else {
+                initial_values.push(Value::scalar(1.)?);
+                continue;
+            };
             let at = scalar(x)?;
             if at.imaginary != 0. || !x0.compatible(at) || x0.number != at.number {
                 return Err(
@@ -3997,7 +4046,6 @@ impl OdeBlock {
             initial_values.push(scalar(y)?);
         }
         let count = initial_values.len();
-        let init = Datum::Matrix(Arc::new(Matrix::from_values(count, 1, initial_values)?));
         let tolerance = |value: &Expr| -> Calc<f64> {
             let tol = scalar(value)?.real_scalar()?;
             if tol <= 0. {
@@ -4011,9 +4059,10 @@ impl OdeBlock {
             OdeMethod::Radau(tol) => OdeMethod::Radau(RadauOptions {
                 tolerance: tolerance(tol)?,
                 jacobian: None,
-                mass: self.dae_mass(x0, &init, ctx)?,
+                mass: self.dae_mass(x0, &mut initial_values, ctx)?,
             }),
         };
+        let init = Datum::Matrix(Arc::new(Matrix::from_values(count, 1, initial_values)?));
         let Datum::Matrix(table) = solve_ode(
             &self.rhs,
             x0,
