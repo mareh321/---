@@ -2267,7 +2267,7 @@ fn infinite_half(
     let direction = if negative { -1. } else { 1. };
     // Rational map from (0, 1) to a half-line. The Jacobian uses the
     // dimensions of the integration variable even when the anchor is zero.
-    transformed_integral(
+    let result = transformed_integral(
         &mut |t| {
             let tail = 1. - t;
             let x = lower.with_number(lower.number + direction * t / tail)?;
@@ -2281,7 +2281,146 @@ fn infinite_half(
         },
         tolerance,
         ctx,
-    )
+    );
+    match result {
+        Err(err) if err == IMPROPER_DIVERGENCE => {
+            oscillating_tail(sample, lower, direction, tolerance, ctx)
+        }
+        other => other,
+    }
+}
+
+const IMPROPER_DIVERGENCE: &str = "integ: несобственный интеграл не сошёлся";
+
+/// Fallback for alternating lobes with stable zero spacing and a decaying
+/// envelope. All decisions use samples, never the spelling of the function.
+fn oscillating_tail(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    lower: Value,
+    direction: f64,
+    tolerance: f64,
+    ctx: &Context<'_>,
+) -> Calc<Quadrature> {
+    let mut at = |distance: Value| {
+        let v = sample(lower.with_number(lower.number + direction * distance.number)?)?;
+        if v.imaginary != 0. {
+            return Err("integ: на бесконечном интервале требуется действительная функция".into());
+        }
+        Ok(v)
+    };
+    let mut probe = |t| -> Calc<f64> {
+        ctx.spend(1)?;
+        Ok(at(lower.with_number(t)?)?.number)
+    };
+    // Bracket and bisect the first two changes of sign away from the endpoint.
+    let mut roots = Vec::new();
+    let mut last = 0.125;
+    let mut previous = probe(last)?;
+    for i in 1..=512 {
+        let t = 0.125 + i as f64 * 0.25;
+        let y = probe(t)?;
+        if y == 0. {
+            continue;
+        }
+        if previous != 0. && y.is_sign_positive() != previous.is_sign_positive() {
+            let (mut lo, mut hi) = (last, t);
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                if probe(mid)?.is_sign_positive() == previous.is_sign_positive() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            roots.push(0.5 * (lo + hi));
+            if roots.len() == 2 {
+                break;
+            }
+        }
+        last = t;
+        previous = y;
+    }
+    let [first, second] = roots.as_slice() else {
+        return Err(IMPROPER_DIVERGENCE.into());
+    };
+    let width = second - first;
+    if width < 0.5 || *first > 1.01 * width {
+        return Err(IMPROPER_DIVERGENCE.into());
+    }
+    let mut partial = Vec::new();
+    let mut prior_lobe = 0_f64;
+    let mut reference = 0.;
+    let mut scale = 0.;
+    let mut local_error = 0.;
+    let mut start = lower.with_number(0.)?;
+    for k in 0..64 {
+        ctx.spend(2)?;
+        let end = lower.with_number(first + k as f64 * width)?;
+        let mid = at(lower.with_number(0.5 * (start.number + end.number))?)?;
+        let edge = at(end)?;
+        if !edge.compatible(mid) || mid.number == 0. || edge.magnitude() > mid.magnitude() * 1e-8 {
+            return Err(IMPROPER_DIVERGENCE.into());
+        }
+        let (coarse, _) = gauss_integral(&mut at, start, end, 8, ctx)?;
+        let (lobe, magnitude) = gauss_integral(&mut at, start, end, 16, ctx)?;
+        if lobe.number == 0.
+            || (k > 0 && lobe.number.is_sign_positive() == prior_lobe.is_sign_positive())
+            || (k > 1 && lobe.magnitude() >= prior_lobe.abs())
+        {
+            return Err(IMPROPER_DIVERGENCE.into());
+        }
+        if k == 7 {
+            reference = lobe.magnitude();
+        }
+        if k == 31 && lobe.magnitude() > 0.8 * reference {
+            return Err(IMPROPER_DIVERGENCE.into());
+        }
+        scale += magnitude;
+        local_error += lobe.binary("minus", coarse)?.magnitude();
+        let total = match partial.last() {
+            Some(&prior) => lobe.binary("plus", prior)?,
+            None => lobe,
+        };
+        partial.push(total);
+        prior_lobe = lobe.number;
+        start = end;
+    }
+    // A small persistent oscillation superimposed on a decaying one can
+    // fool the averaging test. Check the envelope far beyond the last sum,
+    // at the same phase on geometrically separated lobes.
+    ctx.spend(9)?;
+    let mut envelope = at(lower.with_number(first + 62.5 * width)?)?;
+    for power in 1..=8 {
+        let k = 64. * 4_f64.powi(power);
+        let remote = at(lower.with_number(first + (k - 1.5) * width)?)?;
+        if !remote.compatible(envelope) || remote.magnitude() > 0.8 * envelope.magnitude() {
+            return Err(IMPROPER_DIVERGENCE.into());
+        }
+        envelope = remote;
+    }
+    // Euler averaging of consecutive partial sums damps the alternating
+    // remainder. Compare three disjoint windows before accepting the tail.
+    let mut estimates = Vec::new();
+    for window in partial[16..].chunks_exact_mut(16) {
+        for size in (1..window.len()).rev() {
+            for j in 0..size {
+                window[j] = window[j]
+                    .binary("plus", window[j + 1])?
+                    .multiply_number(0.5)?;
+            }
+        }
+        estimates.push(window[0]);
+    }
+    let value = estimates[2];
+    let delta = value
+        .binary("minus", estimates[1])?
+        .magnitude()
+        .max(estimates[1].binary("minus", estimates[0])?.magnitude());
+    let error = delta + local_error + 64. * f64::EPSILON * scale;
+    if !error.is_finite() || error > tolerance.min(1e-6) * scale {
+        return Err(IMPROPER_DIVERGENCE.into());
+    }
+    Ok(Quadrature { value, error })
 }
 
 fn transformed_integral(
@@ -2307,7 +2446,7 @@ fn transformed_integral(
         }
         previous = Some(estimate);
     }
-    Err("integ: несобственный интеграл не сошёлся".into())
+    Err(IMPROPER_DIVERGENCE.into())
 }
 
 fn integral_converges(answer: Value, prior: Value, scale: f64, tolerance: f64) -> Calc<bool> {

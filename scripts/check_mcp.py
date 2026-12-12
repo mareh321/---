@@ -105,6 +105,9 @@ def check_numerics(tool, directory):
         "peak(x) := 1/sqrt(abs(x-split))",
         "integ_singular(peak, 0, 1, split) =",
         "integ_estimate(peak, 0, 1, split) =",
+        "wave(x) := sin(x)/x",
+        "integ(wave, 0, inf) =",
+        "integ_estimate(wave, 0, inf) =",
     ):
         region = tool("insert_region", kind="formula", formula=formula)["region"]
         ids[formula] = region["region_id"]
@@ -126,6 +129,11 @@ def check_numerics(tool, directory):
         pair = value("integ_estimate(peak, 0, 1, split) =")
         integral, delta = map(float, pair.splitlines())
         assert abs(integral - expected) < 1e-8 and 0 <= delta < 1e-6, pair
+        wave = float(value("integ(wave, 0, inf) ="))
+        oscillatory = value("integ_estimate(wave, 0, inf) =")
+        integral, delta = map(float, oscillatory.splitlines())
+        assert abs(wave - 1.5707963267948966) < 1e-8 and integral == wave
+        assert 0 <= delta < 1e-8, oscillatory
 
     verify()
     tool("export_xmcd", path="solver.xmcd")

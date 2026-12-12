@@ -3652,6 +3652,55 @@ mod tests {
     }
 
     #[test]
+    fn oscillating_tail_distinguishes_conditional_convergence_from_divergence() {
+        let xml = include_str!("../fixtures/calculus-oscillating-tail.xmcd");
+        for tolerance in ["0.001", "0.000001", "0.000000001"] {
+            let source = xml.replace("<regions>", &format!(
+                r#"<regions><region region-id="10" top="1"><math><m:define><m:id>TOL</m:id><m:real>{tolerance}</m:real></m:define></math></region>"#
+            ));
+            let mut sheet = Sheet::import(&source).unwrap();
+            sheet.full();
+            let value = |index| {
+                sheet
+                    .datum_for_export(index)
+                    .unwrap()
+                    .scalar()
+                    .unwrap()
+                    .number
+            };
+            assert!((value(4) - std::f64::consts::FRAC_PI_2).abs() < 1e-8);
+            assert!(sheet.display(5).unwrap_err().contains("не сошёлся"));
+            assert!((value(6) - 0.5).abs() < tolerance.parse::<f64>().unwrap());
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn oscillating_tail_handles_frequency_orientation_and_nondecaying_envelopes() {
+        let sheet = integral_test_sheet(&[
+            "f(x) := sin(2*x)/x",
+            "g(x) := sin(x)*(1+1/x)",
+            "a := integ(f, 0, inf)",
+            "b := integ(f, inf, 0)",
+            "c := integ(f, -inf, 0)",
+            "d := integ(f, -inf, inf)",
+            "bad := integ(g, 0, inf)",
+            "q := integ_estimate(f, 0, inf)",
+            "residual(x) := sin(x)*(0.01+1/x)",
+            "alsoBad := integ(residual, 0, inf)",
+        ]);
+        for (index, sign) in [(2, 1.), (3, -1.), (4, 1.), (5, 2.)] {
+            let value = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+            assert!((value.number - sign * std::f64::consts::FRAC_PI_2).abs() < 1e-8);
+        }
+        assert!(sheet.display(6).unwrap_err().contains("не сошёлся"));
+        assert!(sheet.display(9).unwrap_err().contains("не сошёлся"));
+        let pair = sheet.datum_for_export(7).unwrap().vector_values().unwrap();
+        assert!((pair[0].number - std::f64::consts::FRAC_PI_2).abs() < 1e-8);
+        assert!(pair[1].number >= 0. && pair[1].number < 1e-8);
+    }
+
+    #[test]
     fn interior_singularities_in_worksheet_operator_use_outer_bounds() {
         let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
             xmlns:m="http://schemas.mathsoft.com/math30"><regions>
