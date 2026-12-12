@@ -1852,6 +1852,7 @@ struct AreaLockDialog {
     options: Option<editing::AreaLockOptions>,
     password: String,
     confirmation: String,
+    focus_password: bool,
     error: Option<String>,
 }
 
@@ -1862,6 +1863,7 @@ impl AreaLockDialog {
             options,
             password: String::new(),
             confirmation: String::new(),
+            focus_password: true,
             error: None,
         }
     }
@@ -3883,8 +3885,11 @@ impl Workbench {
                         "Пароль области"
                     }),
             );
-            if let Some(options) = &mut draft.options {
-                ui.add(
+            if std::mem::take(&mut draft.focus_password) {
+                field.request_focus();
+            }
+            let submit_field = if let Some(options) = &mut draft.options {
+                let confirmation = ui.add(
                     TextEdit::singleline(&mut draft.confirmation)
                         .password(true)
                         .char_limit(256)
@@ -3895,7 +3900,10 @@ impl Workbench {
                     &mut options.allow_toggle,
                     "Разрешить сворачивать и разворачивать",
                 );
-            }
+                confirmation
+            } else {
+                field
+            };
             if let Some(error) = &draft.error {
                 ui.label(RichText::new(error).color(ERROR_DARK));
             }
@@ -3907,10 +3915,10 @@ impl Workbench {
                         "Разблокировать"
                     })
                     .clicked()
-                        || (!locking
-                            && field.lost_focus()
+                        || (submit_field.lost_focus()
                             && ui.input(|input| input.key_pressed(Key::Enter))),
                     ui.button("Отмена").clicked(),
+                    submit_field.id,
                 )
             })
             .inner
@@ -3922,6 +3930,12 @@ impl Workbench {
                 self.set_area_lock(ctx, &draft.id, draft.options, &draft.password)
             };
             if let Err(error) = result {
+                if draft.options.is_some() {
+                    draft.confirmation.clear();
+                } else {
+                    draft.password.clear();
+                }
+                ctx.memory_mut(|memory| memory.request_focus(dialog.inner.2));
                 draft.error = Some(error);
                 self.area_lock_dialog = Some(draft);
             }
@@ -12814,6 +12828,74 @@ mod tests {
                 .input_value(source.document.by_id("6").unwrap()),
             Some(7.)
         );
+    }
+
+    #[test]
+    fn area_lock_keyboard_entry_and_retry_keep_focus_in_the_dialog() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        app.replace(
+            Worksheet::load(
+                include_str!("../fixtures/editor-region-geometry.xmcd"),
+                "Focus".into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let tick = |app: &mut Workbench, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 680.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            );
+        };
+        let key = |key| {
+            [true, false]
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        let type_text = |app: &mut Workbench, s: &str| tick(app, vec![egui::Event::Text(s.into())]);
+        let id = app.document.areas[0].id.clone();
+        let header = app.area_toggle_id(&id);
+        app.area_lock_dialog = Some(AreaLockDialog::new(id.clone(), Some(Default::default())));
+        tick(&mut app, vec![]);
+        type_text(&mut app, "test");
+        assert_eq!(app.area_lock_dialog.as_ref().unwrap().password, "test");
+        tick(&mut app, key(Key::Tab));
+        type_text(&mut app, "other");
+        tick(&mut app, key(Key::Enter));
+        assert_eq!(
+            app.area_lock_dialog.as_ref().unwrap().error.as_deref(),
+            Some("Пароли не совпадают")
+        );
+        assert!(app.undo_stack.is_empty());
+        type_text(&mut app, "test");
+        tick(&mut app, key(Key::Enter));
+        assert!(app.document.areas[0].requires_password());
+        assert!(ctx.memory(|m| m.has_focus(header)));
+        app.area_lock_dialog = Some(AreaLockDialog::new(id, None));
+        tick(&mut app, vec![]);
+        for attempt in ["", "wrong"] {
+            type_text(&mut app, attempt);
+            tick(&mut app, key(Key::Enter));
+            assert!(app.document.areas[0].locked);
+            assert_eq!(app.undo_stack.len(), 1);
+        }
+        type_text(&mut app, "test");
+        tick(&mut app, key(Key::Enter));
+        assert!(app.area_lock_dialog.is_none());
+        assert!(!app.document.areas[0].locked);
+        assert!(ctx.memory(|m| m.has_focus(header)));
+        assert_eq!(app.undo_stack.len(), 2);
     }
 
     #[test]
