@@ -2,6 +2,7 @@ use num_complex::Complex64;
 use std::fmt;
 
 pub type Calc<T> = Result<T, String>;
+pub(crate) const DIVISION_BY_ZERO: &str = "деление на ноль";
 pub(crate) const NONFINITE_RESULT: &str = "результат не является конечным числом";
 const ZERO: Dimensions = Dimensions::integer([0; 7]);
 mod units;
@@ -781,7 +782,7 @@ impl Value {
             "mult" | "scale" | "div" => {
                 let divide = op == "div";
                 if divide && other.number == 0. && other.imaginary == 0. {
-                    return Err("деление на ноль".into());
+                    return Err(DIVISION_BY_ZERO.into());
                 }
                 let dimensions = self
                     .dimensions

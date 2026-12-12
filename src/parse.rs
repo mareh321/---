@@ -556,6 +556,7 @@ impl Compiler<'_> {
                 self.integral_bound(second, params, locals, depth + 1)?,
             ],
             method,
+            breakpoints: None,
             tolerance: self.resolve_name("TOL".into(), params, locals)?,
         })
     }
@@ -1034,24 +1035,35 @@ impl Compiler<'_> {
                     }
                 }
                 if is_call
-                    && matches!(name.as_str(), "integ" | "integ_singular" | "integ_romberg")
+                    && matches!(
+                        name.as_str(),
+                        "integ" | "integ_singular" | "integ_romberg" | "integ_estimate"
+                    )
                     && !self.names.contains_key(&name)
                 {
-                    if let [function, first, second] = args.as_slice() {
+                    if let [function, first, second, extra @ ..] = args.as_slice() {
                         let method = match name.as_str() {
                             "integ_singular" => IntegralMethod::Singular,
                             "integ_romberg" => IntegralMethod::Romberg,
                             _ => IntegralMethod::Adaptive,
                         };
+                        let mut integral =
+                            self.integral([*first, *second], method, params, locals, depth)?;
+                        match extra {
+                            [] => {}
+                            [points]
+                                if method == IntegralMethod::Singular
+                                    || name == "integ_estimate" =>
+                            {
+                                integral.breakpoints =
+                                    Some(self.compile(*points, params, locals, depth + 1)?);
+                            }
+                            _ => return Err(format!("{name}: неверное число аргументов")),
+                        }
                         return Ok(Expr::IntegralCall(Box::new(IntegralCall {
                             function: self.compile(*function, params, locals, depth + 1)?,
-                            integral: self.integral(
-                                [*first, *second],
-                                method,
-                                params,
-                                locals,
-                                depth,
-                            )?,
+                            report_error: name == "integ_estimate",
+                            integral,
                         })));
                     }
                 }

@@ -1,0 +1,103 @@
+<?xml version='1.0' encoding='utf-8'?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+  <regions>
+    <region region-id="1" top="45">
+      <math>
+        <m:define>
+          <m:function>
+            <m:id>sinc</m:id>
+            <m:boundVars>
+              <m:id>x</m:id>
+            </m:boundVars>
+          </m:function>
+          <m:apply>
+            <m:div />
+            <m:apply>
+              <m:id>sin</m:id>
+              <m:id>x</m:id>
+            </m:apply>
+            <m:id>x</m:id>
+          </m:apply>
+        </m:define>
+      </math>
+    </region>
+    <region region-id="2" top="90">
+      <math>
+        <m:define>
+          <m:function>
+            <m:id>bare</m:id>
+            <m:boundVars>
+              <m:id>x</m:id>
+            </m:boundVars>
+          </m:function>
+          <m:apply>
+            <m:id>sin</m:id>
+            <m:id>x</m:id>
+          </m:apply>
+        </m:define>
+      </math>
+    </region>
+    <region region-id="3" top="135">
+      <math>
+        <m:define>
+          <m:function>
+            <m:id>damped</m:id>
+            <m:boundVars>
+              <m:id>x</m:id>
+            </m:boundVars>
+          </m:function>
+          <m:apply>
+            <m:mult />
+            <m:apply>
+              <m:id>sin</m:id>
+              <m:id>x</m:id>
+            </m:apply>
+            <m:apply>
+              <m:id>exp</m:id>
+              <m:apply>
+                <m:neg />
+                <m:id>x</m:id>
+              </m:apply>
+            </m:apply>
+          </m:apply>
+        </m:define>
+      </math>
+    </region>
+    <region region-id="4" top="180">
+      <math>
+        <m:eval>
+          <m:apply>
+            <m:id>integ</m:id>
+            <m:id>sinc</m:id>
+            <m:real>0</m:real>
+            <m:id>inf</m:id>
+          </m:apply>
+        </m:eval>
+      </math>
+    </region>
+    <region region-id="5" top="225">
+      <math>
+        <m:eval>
+          <m:apply>
+            <m:id>integ</m:id>
+            <m:id>bare</m:id>
+            <m:real>0</m:real>
+            <m:id>inf</m:id>
+          </m:apply>
+        </m:eval>
+      </math>
+    </region>
+    <region region-id="6" top="270">
+      <math>
+        <m:eval>
+          <m:apply>
+            <m:id>integ</m:id>
+            <m:id>damped</m:id>
+            <m:real>0</m:real>
+            <m:id>inf</m:id>
+          </m:apply>
+        </m:eval>
+      </math>
+    </region>
+  </regions>
+</worksheet>

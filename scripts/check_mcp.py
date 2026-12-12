@@ -94,6 +94,17 @@ def check_numerics(tool, directory):
         "prod(v) =",
         "loss(x,y) := 1000000*x + (y-3)^2",
         "minimize(loss,[0;0],[0;0],[10;10]) =",
+        "scaled(x) := 0.000000000001*(x-3)^2",
+        "minimize(scaled, 0) =",
+        "edge(x) := (x-0.000001)^2",
+        "minimize(edge, 0, 0, 10) =",
+        "weak(x) := 1/sqrt(abs(x))",
+        "integ(weak, -1, 1) =",
+        "integ_singular(weak, -1, 1) =",
+        "split := 0.3",
+        "peak(x) := 1/sqrt(abs(x-split))",
+        "integ_singular(peak, 0, 1, split) =",
+        "integ_estimate(peak, 0, 1, split) =",
     ):
         region = tool("insert_region", kind="formula", formula=formula)["region"]
         ids[formula] = region["region_id"]
@@ -107,6 +118,14 @@ def check_numerics(tool, directory):
         point = value("minimize(loss,[0;0],[0;0],[10;10]) =")
         x, y = map(float, point.splitlines())
         assert x == 0 and abs(y - 3) < 1e-6, point
+        assert abs(float(value("minimize(scaled, 0) =")) - 3) < 1e-6
+        assert abs(float(value("minimize(edge, 0, 0, 10) =")) - 1e-6) < 1e-9
+        assert value("integ(weak, -1, 1) =") == value("integ_singular(weak, -1, 1) =") == "4"
+        expected = 2 * (0.3 ** 0.5 + 0.7 ** 0.5)
+        assert abs(float(value("integ_singular(peak, 0, 1, split) =")) - expected) < 1e-8
+        pair = value("integ_estimate(peak, 0, 1, split) =")
+        integral, delta = map(float, pair.splitlines())
+        assert abs(integral - expected) < 1e-8 and 0 <= delta < 1e-6, pair
 
     verify()
     tool("export_xmcd", path="solver.xmcd")
@@ -114,6 +133,46 @@ def check_numerics(tool, directory):
     verify()
     tool("edit_formula", region_id=ids["v := [2; 3; 4]"], formula="v := [-5; 3; 4]")
     assert tool("get_region", region_id=ids["prod(v) ="])["value"] == "-60"
+    tool("set_input", region_id=ids["split := 0.3"], value=0.61)
+    estimate = tool("get_region", region_id=ids["integ_estimate(peak, 0, 1, split) ="])
+    assert abs(float(estimate["value"].splitlines()[0]) - 2 * (0.61 ** 0.5 + 0.39 ** 0.5)) < 1e-8
+
+
+def check_numerical_parameters(tool):
+    """Sweep the A02 inputs using the same dependency graph for every update."""
+    tool("new_sheet", discard_unsaved=True)
+
+    def insert(formula):
+        return tool("insert_region", kind="formula", formula=formula)["region"]["region_id"]
+
+    def result(region):
+        return float(tool("get_region", region_id=region)["value"])
+
+    split = insert("split := 0.3")
+    insert("peak(x) := 1/sqrt(abs(x-split))")
+    forward = insert("integ_singular(peak, 0, 1, split) =")
+    reverse = insert("integ_singular(peak, 1, 0, split) =")
+    for c in (0.03125, 0.11, 0.21, 0.3, 0.39, 0.45, 0.5, 0.61, 0.8125, 0.99):
+        tool("set_input", region_id=split, value=c)
+        expected = 2 * (c ** 0.5 + (1 - c) ** 0.5)
+        for region, sign in ((forward, 1), (reverse, -1)):
+            actual = result(region)
+            assert abs(actual - sign * expected) < 1e-8, (c, sign, actual)
+
+    scale = insert("factor := 1")
+    center = insert("center := 3")
+    insert("loss1(x) := factor*(x-center)^2")
+    insert("score(x) := -factor*(x-center)^2")
+    minimum = insert("minimize(loss1, 0, 0, 10) =")
+    maximum = insert("maximize(score, 0, 0, 10) =")
+    for a in (1e-16, 1e-12, 1, 1e12, 1e18):
+        tool("set_input", region_id=scale, value=a)
+        for b in (-3, 1e-6, 1.5, 4, 9.999999, 12):
+            tool("set_input", region_id=center, value=b)
+            expected = min(10, max(0, b))
+            for region in (minimum, maximum):
+                actual = result(region)
+                assert abs(actual - expected) < 1e-7, (region, a, b, actual)
 
 
 def check(binary, directory, include_pdf, exchange_only=False, numerics_only=False):
@@ -195,6 +254,8 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
             if exchange_only or numerics_only:
                 scenario = check_exchange if exchange_only else check_numerics
                 scenario(tool, directory)
+                if numerics_only:
+                    check_numerical_parameters(tool)
                 process.stdin.close()
                 assert process.wait(timeout=10) == 0
                 assert not process.stderr.read()
@@ -339,7 +400,7 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="list-mcp-check-") as scratch:
         check(executable, Path(scratch), args.pdf, args.exchange_only, args.numerics_only)
     if args.numerics_only:
-        print("A02: products, differentiation and box optimization passed.")
+        print("A02: products, differentiation, integrals and box optimization passed.")
     elif args.exchange_only:
         print("IO-02 and QA-04 passed.")
     else:

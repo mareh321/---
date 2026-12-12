@@ -3651,6 +3651,242 @@ mod tests {
         assert!(sheet.display(1).unwrap_err().contains("требует вектор"));
     }
 
+    #[test]
+    fn interior_singularities_in_worksheet_operator_use_outer_bounds() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+            xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+          <region region-id="1" top="1"><math><m:define><m:id>upper</m:id><m:real>1</m:real></m:define></math></region>
+          <region region-id="2" top="2"><math><m:eval><m:apply><m:integral algorithm="limit-end-points"/>
+            <m:lambda><m:boundVars><m:id>x</m:id></m:boundVars>
+              <m:apply><m:div/><m:real>1</m:real><m:apply><m:id>sqrt</m:id>
+                <m:apply><m:id>abs</m:id><m:id>x</m:id></m:apply>
+              </m:apply></m:apply>
+            </m:lambda><m:bounds><m:real>-1</m:real><m:id>upper</m:id></m:bounds>
+          </m:apply></m:eval></math></region>
+        </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert_eq!(sheet.display(1).unwrap(), "4");
+        sheet.set_input(0, Some(4.), None).unwrap();
+        sheet.incremental();
+        assert_eq!(sheet.display(1).unwrap(), "6");
+    }
+
+    #[test]
+    fn interior_singularities_converge_independently_on_both_sides() {
+        let xml = include_str!("../fixtures/calculus-interior-singularity.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        for index in [2, 4, 8] {
+            let value = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+            assert!((value.number - 4.).abs() < 1e-10, "{index}: {value}");
+        }
+        for index in [3, 5] {
+            assert!(sheet.display(index).unwrap_err().contains("не сошёлся"));
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    fn integral_test_sheet(formulas: &[&str]) -> Sheet {
+        let mut xml = crate::BLANK.to_owned();
+        for (index, formula) in formulas.iter().enumerate() {
+            xml = crate::editing::insert_region(
+                &xml,
+                12.,
+                index as f32 * 25.,
+                crate::editing::NewRegion::Formula(formula),
+            )
+            .unwrap()
+            .0;
+        }
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        sheet
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn interior_singularities_offset_reversed_bounds_and_divergence() {
+        let sheet = integral_test_sheet(&[
+            "f(x) := 1/sqrt(abs(x))",
+            "pole(x) := 1/x",
+            "shifted(x) := 1/sqrt(abs(x-0.25))",
+            "a := integ_singular(f, -1, 2)",
+            "b := integ(f, 2, -1)",
+            "c := integ_singular(shifted, 0, 1)",
+            "d := integ(pole, -1, 1)",
+            "e := integ_singular(pole, 1, -1)",
+        ]);
+        let expected = 2. * (1. + 2_f64.sqrt());
+        for (i, want) in [(3, expected), (4, -expected), (5, 1. + 3_f64.sqrt())] {
+            let got = sheet.datum_for_export(i).unwrap().scalar().unwrap();
+            assert!((got.number - want).abs() < 1e-8, "{i}: {got}");
+        }
+        for index in [6, 7] {
+            assert!(sheet.display(index).unwrap_err().contains("не сошёлся"));
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn integral_breakpoints_follow_edits_and_reject_invalid_bounds() {
+        let mut sheet = integral_test_sheet(&[
+            "split := 0.3",
+            "weak(x) := 1/sqrt(abs(x-split))",
+            "area := integ_singular(weak, 0, 1, split)",
+            "back := integ_singular(weak, 1, 0, split)",
+            "outside := integ_singular(weak, 0, 1, 1.2)",
+            "wrong := integ_singular(weak, 0, 1, 0.3*m)",
+            "edge := integ_singular(weak, 0, 1, 0)",
+            "bad := integ_singular(weak, 0, inf, split)",
+        ]);
+        for point in [0.3_f64, 0.61] {
+            if point != 0.3 {
+                sheet.set(0, Some(point), None).unwrap();
+                sheet.incremental();
+            }
+            let expected = 2. * (point.sqrt() + (1. - point).sqrt());
+            for (index, want) in [(2, expected), (3, -expected)] {
+                let got = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+                assert!((got.number - want).abs() < 1e-8, "{index}: {got}");
+            }
+        }
+        for index in 4..=7 {
+            let error = sheet.display(index).unwrap_err();
+            assert!(error.contains("разбиени"), "{index}: {error}");
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn integral_breakpoints_accept_vectors_and_preserve_units() {
+        let sheet = integral_test_sheet(&[
+            "peaks(x) := 1/sqrt(abs(x-0.2))+1/sqrt(abs(x-0.7))",
+            "points := [0.7; 0.2; 0.7]",
+            "forward := integ_singular(peaks, 0, 1, points)",
+            "backward := integ_singular(peaks, 1, 0, [0.2, 0.7])",
+            "length(x) := 1/sqrt(abs(x/m-0.3))",
+            "area := integ_singular(length, 0*m, 1*m, 30*cm)",
+            "invalid := integ_singular(peaks, 0, 1, [0.1, 0.2; 0.3, 0.4])",
+            "imaginary := integ_singular(peaks, 0, 1, 0.3*i)",
+        ]);
+        let expected = 2. * (0.2_f64.sqrt() + 0.8_f64.sqrt() + 0.7_f64.sqrt() + 0.3_f64.sqrt());
+        for (index, want) in [(2, expected), (3, -expected)] {
+            let got = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+            assert!((got.number - want).abs() < 1e-6, "{index}: {got} != {want}");
+        }
+        let length = sheet.datum_for_export(5).unwrap().scalar().unwrap();
+        assert!(length.compatible(Value::constant("m").unwrap()));
+        assert!((length.number - 2. * (0.3_f64.sqrt() + 0.7_f64.sqrt())).abs() < 1e-8);
+        for index in [6, 7] {
+            let error = sheet.display(index).unwrap_err();
+            assert!(error.contains("разбиени"), "{index}: {error}");
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn interior_singularities_reject_poles_even_with_loose_tolerance() {
+        let sheet = integral_test_sheet(&[
+            "TOL := 0.2",
+            "odd(x) := 1/(x-0.3)",
+            "pole(x) := 1/abs(x)",
+            "a := integ_singular(odd, 0, 1, 0.3)",
+            "b := integ(pole, -1, 2)",
+            "c := integ_singular(pole, -1, 1)",
+            "constant(x) := 1/0",
+            "d := integ(constant, -1, 1)",
+        ]);
+        for index in 3..=5 {
+            assert!(sheet.display(index).unwrap_err().contains("не сошёлся"));
+        }
+        let error = sheet.display(7).unwrap_err();
+        assert!(error.contains("деление на ноль"), "{error}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn integral_estimate_recalculates_both_entries_with_tol() {
+        let mut sheet = integral_test_sheet(&[
+            "TOL := 0.1",
+            "peak(x) := 1/(1+1000000*(x-0.134)^2)",
+            "result := integ_estimate(peak, 0, 1)",
+            "area := integ(peak, 0, 1)",
+            "delta := result[1]",
+        ]);
+        let expected = (866_f64.atan() + 134_f64.atan()) / 1000.;
+        let mut loose = None;
+        for tol in [0.1, 1e-10] {
+            if tol != 0.1 {
+                sheet.set(0, Some(tol), None).unwrap();
+                sheet.incremental();
+            }
+            let result = sheet.datum_for_export(2).unwrap().vector_values().unwrap();
+            assert_eq!(result.len(), 2);
+            assert_eq!(
+                result[0],
+                sheet.datum_for_export(3).unwrap().scalar().unwrap()
+            );
+            assert_eq!(
+                result[1],
+                sheet.datum_for_export(4).unwrap().scalar().unwrap()
+            );
+            let estimate = result[1].real_scalar().unwrap();
+            assert!(estimate > 0. && estimate.is_finite());
+            let actual = (result[0].number - expected).abs();
+            if let Some((old_delta, old_error)) = loose {
+                assert!(estimate < old_delta && actual < old_error, "{result:?}");
+                assert!(actual < 1e-11);
+            }
+            loose = Some((estimate, actual));
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn integral_estimate_tracks_units_reversal_and_improper_limits() {
+        let sheet = integral_test_sheet(&[
+            "f(x) := x",
+            "g(x) := 1/(1+x^2)",
+            "h(x) := 1/sqrt(abs(x-0.3))",
+            "forward := integ_estimate(f, 0*m, 3*m)",
+            "reverse := integ_estimate(f, 3*m, 0*m)",
+            "whole := integ_estimate(g, -inf, inf)",
+            "half := integ_estimate(g, inf, 0)",
+            "singular := integ_estimate(h, 0, 1, 0.3)",
+            "zero := integ_estimate(f, 2*m, 2*m)",
+            "odd(x) := 1/x",
+            "fail := integ_estimate(odd, -1, 1)",
+        ]);
+        let m = Value::constant("m").unwrap();
+        let square = m.binary("mult", m).unwrap();
+        for (index, want) in [
+            (3, 4.5),
+            (4, -4.5),
+            (5, std::f64::consts::PI),
+            (6, -std::f64::consts::FRAC_PI_2),
+            (7, 2. * (0.3_f64.sqrt() + 0.7_f64.sqrt())),
+            (8, 0.),
+        ] {
+            let pair = sheet
+                .datum_for_export(index)
+                .unwrap()
+                .vector_values()
+                .unwrap();
+            assert_eq!(pair.len(), 2);
+            assert!((pair[0].number - want).abs() < 1e-8, "{index}: {pair:?}");
+            assert!(pair[0].compatible(pair[1]));
+            assert!(pair[1].number >= 0. && pair[1].imaginary == 0.);
+            if matches!(index, 3 | 4 | 8) {
+                assert!(pair[1].compatible(square));
+            }
+            if index == 8 {
+                assert_eq!(pair[1].number, 0.);
+            }
+        }
+        assert!(sheet.display(10).unwrap_err().contains("не сошёлся"));
+    }
+
     #[cfg(feature = "mcp")]
     #[test]
     fn improper_integrals_survive_formula_round_trip() {
@@ -3669,19 +3905,7 @@ mod tests {
             "inf := 1",
             "finite := integ(h, 0, inf)",
         ];
-        let mut xml = crate::BLANK.to_owned();
-        for (index, formula) in formulas.iter().enumerate() {
-            xml = crate::editing::insert_region(
-                &xml,
-                12.,
-                index as f32 * 25.,
-                crate::editing::NewRegion::Formula(formula),
-            )
-            .unwrap()
-            .0;
-        }
-        let mut sheet = Sheet::import(&xml).unwrap();
-        sheet.full();
+        let sheet = integral_test_sheet(&formulas);
         use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
         for (index, expected) in [
             (4, 4.),
@@ -3714,19 +3938,7 @@ mod tests {
             "r := integ_romberg(smooth, 10, 0)",
             "tail := integ(smooth, 0, inf)",
         ];
-        let mut xml = crate::BLANK.to_owned();
-        for (index, formula) in formulas.iter().enumerate() {
-            xml = crate::editing::insert_region(
-                &xml,
-                12.,
-                index as f32 * 25.,
-                crate::editing::NewRegion::Formula(formula),
-            )
-            .unwrap()
-            .0;
-        }
-        let mut sheet = Sheet::import(&xml).unwrap();
-        sheet.full();
+        let mut sheet = integral_test_sheet(&formulas);
         let value = |sheet: &Sheet, index| {
             sheet
                 .datum_for_export(index)

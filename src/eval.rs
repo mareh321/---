@@ -1178,6 +1178,7 @@ pub struct RootIntervalExpr {
 #[derive(Debug, PartialEq)]
 pub struct IntegralCall {
     pub function: Expr,
+    pub report_error: bool,
     pub integral: Integral,
 }
 
@@ -1192,11 +1193,15 @@ pub enum IntegralMethod {
 pub struct Integral {
     pub bounds: [IntegralBound<Expr>; 2],
     pub method: IntegralMethod,
+    pub breakpoints: Option<Expr>,
     pub tolerance: Expr,
 }
 
 impl Integral {
     fn shift_refs(&mut self, offset: usize) {
+        if let Some(points) = &mut self.breakpoints {
+            points.shift_refs(offset);
+        }
         for bound in &mut self.bounds {
             bound.shift_refs(offset);
         }
@@ -1753,10 +1758,13 @@ impl Expr {
                 let Datum::Function(function) = call.function.evaluate(ctx)? else {
                     return Err("integ требует функцию одного аргумента".into());
                 };
-                Ok(
-                    evaluate_integral(&mut |x| call_unary(&function, x, ctx), &call.integral, ctx)?
-                        .into(),
-                )
+                let estimate =
+                    evaluate_integral(&mut |x| call_unary(&function, x, ctx), &call.integral, ctx)?;
+                if call.report_error {
+                    estimate.into_pair()
+                } else {
+                    Ok(estimate.value.into())
+                }
             }
             Self::RootInterval(root) => {
                 let [a, b] = &root.bounds;
@@ -1816,7 +1824,9 @@ impl CalculusExpr {
                 };
                 fold_range(&mut sample, span, op, ctx)
             }
-            CalculusDomain::Integral(integral) => evaluate_integral(&mut sample, integral, ctx),
+            CalculusDomain::Integral(integral) => {
+                Ok(evaluate_integral(&mut sample, integral, ctx)?.value)
+            }
             CalculusDomain::Sum([start, end]) => {
                 indexed_fold(&mut sample, scalar(start)?, scalar(end)?, "plus", ctx)
             }
@@ -2027,11 +2037,53 @@ fn first_derivative(sample: &mut impl FnMut(Value) -> Calc<Value>, x0: Value) ->
         .multiply_number(1. / 3.)
 }
 
+#[derive(Clone, Copy)]
+struct Quadrature {
+    value: Value,
+    // Indicator in the same base units as value. It is not a rigorous bound.
+    error: f64,
+}
+
+impl Quadrature {
+    fn refined(value: Value, prior: Value, scale: f64) -> Calc<Self> {
+        let delta = value.binary("minus", prior)?.magnitude();
+        Ok(Self {
+            value,
+            error: delta.max(8. * f64::EPSILON * scale),
+        })
+    }
+
+    fn plus(self, other: Self) -> Calc<Self> {
+        Ok(Self {
+            value: self.value.binary("plus", other.value)?,
+            // Independent panels may cancel in value, but not in uncertainty.
+            error: self.error + other.error,
+        })
+    }
+
+    fn reversed(self) -> Calc<Self> {
+        Ok(Self {
+            value: self.value.unary("neg")?,
+            ..self
+        })
+    }
+
+    fn sum(mut estimates: impl Iterator<Item = Calc<Self>>) -> Calc<Self> {
+        let first = estimates.next().ok_or("integ: пустой интервал")??;
+        estimates.try_fold(first, |acc, item| acc.plus(item?))
+    }
+
+    fn into_pair(self) -> Calc<Datum> {
+        let values = vec![self.value, self.value.with_number(self.error)?];
+        Ok(Datum::Matrix(Arc::new(Matrix::from_values(2, 1, values)?)))
+    }
+}
+
 fn evaluate_integral(
     sample: &mut impl FnMut(Value) -> Calc<Value>,
     integral: &Integral,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     use IntegralBound::{Finite, Infinite};
 
     let tolerance = integral
@@ -2047,11 +2099,23 @@ fn evaluate_integral(
     let start = start.evaluate(ctx)?;
     let end = end.evaluate(ctx)?;
     let from_finite = matches!(&start, Finite(_));
+    if integral.breakpoints.is_some() && !(from_finite && matches!(&end, Finite(_))) {
+        return Err("integ: для разбиения нужны два конечных предела".into());
+    }
     match (start, end) {
         (Finite(a), Finite(b)) => {
             check_finite_bounds(a, b)?;
+            if integral.method != IntegralMethod::Romberg {
+                let points = integration_cuts(sample, a, b, integral.breakpoints.as_ref(), ctx)?;
+                if !points.is_empty() {
+                    return split_integral(sample, a, b, points, tolerance, ctx);
+                }
+            }
             if a.number == b.number {
-                return sample(a)?.binary("mult", b.binary("minus", a)?);
+                return Ok(Quadrature {
+                    value: sample(a)?.binary("mult", b.binary("minus", a)?)?,
+                    error: 0.,
+                });
             }
             match integral.method {
                 IntegralMethod::Adaptive => numeric_integ(sample, a, b, tolerance, ctx),
@@ -2062,7 +2126,7 @@ fn evaluate_integral(
         (Finite(a), Infinite { negative }) | (Infinite { negative }, Finite(a)) => {
             let value = infinite_half(sample, a, negative, tolerance, ctx)?;
             if from_finite == negative {
-                value.unary("neg")
+                value.reversed()
             } else {
                 Ok(value)
             }
@@ -2071,15 +2135,96 @@ fn evaluate_integral(
             let zero = Value::scalar(0.)?;
             let negative = infinite_half(sample, zero, true, tolerance, ctx)?;
             let positive = infinite_half(sample, zero, false, tolerance, ctx)?;
-            let value = negative.binary("plus", positive)?;
+            let value = negative.plus(positive)?;
             if left {
                 Ok(value)
             } else {
-                value.unary("neg")
+                value.reversed()
             }
         }
         _ => Err("integ: бесконечные пределы совпадают".into()),
     }
+}
+
+// Only isolated arithmetic failures are candidates for an open quadrature
+// boundary. A type, domain or evaluation-budget error must stay visible.
+fn integration_cuts(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    a: Value,
+    b: Value,
+    explicit: Option<&Expr>,
+    ctx: &Context<'_>,
+) -> Calc<Vec<Value>> {
+    let lo = a.number.min(b.number);
+    let hi = a.number.max(b.number);
+    let mut points = Vec::new();
+    if let Some(expr) = explicit {
+        match expr.evaluate(ctx)? {
+            Datum::Scalar(value) => points.push(value),
+            Datum::Matrix(m) if m.rows == 1 || m.cols == 1 => {
+                if m.values.len() > 64 {
+                    return Err("integ: допускается до 64 точек разбиения".into());
+                }
+                points.extend_from_slice(&m.values);
+            }
+            _ => return Err("integ: для разбиения задайте число или вектор".into()),
+        }
+        for p in &points {
+            if p.imaginary != 0. || !a.compatible(*p) || !(lo < p.number && p.number < hi) {
+                return Err("integ: точки разбиения должны быть действительными, находиться строго между пределами и иметь их размерность".into());
+            }
+        }
+    }
+
+    // Probe the internal panel boundaries, which Gauss nodes never sample.
+    // Include zero explicitly for asymmetric intervals spanning the origin.
+    let mut candidates = Vec::with_capacity(8);
+    for i in 1..8 {
+        let t = i as f64 / 8.;
+        candidates.push((1. - t) * lo + t * hi);
+    }
+    if lo < 0. && hi > 0. && !candidates.contains(&0.) {
+        candidates.push(0.);
+    }
+    for x in candidates {
+        if !(lo < x && x < hi) || points.iter().any(|p| p.number == x) {
+            continue;
+        }
+        ctx.spend(1)?;
+        let point = a.with_number(x)?;
+        if let Err(error) = sample(point) {
+            match error.as_str() {
+                crate::value::DIVISION_BY_ZERO | crate::value::NONFINITE_RESULT => {
+                    points.push(point)
+                }
+                _ => return Err(error),
+            }
+        }
+    }
+    points.sort_by(|x, y| x.number.total_cmp(&y.number));
+    points.dedup_by(|x, y| x.number == y.number);
+    if b.number < a.number {
+        points.reverse();
+    }
+    Ok(points)
+}
+
+fn split_integral(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    a: Value,
+    b: Value,
+    points: Vec<Value>,
+    tolerance: f64,
+    ctx: &Context<'_>,
+) -> Calc<Quadrature> {
+    let mut start = a;
+    // Do not cancel opposite infinities across a pole. Require convergence
+    // on every open segment even when the caller supplied a very loose TOL.
+    Quadrature::sum(points.into_iter().chain([b]).map(|end| {
+        let result = singular_endpoints(sample, start, end, tolerance.min(1e-3), ctx);
+        start = end;
+        result
+    }))
 }
 
 fn singular_endpoints(
@@ -2088,7 +2233,7 @@ fn singular_endpoints(
     b: Value,
     tolerance: f64,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     let half = (b.number - a.number) * 0.5;
     let left = transformed_integral(
         &mut |t| {
@@ -2106,7 +2251,7 @@ fn singular_endpoints(
         tolerance,
         ctx,
     )?;
-    left.binary("plus", right)
+    left.plus(right)
 }
 
 fn infinite_half(
@@ -2115,7 +2260,7 @@ fn infinite_half(
     negative: bool,
     tolerance: f64,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     if lower.imaginary != 0. {
         return Err("integ: конечная граница должна быть действительной".into());
     }
@@ -2143,7 +2288,7 @@ fn transformed_integral(
     sample: &mut impl FnMut(f64) -> Calc<Value>,
     tolerance: f64,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     let a = Value::scalar(0.)?;
     let b = Value::scalar(1.)?;
     let mut previous: Option<Value> = None;
@@ -2154,7 +2299,7 @@ fn transformed_integral(
             if integral_converges(estimate, prior, scale, tolerance)? {
                 stable += 1;
                 if stable == 2 {
-                    return Ok(estimate);
+                    return Quadrature::refined(estimate, prior, scale);
                 }
             } else {
                 stable = 0;
@@ -2179,16 +2324,19 @@ fn numeric_integ(
     b: Value,
     tolerance: f64,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     check_finite_bounds(a, b)?;
     if a.number == b.number {
-        return sample(a)?.binary("mult", b.binary("minus", a)?);
+        return Ok(Quadrature {
+            value: sample(a)?.binary("mult", b.binary("minus", a)?)?,
+            error: 0.,
+        });
     }
     // Start from several intervals to avoid basing the global estimate on
     // a single set of samples, then refine only the intervals that need it.
     const PANELS: usize = 8;
     let step = (b.number - a.number) / PANELS as f64;
-    sum((0..PANELS).map(|i| {
+    Quadrature::sum((0..PANELS).map(|i| {
         let start = a.with_number(a.number + i as f64 * step)?;
         let end = if i + 1 == PANELS {
             b
@@ -2207,23 +2355,23 @@ fn refine_integral(
     tolerance: f64,
     depth: usize,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     let middle = a.with_number(a.number + (b.number - a.number) * 0.5)?;
     if middle.number == a.number || middle.number == b.number {
-        return Ok(coarse);
+        return Err("integ: недостаточно точности для разбиения интервала".into());
     }
     let (left, lscale) = gauss_integral(sample, a, middle, 1, ctx)?;
     let (right, rscale) = gauss_integral(sample, middle, b, 1, ctx)?;
     let estimate = left.binary("plus", right)?;
     if integral_converges(estimate, coarse, lscale + rscale, tolerance)? {
-        return Ok(estimate);
+        return Quadrature::refined(estimate, coarse, lscale + rscale);
     }
     if depth >= 18 {
         return Err("integ: адаптивное интегрирование не достигло TOL".into());
     }
     let left = refine_integral(sample, [a, middle], left, tolerance, depth + 1, ctx)?;
     let right = refine_integral(sample, [middle, b], right, tolerance, depth + 1, ctx)?;
-    left.binary("plus", right)
+    left.plus(right)
 }
 
 fn romberg_integral(
@@ -2232,12 +2380,12 @@ fn romberg_integral(
     b: Value,
     tolerance: f64,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     // Uneven split reduces accidental aliasing on periodic functions.
     let middle = a.with_number(a.number + (b.number - a.number) * 0.3819660112501051)?;
     let left = romberg_segment(sample, a, middle, tolerance, ctx)?;
     let right = romberg_segment(sample, middle, b, tolerance, ctx)?;
-    left.binary("plus", right)
+    left.plus(right)
 }
 
 fn romberg_segment(
@@ -2246,7 +2394,7 @@ fn romberg_segment(
     b: Value,
     tolerance: f64,
     ctx: &Context<'_>,
-) -> Calc<Value> {
+) -> Calc<Quadrature> {
     let span = b.number - a.number;
     ctx.spend(2)?;
     let edge_width = a.with_number(span * 0.5)?;
@@ -2283,7 +2431,7 @@ fn romberg_segment(
         if integral_converges(estimate, *previous.last().unwrap(), scale, tolerance)? {
             stable += 1;
             if stable == 3 {
-                return Ok(estimate);
+                return Quadrature::refined(estimate, *previous.last().unwrap(), scale);
             }
         } else {
             stable = 0;
@@ -4045,12 +4193,18 @@ fn clamp_box(x: &mut [f64], bounds: Option<(&[f64], &[f64])>) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GradientStencil {
+    Smooth,
+    Penalty,
+}
+
 /// Damped BFGS optimizer with backtracking Armijo line search and optional box constraints.
 fn solve_bfgs(
     mut eval_obj: impl FnMut(&[f64]) -> Calc<f64>,
     x0: &[f64],
     bounds: Option<(&[f64], &[f64])>,
-    difference_scale: f64,
+    stencil: GradientStencil,
     ctx: &Context<'_>,
 ) -> Calc<Vec<f64>> {
     let n = x0.len();
@@ -4064,34 +4218,74 @@ fn solve_bfgs(
         return Err("целевая функция не определена в начальной точке".into());
     }
 
-    let grad = |pt: &[f64], f: &mut dyn FnMut(&[f64]) -> Calc<f64>| -> Calc<Vec<f64>> {
+    let grad = |pt: &[f64], fx: f64, f: &mut dyn FnMut(&[f64]) -> Calc<f64>| -> Calc<Vec<f64>> {
         let mut g = vec![0.0; n];
+        let mut trial = pt.to_vec();
         for j in 0..n {
-            let h = pt[j].abs().max(1.) * difference_scale;
-            let mut xp = pt.to_vec();
-            let mut xm = pt.to_vec();
-            xp[j] += h;
-            xm[j] -= h;
-            if let Some((lo, hi)) = bounds {
-                xp[j] = xp[j].min(hi[j]);
-                xm[j] = xm[j].max(lo[j]);
+            let x = pt[j];
+            let (lo, hi) = bounds.map_or((f64::NEG_INFINITY, f64::INFINITY), |(a, b)| (a[j], b[j]));
+            if lo == hi {
+                continue;
             }
-            let span = xp[j] - xm[j];
-            if span == 0. {
-                g[j] = 0.0;
-            } else {
-                g[j] = (f(&xp)? - f(&xm)?) / span;
+            let mut probe = |h: f64| -> Calc<(f64, f64)> {
+                // A clipped central difference is only first order at the edge.
+                // Fit a quadratic through x and two feasible neighbours instead.
+                let (first, second) = if x - h >= lo && x + h <= hi {
+                    (x - h, x + h)
+                } else {
+                    let step = if hi - x > x - lo {
+                        h.min((hi - x) * 0.5)
+                    } else {
+                        -h.min((x - lo) * 0.5)
+                    };
+                    ((x + step).clamp(lo, hi), (x + 2. * step).clamp(lo, hi))
+                };
+                let d1 = first - x;
+                let d2 = second - x;
+                if d2 == 0. {
+                    return Err("Оптимизация: интервал слишком узок для оценки градиента".into());
+                }
+                trial[j] = second;
+                let delta2 = f(&trial)? - fx;
+                let u2 = delta2 / d2;
+                if d1 == 0. || first == second {
+                    return Ok((u2, delta2.abs()));
+                }
+                trial[j] = first;
+                let delta1 = f(&trial)? - fx;
+                let u1 = delta1 / d1;
+                let slope = u1 + (u1 - u2) * (d1 / (d2 - d1));
+                Ok((slope, delta1.abs().max(delta2.abs())))
+            };
+            let mut h = x.abs().max(1.)
+                * match stencil {
+                    GradientStencil::Smooth => f64::EPSILON.cbrt(),
+                    GradientStencil::Penalty => f64::EPSILON.sqrt(),
+                };
+            let (mut slope, mut variation) = probe(h)?;
+            // A large additive constant can round both sampled values to fx.
+            // Increase spacing only for smooth objectives; a penalty may have
+            // a kink just outside the original stencil.
+            if matches!(stencil, GradientStencil::Smooth) {
+                let max_step = (0.25 * x.abs().clamp(1., 4.)).min(hi - lo);
+                while variation < fx.abs() * f64::EPSILON.sqrt() && h < max_step {
+                    h = (h * 8.).min(max_step);
+                    let Ok(next) = probe(h) else {
+                        break;
+                    };
+                    (slope, variation) = next;
+                }
             }
+            g[j] = slope;
+            trial[j] = x;
         }
         Ok(g)
     };
 
-    let mut g = grad(&x, &mut eval_obj)?;
-    // Inverse Hessian approximation H = I
+    let mut g = grad(&x, fx, &mut eval_obj)?;
     let mut h_inv = vec![vec![0.0; n]; n];
-    for i in 0..n {
-        h_inv[i][i] = 1.0;
-    }
+    let mut active = Vec::new();
+    let mut gradient_scale = 1.;
 
     for _ in 0..160 {
         ctx.spend(n * 4 + 4)?;
@@ -4111,8 +4305,25 @@ fn solve_bfgs(
         if !norm.is_finite() {
             return Err("Оптимизация: не удалось вычислить конечный градиент".into());
         }
-        if norm <= 1e-8 {
+        if norm == 0. {
             return Ok(x);
+        }
+        // Normalize the objective by the first feasible gradient on this
+        // face. A change of active constraints invalidates that scale and
+        // the inverse Hessian built in its units.
+        if active != blocked {
+            gradient_scale = norm;
+            active.clone_from(&blocked);
+            for (i, row) in h_inv.iter_mut().enumerate() {
+                row.fill(0.);
+                row[i] = 1.;
+            }
+        }
+        if norm / gradient_scale <= 1e-8 {
+            return Ok(x);
+        }
+        for component in &mut projected {
+            *component /= gradient_scale;
         }
 
         let mut d = vec![0.; n];
@@ -4171,12 +4382,20 @@ fn solve_bfgs(
         if small_step
             && s.iter()
                 .zip(&g)
-                .all(|(step, grad)| (step * grad).abs() <= 1e-12 * (1. + fx.abs()))
+                .all(|(step, grad)| (step * grad).abs() <= 1e-12 * (gradient_scale + fx.abs()))
         {
             return Ok(x);
         }
-        let g_next = grad(&x, &mut eval_obj)?;
-        let y: Vec<f64> = g_next.iter().zip(&g).map(|(a, b)| a - b).collect();
+        let g_next = grad(&x, fx, &mut eval_obj)?;
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                if blocked[i] {
+                    0.
+                } else {
+                    (g_next[i] - g[i]) / gradient_scale
+                }
+            })
+            .collect();
         let sy: f64 = s.iter().zip(&y).map(|(a, b)| a * b).sum();
         if sy > 1e-12 {
             let rho = 1.0 / sy;
@@ -4267,7 +4486,7 @@ fn optimize_builtin(
         },
         &x0,
         bounds_ref,
-        f64::EPSILON.cbrt(),
+        GradientStencil::Smooth,
         ctx,
     )?;
     f64_vec_to_datum(&sol, scalar_out)
@@ -4360,7 +4579,7 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
                     |x| Ok(sign * eval_with_vars(obj, x)?),
                     &x0,
                     None,
-                    f64::EPSILON.cbrt(),
+                    GradientStencil::Smooth,
                     ctx,
                 )?;
                 return f64_vec_to_datum(&sol, scalar_out).map(CachedValue::from);
@@ -4390,7 +4609,7 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
                     None,
                     // The squared inequality penalty changes curvature abruptly
                     // at the boundary. Keep the stencil below the feasibility scale.
-                    f64::EPSILON.sqrt(),
+                    GradientStencil::Penalty,
                     ctx,
                 )?;
                 let mut max_violation = 0.0_f64;
@@ -4660,7 +4879,11 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             Ok(fold_range(&mut |x| call_unary(f, x, ctx), *span, operation, ctx)?.into())
         }
         ("integ", [Datum::Function(f), Datum::Scalar(a), Datum::Scalar(b)]) => {
-            Ok(numeric_integ(&mut |x| call_unary(f, x, ctx), *a, *b, 1e-8, ctx)?.into())
+            Ok(
+                numeric_integ(&mut |x| call_unary(f, x, ctx), *a, *b, 1e-8, ctx)?
+                    .value
+                    .into(),
+            )
         }
         ("isum", [Datum::Function(f), Datum::Scalar(a), Datum::Scalar(b)]) => {
             Ok(indexed_fold(&mut |x| call_unary(f, x, ctx), *a, *b, "plus", ctx)?.into())
@@ -5686,6 +5909,94 @@ mod tests {
         };
         assert_eq!((tbl.rows, tbl.cols), (11, 2));
         assert!((tbl.get(10, 1).unwrap().number - std::f64::consts::E).abs() < 1e-5);
+    }
+
+    fn optimizer_context(budget: &Cell<usize>) -> Context<'_> {
+        Context {
+            cache: &[],
+            params: &[],
+            bindings: &[],
+            locals: &[],
+            budget,
+            call_depth: 0,
+            write_files: false,
+        }
+    }
+
+    #[test]
+    fn box_optimizer_is_invariant_to_positive_objective_scaling() {
+        let budget = Cell::new(1_000_000);
+        let ctx = optimizer_context(&budget);
+        for scale in [1e-16, 1e-12, 1., 1e12, 1e18] {
+            for bounds in [None, Some((&[0.][..], &[10.][..]))] {
+                let x = solve_bfgs(
+                    |x| Ok(scale * (x[0] - 3.).powi(2)),
+                    &[0.],
+                    bounds,
+                    GradientStencil::Smooth,
+                    &ctx,
+                )
+                .unwrap();
+                assert!((x[0] - 3.).abs() < 1e-6, "scale {scale}: {x:?}");
+            }
+            let point = solve_bfgs(
+                |x| Ok(scale * (1e10 * x[0] + (x[1] - 3.).powi(2))),
+                &[1., 0.],
+                Some((&[0., 0.], &[10., 10.])),
+                GradientStencil::Smooth,
+                &ctx,
+            )
+            .unwrap();
+            assert!(
+                point[0] == 0. && (point[1] - 3.).abs() < 1e-6,
+                "scale {scale}: {point:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn box_optimizer_resolves_minima_close_to_bounds() {
+        let budget = Cell::new(1_000_000);
+        let ctx = optimizer_context(&budget);
+        for (start, optimum) in [
+            (0., 1e-7),
+            (0., 1e-6),
+            (10., 9.999999),
+            (0., 0.),
+            (10., 10.),
+        ] {
+            let got = solve_bfgs(
+                |x| {
+                    assert!((0. ..=10.).contains(&x[0]));
+                    Ok((x[0] - optimum).powi(2))
+                },
+                &[start],
+                Some((&[0.], &[10.])),
+                GradientStencil::Smooth,
+                &ctx,
+            )
+            .unwrap();
+            assert!((got[0] - optimum).abs() < 1e-9, "{optimum}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn box_optimizer_handles_large_constant_in_objective() {
+        let budget = Cell::new(1_000_000);
+        let ctx = optimizer_context(&budget);
+        for start in [0., 5., 10.] {
+            for bounds in [None, Some((&[0.][..], &[10.][..]))] {
+                let x = solve_bfgs(
+                    |x| Ok(1e10 + (x[0] - 3.).powi(2)),
+                    &[start],
+                    bounds,
+                    GradientStencil::Smooth,
+                    &ctx,
+                )
+                .unwrap();
+                assert!((x[0] - 3.).abs() < 1e-5, "{start}: {x:?}");
+            }
+        }
     }
 
     #[test]
