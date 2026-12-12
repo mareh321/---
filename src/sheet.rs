@@ -668,7 +668,7 @@ fn compile_ode_block<'a, 'i>(
         .map(|&steps| compiler.expression(steps))
         .transpose()?
         .unwrap_or(Expr::Literal(Value::scalar(1000.)?));
-    Ok(Expr::OdeBlock(Box::new(OdeBlock {
+    Ok(Expr::OdeBlock(std::sync::Arc::new(OdeBlock {
         variable: independent.clone(),
         rhs: Function {
             params: vec![independent, "Y".into()],
@@ -1355,7 +1355,33 @@ impl Sheet {
                             deps: &mut deps,
                             defaults: &self.defaults,
                         };
-                        region.inline_math = inline_calculations(&rich.body, &mut compiler);
+                        let native: Vec<_> = content
+                            .into_iter()
+                            .flat_map(|text| text.descendants())
+                            .filter(|&node| {
+                                named(node, ML, "eval")
+                                    && node.parent().is_some_and(|p| named(p, WS, "math"))
+                            })
+                            .collect();
+                        if native.is_empty() {
+                            region.inline_math = inline_calculations(&rich.body, &mut compiler);
+                        } else {
+                            // Compile the actual MathML, never cached results or literal
+                            // brace pairs in surrounding prose.
+                            let ranges: Vec<_> =
+                                crate::rich_text::inline_expression_ranges(&rich.body).collect();
+                            if ranges.len() == native.len() {
+                                region.inline_math = ranges
+                                    .into_iter()
+                                    .zip(native)
+                                    .map(|(source, eval)| InlineCalculation {
+                                        source,
+                                        expression: compiler.expression(parse::eval_operand(eval)),
+                                        result: None,
+                                    })
+                                    .collect();
+                            }
+                        }
                     }
                 }
             }
@@ -3416,6 +3442,78 @@ mod tests {
 
     #[cfg(feature = "mcp")]
     #[test]
+    fn native_lists_import_edit_and_reopen_with_legacy_and_inherited_styles() {
+        use crate::editing::{replace_rich_text_region, TextStyle, LIST_NS};
+        use crate::rich_text::ParagraphList;
+        for (source, kind, old, expected) in [
+            (
+                include_str!("../fixtures/mathcad15-list-disc.xmcd"),
+                "disc",
+                "bulleted",
+                ParagraphList::Bulleted,
+            ),
+            (
+                include_str!("../fixtures/mathcad15-list-decimal.xmcd"),
+                "decimal",
+                "numbered",
+                ParagraphList::Numbered,
+            ),
+        ] {
+            let attr = format!("list-style-type=\"{kind}\"");
+            let legacy =
+                source.replace(&attr, &format!("xmlns:ls=\"{LIST_NS}\" ls:list=\"{old}\""));
+            let inherited = source
+                .replace(&attr, "list-style-type=\"inherit\"")
+                .replacen("list-style-type=\"none\"", &attr, 1);
+            for xml in [source, &legacy, &inherited] {
+                let sheet = Sheet::import(xml).unwrap();
+                let mut rich = sheet.regions[0].visual.rich_text.clone().unwrap();
+                assert_eq!(rich.body, "Mercury\nVenus\nEarth");
+                assert!(rich.paragraphs().all(|p| p.format.list == expected));
+                rich.sync("Mercury\nVenus\nEarth\nMars");
+                let copy = replace_rich_text_region(xml, "1", &rich, TextStyle::Normal).unwrap();
+                assert_eq!(
+                    copy.split("<regions>")
+                        .last()
+                        .unwrap()
+                        .matches(&attr)
+                        .count(),
+                    4
+                );
+                let reopened = Sheet::import(&copy).unwrap();
+                let text = reopened.regions[0].visual.rich_text.as_ref().unwrap();
+                assert_eq!(text.body, rich.body);
+                for (i, p) in text.paragraphs().enumerate() {
+                    assert_eq!(p.format.list, expected);
+                    assert_eq!(p.number, if kind == "decimal" { i + 1 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn inline_calculations_native_math_ignores_stale_cache_and_follows_input() {
+        let xml = include_str!("../fixtures/mathcad15-inline-eval.xmcd")
+            .replace("<ml:real>9</ml:real>", "<ml:real>777</ml:real>");
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let body = sheet.rendered_rich_text(1, None).unwrap().body.clone();
+        assert!(
+            body.starts_with("Square: ") && body.ends_with(" = 9 units."),
+            "{body}"
+        );
+        sheet.set(0, Some(4.), None).unwrap();
+        assert_eq!(sheet.incremental(), 2);
+        assert!(sheet
+            .rendered_rich_text(1, None)
+            .unwrap()
+            .body
+            .ends_with(" = 16 units."));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
     fn inline_calculations_respect_scope_and_follow_incremental_input_changes() {
         use crate::editing::{
             insert_region, replace_rich_text_region, NewRegion, TextFormat, TextStyle,
@@ -4555,6 +4653,28 @@ mod tests {
             .display(7)
             .unwrap_err()
             .contains("алгебраическим ограничениям"));
+    }
+
+    #[test]
+    fn native_ode_projection_interpolates_in_both_time_directions() {
+        let xml = include_str!("../fixtures/dae-initial.xmcd");
+        for sign in ["", "-"] {
+            let xml = xml
+                .replace(
+                    "<m:real>1</m:real><m:real>100",
+                    &format!("<m:real>{sign}1</m:real><m:real>100"),
+                )
+                .replace(
+                    "<m:real>1</m:real></m:apply></m:eval>",
+                    &format!("<m:real>{sign}0.005</m:real></m:apply></m:eval>"),
+                );
+            let mut sheet = Sheet::import(&xml).unwrap();
+            sheet.full();
+            let x = sheet.datum_for_export(5).unwrap().scalar().unwrap().number;
+            let z = sheet.datum_for_export(6).unwrap().scalar().unwrap().number;
+            assert!((z - x * x).abs() < 1e-10, "{z} != {x}²");
+            assert!((x - 2.).abs() > 0.009 && (x - 2.).abs() < 0.011);
+        }
     }
 
     #[test]

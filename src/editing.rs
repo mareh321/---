@@ -3230,6 +3230,37 @@ fn text_styles<'a, 'input>(root: Xml<'a, 'input>) -> Option<Xml<'a, 'input>> {
         })
 }
 
+pub(crate) fn paragraph_list(p: Xml<'_, '_>) -> Option<crate::rich_text::ParagraphList> {
+    use crate::rich_text::ParagraphList;
+    // Explicit native settings override inherited styles and legacy List extensions.
+    let native = match p.attribute("list-style-type") {
+        None | Some("inherit") => {
+            match p.attribute((LIST_NS, "list")) {
+                Some("bulleted") => return Some(ParagraphList::Bulleted),
+                Some("numbered") => return Some(ParagraphList::Numbered),
+                Some(_) => return None,
+                None => {}
+            }
+            let name = p.attribute("style").unwrap_or("Normal");
+            text_styles(p.document().root_element())
+                .and_then(|styles| {
+                    elements(styles).find(|&node| {
+                        named(node, WS, "textStyle") && node.attribute("name") == Some(name)
+                    })
+                })
+                .and_then(|style| elements(style).find(|&node| named(node, WS, "blockAttr")))
+                .and_then(|block| block.attribute("list-style-type"))
+        }
+        value => value,
+    };
+    match native {
+        None | Some("inherit" | "none") => Some(ParagraphList::None),
+        Some("disc") => Some(ParagraphList::Bulleted),
+        Some("decimal") => Some(ParagraphList::Numbered),
+        _ => None,
+    }
+}
+
 pub(crate) fn paragraph_text_format(p: Xml<'_, '_>) -> Option<TextFormat> {
     let styles = text_styles(p.document().root_element())?;
     let style = p.attribute("style").unwrap_or("Normal");
@@ -3304,7 +3335,7 @@ fn uniform_text_format(text: Xml<'_, '_>) -> Option<TextFormat> {
     let read = |p| {
         if !named(p, WS, "p")
             || elements(p).next().is_some()
-            || p.attribute((LIST_NS, "list")).is_some()
+            || paragraph_list(p)? != crate::rich_text::ParagraphList::None
             || p.attribute("style").unwrap_or("Normal") != style
         {
             return None;
@@ -5242,7 +5273,7 @@ pub fn replace_rich_text_region(
             paragraph.format.alignment.name(),
         ));
         if let Some(list) = paragraph.format.list.xml_value() {
-            paragraphs.push_str(&format!(r#" xmlns:ls="{LIST_NS}" ls:list="{list}""#));
+            paragraphs.push_str(&format!(r#" list-style-type="{list}""#));
         }
         paragraphs.push('>');
         largest = largest.max(TextFormat::for_heading(paragraph.format.style.heading_level()).size);

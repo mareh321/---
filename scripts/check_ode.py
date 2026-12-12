@@ -201,6 +201,12 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
         tool("open_sheet", path="dae-initial-copy.xmcd")
         assert table("6") == result
         midpoint_error = function_value("g", 0.005) - function_value("f", 0.005)**2
+        assert abs(midpoint_error) < 1e-10, midpoint_error
+        for t in (0.001, 0.045, 0.333, 0.999):
+            assert abs(function_value("g", t) - function_value("f", t)**2) < 1e-10
+        crossing = tool("eval_expr", expression="ode_event(g, 3.96, -1) =", use_current_sheet=True)
+        event_time = float(crossing["value"])
+        assert 0 < event_time < 0.01 and abs(function_value("g", event_time)-3.96) < 1e-10
         print(f"Between-node constraint residual at t=0.005: {midpoint_error:.9g}")
         print("Missing z(0) recovered as 4, all 101 nodes and XMCD reload passed.")
 
@@ -231,6 +237,10 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
                 rows = table("6")
                 assert rows[0] == (0., 6., 4., 2.), rows[0]
                 assert max(abs(w-z-x) for _,w,z,x in rows) < 1e-8
+                for t in (0.005, 0.875):
+                    x = function_value("f", t)
+                    assert abs(function_value("g", t)-x*x) < 1e-10
+                    assert abs(function_value("h", t)-x*x-x) < 1e-10
         print("Coupled constraints: two unknowns, one fixed, and inconsistent explicit data passed.")
 
         source = base / "Calculus_DEs/pendulum.xmcd"

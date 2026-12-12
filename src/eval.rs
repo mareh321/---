@@ -1144,8 +1144,8 @@ pub enum Expr {
     Symbolic(Box<crate::symbolic::SymbolicProgram>, Vec<(String, usize)>),
     SolveBlock(Box<SolveBlockExpr>),
     Unpack(Box<Expr>, usize),
-    OdeBlock(Box<OdeBlock>),
-    OdeSample(Arc<Matrix>, usize),
+    OdeBlock(Arc<OdeBlock>),
+    OdeSample(Arc<Matrix>, usize, Option<Arc<OdeBlock>>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -1521,6 +1521,10 @@ impl Expr {
             Self::Projected(index, _) => *index += offset,
             Self::Unpack(value, _) => value.shift_refs(offset),
             Self::OdeBlock(block) => {
+                // Imported formulas are shifted before evaluation creates sampled functions.
+                let Some(block) = Arc::get_mut(block) else {
+                    return;
+                };
                 block.rhs.body.shift_refs(offset);
                 for (x, y) in block.initials.iter_mut().flatten() {
                     x.shift_refs(offset);
@@ -1620,13 +1624,13 @@ impl Expr {
                 Ok(value)
             }
             Self::OdeBlock(block) => Ok(block.evaluate(ctx)?.datum),
-            Self::OdeSample(table, slot) => {
+            Self::OdeSample(table, slot, constraint) => {
                 let at = ctx
                     .params
                     .first()
                     .ok_or("Odesolve: нет аргумента функции")?
                     .scalar()?;
-                interpolate_ode(table, *slot, at).map(Datum::from)
+                interpolate_ode(table, *slot, at, constraint.as_deref(), ctx).map(Datum::from)
             }
             Self::SolverError(index) => NameRef::SolverError(*index).read(ctx.entry(*index)?),
             Self::Param(index) => ctx
@@ -3959,6 +3963,20 @@ impl OdeBlock {
             .map(|&row| (0..n).map(|col| if row == col { 1. } else { 0. }).collect())
             .collect();
         let mass = RadauMass { rows, null_rows };
+        self.constrain(x, state, true, ctx)?;
+        Ok(Some(mass))
+    }
+
+    // Only missing coordinates may move at t0. Inside an integration step all
+    // algebraic coordinates must be solved together, even those fixed at t0.
+    fn constrain(
+        &self,
+        x: Value,
+        state: &mut [Value],
+        initial: bool,
+        ctx: &Context<'_>,
+    ) -> Calc<()> {
+        let n = state.len();
         let eval = |state: Datum| -> Calc<Vec<f64>> {
             let result = call_binary(&self.rhs, x.into(), state, ctx)?;
             self.algebraic_slots
@@ -3974,7 +3992,7 @@ impl OdeBlock {
             )?)))
         };
         let norm = |r: &[f64]| r.iter().map(|v| v.abs()).fold(0., f64::max);
-        let missing = self.initials.iter().any(Option::is_none);
+        let missing = !initial || self.initials.iter().any(Option::is_none);
         let m = self.algebraic_slots.len();
         let mut r = residual(state)?;
         // Keep the full index-one rank check even for consistent initial data.
@@ -3991,9 +4009,9 @@ impl OdeBlock {
                 }
             }
             let delta = solve_linear_f64(jacobian, r.iter().map(|v| -v).collect())
-                .ok_or("Odesolve: ограничения не определяют алгебраические переменные в начальной точке. Поддерживаются системы индекса 1")?;
+                .ok_or("Odesolve: ограничения не определяют алгебраические переменные в расчётной точке. Поддерживаются системы индекса 1")?;
             if !missing || norm(&r) <= 1e-11 {
-                return Ok(Some(mass));
+                return Ok(());
             }
             // Damped Newton step on omitted coordinates only. Explicit values
             // are fixed, including in trial evaluations.
@@ -4001,7 +4019,7 @@ impl OdeBlock {
             for k in 0..16 {
                 let mut trial = state.to_vec();
                 for (&slot, &step) in self.algebraic_slots.iter().zip(&delta) {
-                    if self.initials[slot].is_none() {
+                    if !initial || self.initials[slot].is_none() {
                         trial[slot] =
                             state[slot].with_number(state[slot].number + step * 0.5_f64.powi(k))?;
                     }
@@ -4019,10 +4037,13 @@ impl OdeBlock {
                 break;
             }
         }
+        if !initial {
+            return Err("Odesolve: не удалось согласовать ограничения между узлами".into());
+        }
         Err("Odesolve: не удалось согласовать начальные данные. Задайте начальные значения алгебраических переменных явно".into())
     }
 
-    fn evaluate(&self, ctx: &Context<'_>) -> Calc<CachedValue> {
+    fn evaluate(self: &Arc<Self>, ctx: &Context<'_>) -> Calc<CachedValue> {
         let scalar = |expr: &Expr| expr.evaluate(ctx)?.scalar();
         let (time, _) = self
             .initials
@@ -4081,7 +4102,11 @@ impl OdeBlock {
             .map(|&slot| {
                 Datum::Function(Arc::new(Function {
                     params: vec![self.variable.clone()],
-                    body: Expr::OdeSample(table.clone(), slot + 1),
+                    body: Expr::OdeSample(
+                        table.clone(),
+                        slot + 1,
+                        self.algebraic_slots.contains(&slot).then(|| self.clone()),
+                    ),
                 }))
             })
             .collect();
@@ -4106,14 +4131,14 @@ impl OdeBlock {
     }
 }
 
-// Follow the same piecewise linear trajectory as OdeSample, in integration order.
-fn ode_event(source: &Datum, level: Value, direction: f64) -> Calc<Value> {
-    let (table, column) = match source {
+// Bracket events in integration order. Algebraic samples need a nonlinear refinement.
+fn ode_event(source: &Datum, level: Value, direction: f64, ctx: &Context<'_>) -> Calc<Value> {
+    let (table, column, constraint) = match source {
         Datum::Function(f) => match &f.body {
-            Expr::OdeSample(table, slot) => (table, *slot),
+            Expr::OdeSample(table, slot, constraint) => (table, *slot, constraint.as_deref()),
             _ => return Err("ode_event: требуется функция из блока Odesolve".into()),
         },
-        Datum::Matrix(table) if table.cols == 2 && table.rows >= 2 => (table, 1),
+        Datum::Matrix(table) if table.cols == 2 && table.rows >= 2 => (table, 1, None),
         _ => {
             return Err("ode_event: требуется решение Odesolve или таблица из двух столбцов".into())
         }
@@ -4170,6 +4195,25 @@ fn ode_event(source: &Datum, level: Value, direction: f64) -> Calc<Value> {
         if b == level.number {
             return Ok(right);
         }
+        if let Some(block) = constraint {
+            let (mut lo, mut hi) = (left, right);
+            for _ in 0..64 {
+                let mid = lo.with_number(0.5 * lo.number + 0.5 * hi.number)?;
+                if mid.number == lo.number || mid.number == hi.number {
+                    return Ok(mid);
+                }
+                let y = interpolate_ode(table, column, mid, Some(block), ctx)?.number;
+                if y == level.number {
+                    return Ok(mid);
+                }
+                if (y < level.number) == (a < b) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Ok(lo);
+        }
         // Opposite signs can overflow b-a even for finite endpoints.
         let scale = if (b - a).is_finite() { 1. } else { 0.5 };
         let w = (scale * level.number - scale * a) / (scale * b - scale * a);
@@ -4180,7 +4224,13 @@ fn ode_event(source: &Datum, level: Value, direction: f64) -> Calc<Value> {
     Err("ode_event: уровень не достигнут в заданном направлении".into())
 }
 
-fn interpolate_ode(table: &Matrix, column: usize, at: Value) -> Calc<Value> {
+fn interpolate_ode(
+    table: &Matrix,
+    column: usize,
+    at: Value,
+    constraint: Option<&OdeBlock>,
+    ctx: &Context<'_>,
+) -> Calc<Value> {
     let first = table.get(0, 0)?;
     let last = table.get(table.rows - 1, 0)?;
     if at.imaginary != 0.
@@ -4203,12 +4253,26 @@ fn interpolate_ode(table: &Matrix, column: usize, at: Value) -> Calc<Value> {
             hi = mid;
         }
     }
-    let a = table.get(lo, column)?;
-    let b = table.get(hi, column)?;
     let x0 = table.get(lo, 0)?.number;
     let x1 = table.get(hi, 0)?.number;
     let weight = (at.number - x0) / (x1 - x0);
-    a.binary("plus", b.binary("minus", a)?.multiply_number(weight)?)
+    if at.number == x0 {
+        return table.get(lo, column);
+    }
+    if at.number == x1 {
+        return table.get(hi, column);
+    }
+    let linear = |col| {
+        let a = table.get(lo, col)?;
+        let b = table.get(hi, col)?;
+        a.binary("plus", b.binary("minus", a)?.multiply_number(weight)?)
+    };
+    let Some(block) = constraint else {
+        return linear(column);
+    };
+    let mut state = (1..table.cols).map(linear).collect::<Calc<Vec<_>>>()?;
+    block.constrain(at, &mut state, false, ctx)?;
+    Ok(state[column - 1])
 }
 
 fn solve_linear_f64(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
@@ -5241,10 +5305,10 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             )
         }
         ("ode_event", [source, Datum::Scalar(level)]) => {
-            ode_event(source, *level, 0.).map(Datum::from)
+            ode_event(source, *level, 0., ctx).map(Datum::from)
         }
         ("ode_event", [source, Datum::Scalar(level), Datum::Scalar(direction)]) => {
-            ode_event(source, *level, direction.real_scalar()?).map(Datum::from)
+            ode_event(source, *level, direction.real_scalar()?, ctx).map(Datum::from)
         }
         ("odesolve", [Datum::Function(f), Datum::Scalar(x0), y0, Datum::Scalar(x1)]) => {
             solve_ode(f, *x0, y0, *x1, 256, OdeOutput::Final, ctx)

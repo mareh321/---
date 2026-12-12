@@ -183,6 +183,47 @@ def check_numerical_parameters(tool):
                 assert abs(actual - expected) < 1e-7, (region, a, b, actual)
 
 
+def check_native_inline(tool, directory):
+    import re
+    from html import unescape
+    import xml.etree.ElementTree as ET
+    original = Path(__file__).resolve().parents[1] / "fixtures/mathcad15-inline-eval.xmcd"
+    tool("open_sheet", path=str(original))
+    for phase, value in (("original", 9), ("changed", 16), ("copy", 16)):
+        if phase == "changed":
+            tool("set_input", region_id="1", value=4)
+        if phase == "copy":
+            tool("export_xmcd", path="inline-copy.xmcd")
+            xml = ET.parse(Path(directory) / "inline-copy.xmcd")
+            assert xml.find(".//{*}p/{*}region/{*}math/{*}eval/{*}apply/{*}pow") is not None
+            tool("open_sheet", path="inline-copy.xmcd")
+        name = f"inline-{phase}.html"
+        tool("export_report", path=name)
+        html = (Path(directory) / name).read_text(encoding="utf-8")
+        text = unescape(re.sub("<[^>]+>", "", html)).replace(" ", "")
+        assert re.search(rf"Square:.*?={value}units\.", text), (phase, text[-180:])
+    print("Native inline evaluation: 9 to 16, preserved XMCD and HTML after reload.")
+
+
+def check_native_lists(tool, directory):
+    for kind, tag in [("disc", "ul"), ("decimal", "ol")]:
+        original = Path(__file__).resolve().parents[1] / "fixtures" / f"mathcad15-list-{kind}.xmcd"
+        tool("open_sheet", path=str(original))
+        for phase in ("original", "copy"):
+            name = f"list-{kind}-{phase}.html"
+            tool("export_report", path=name)
+            html = (Path(directory) / name).read_text(encoding="utf-8")
+            assert html.count(f"<{tag} ") == 1 and html.count("<li>") == 3, (kind, phase)
+            assert html.index("Mercury") < html.index("Venus") < html.index("Earth")
+            if phase == "original":
+                copy = f"list-{kind}-copy.xmcd"
+                tool("export_xmcd", path=copy)
+                xml = (Path(directory) / copy).read_text(encoding="utf-8-sig")
+                assert xml.count(f'list-style-type="{kind}"') == 3, kind
+                tool("open_sheet", path=copy)
+    print("Mathcad lists: bullets and numbering survived XMCD reload and HTML export.")
+
+
 def check(binary, directory, include_pdf, exchange_only=False, numerics_only=False):
     with subprocess.Popen(
         [str(binary)],
@@ -233,6 +274,10 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
             assert init["protocolVersion"] == "2025-11-25"
             send({"method": "notifications/initialized"})
             assert request("ping") == {}
+            if not (exchange_only or numerics_only):
+                check_native_lists(tool, directory)
+                check_native_inline(tool, directory)
+                tool("new_sheet")
             tools = {entry["name"] for entry in request("tools/list")["tools"]}
             required = {
                 "new_sheet",

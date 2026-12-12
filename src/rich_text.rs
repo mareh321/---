@@ -103,8 +103,8 @@ impl ParagraphList {
     pub(crate) fn xml_value(self) -> Option<&'static str> {
         match self {
             Self::None => None,
-            Self::Bulleted => Some("bulleted"),
-            Self::Numbered => Some("numbered"),
+            Self::Bulleted => Some("disc"),
+            Self::Numbered => Some("decimal"),
         }
     }
 }
@@ -166,12 +166,7 @@ impl RichText {
             let paragraph_format = ParagraphFormat {
                 style,
                 alignment: format.alignment,
-                list: match paragraph.attribute((LIST_NS, "list")) {
-                    None => ParagraphList::None,
-                    Some("bulleted") => ParagraphList::Bulleted,
-                    Some("numbered") => ParagraphList::Numbered,
-                    _ => return None,
-                },
+                list: crate::editing::paragraph_list(paragraph)?,
             };
             rich.paragraphs.push(paragraph_format);
             let start = rich.body.len();
@@ -219,6 +214,25 @@ impl RichText {
             }
             let mut next = format.clone();
             match node.tag_name().name() {
+                "region" => {
+                    let math = elements(node).find(|&n| named(n, WS, "math"))?;
+                    let eval = elements(math).next()?;
+                    if math.attribute("disable-calc") == Some("true")
+                        || !named(eval, "http://schemas.mathsoft.com/math30", "eval")
+                        || crate::parse::display_unit(eval).is_some()
+                    {
+                        return None;
+                    }
+                    let operand = crate::parse::eval_operand(eval);
+                    let formula =
+                        crate::editing::FormulaSource::from_statement(operand, false)?.source?;
+                    if formula.contains(['{', '}', '\n']) {
+                        return None;
+                    }
+                    self.inline_math = true;
+                    self.push(&format!("{{{{ {formula} }}}}"), format);
+                    continue;
+                }
                 "b" => next.text.bold = true,
                 "i" => next.text.italic = true,
                 "u" => next.text.underline = true,
