@@ -917,6 +917,38 @@ impl MathEditor {
         }
     }
 
+    /// A unit selected from the catalog is a factor after a numeric literal.
+    /// Typed text and pasted source still use the ordinary parser.
+    pub fn insert_unit(&mut self, symbol: &str) {
+        self.take_selection();
+        self.clamp_cursor();
+        let offset = self.cursor.offset;
+        let slot = self.current_slot_mut();
+        let (left, right) = slot.items.split_at(offset);
+        let token_char = |item: &MathItem| matches!(item, MathItem::Char(c) if c.is_alphanumeric() || matches!(c, '_' | '.'));
+        if !right.first().is_some_and(token_char) {
+            let mut end = left.len();
+            while end > 0 && matches!(left[end-1], MathItem::Char(c) if c.is_whitespace()) {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0 && token_char(&left[start - 1]) {
+                start -= 1;
+            }
+            let token: String = left[start..end]
+                .iter()
+                .filter_map(|item| match item {
+                    MathItem::Char(c) => Some(*c),
+                    _ => None,
+                })
+                .collect();
+            if token.contains(|c: char| c.is_ascii_digit()) && token.parse::<f64>().is_ok() {
+                self.insert_raw("*");
+            }
+        }
+        self.insert_raw(symbol);
+    }
+
     pub fn insert_raw(&mut self, text: &str) {
         self.take_selection();
         self.clamp_cursor();

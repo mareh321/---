@@ -1829,6 +1829,12 @@ enum ReportFormat {
     Print,
 }
 
+struct FilePropertiesDialog {
+    fields: editing::FileProperties,
+    focus_title: bool,
+    error: Option<String>,
+}
+
 struct ReportDialog {
     format: ReportFormat,
     selected_pages: bool,
@@ -2000,6 +2006,7 @@ struct Workbench {
     show_grid: bool,
     show_regions: bool,
     print_preview: bool,
+    file_dialog: Option<FilePropertiesDialog>,
     page_dialog: Option<editing::PageSettings>,
     report_dialog: Option<ReportDialog>,
     animation: Option<AnimationState>,
@@ -2082,6 +2089,7 @@ impl Workbench {
             show_grid: false,
             show_regions: false,
             print_preview: false,
+            file_dialog: None,
             page_dialog: None,
             report_dialog: None,
             animation: None,
@@ -2133,6 +2141,7 @@ impl Workbench {
         self.details.clear();
         self.editor = None;
         self.table_editor = None;
+        self.file_dialog = None;
         self.page_dialog = None;
         self.report_dialog = None;
         self.animation = None;
@@ -2199,6 +2208,7 @@ impl Workbench {
             || self.insertion.is_some()
             || self.editor.is_some()
             || self.table_editor.is_some()
+            || self.file_dialog.is_some()
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
@@ -2252,6 +2262,7 @@ impl Workbench {
             || self.table_editor.is_some()
             || self.region_search.is_some()
             || self.formula_catalog.is_some()
+            || self.file_dialog.is_some()
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
@@ -3641,6 +3652,117 @@ impl Workbench {
         self.status = "Экспорт PDF…".into();
     }
 
+    fn open_file_properties(&mut self) {
+        match editing::FileProperties::read(&self.document.xml) {
+            Ok(fields) => {
+                self.file_dialog = Some(FilePropertiesDialog {
+                    fields,
+                    focus_title: true,
+                    error: None,
+                })
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn apply_file_properties(&mut self, properties: &editing::FileProperties) -> Calc<()> {
+        let xml = properties.write(&self.document.xml)?;
+        if xml == self.document.xml {
+            return Ok(());
+        }
+        // Editing metadata shifts byte ranges used for later formula and input edits.
+        let mut candidate = self.document.rebuild(&xml, None)?;
+        candidate.formula_changed = self.document.formula_changed;
+        self.record_undo(self.document.snapshot());
+        self.document = candidate;
+        self.error = None;
+        self.status = "Свойства изменены. Сохраните копию листа (Ctrl+S)".into();
+        Ok(())
+    }
+
+    fn file_properties_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.file_dialog.take() else {
+            return;
+        };
+        let response =
+            egui::Modal::new(egui::Id::new(("file_properties", self.generation))).show(ctx, |ui| {
+                ui.set_width(470.);
+                ui.heading("Свойства файла");
+                let path = self
+                    .document
+                    .path
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| format!("{} · без файла", self.document.name));
+                let name = self
+                    .document
+                    .path
+                    .as_deref()
+                    .map(file_name)
+                    .unwrap_or_else(|| path.clone());
+                ui.add(egui::Label::new(name).truncate())
+                    .on_hover_text(&path);
+                let first = self.document.page_settings.first_page;
+                let pages = self.document.print_pages().len();
+                ui.label(format!(
+                    "Страницы {}–{}   ·   Формул {}",
+                    first,
+                    first + pages.saturating_sub(1),
+                    self.document.formulas
+                ));
+                ui.separator();
+                let fields = &mut dialog.fields;
+                let label = |ui: &mut egui::Ui, caption| {
+                    ui.add_sized([116., 22.], egui::Label::new(caption).halign(Align::Min));
+                };
+                for (caption, value) in [
+                    ("Название", &mut fields.title),
+                    ("Автор", &mut fields.author),
+                    ("Организация", &mut fields.company),
+                    ("Ключевые слова", &mut fields.keywords),
+                ] {
+                    ui.horizontal(|ui| {
+                        label(ui, caption);
+                        let input =
+                            ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
+                        if std::mem::take(&mut dialog.focus_title) {
+                            input.request_focus();
+                        }
+                    });
+                }
+                ui.horizontal_top(|ui| {
+                    label(ui, "Описание");
+                    egui::ScrollArea::vertical().max_height(90.).show(ui, |ui| {
+                        ui.add(
+                            TextEdit::multiline(&mut fields.description)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                });
+                if let Some(message) = &dialog.error {
+                    ui.label(RichText::new(message).color(ERROR_DARK));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    (
+                        ui.button("Применить").clicked(),
+                        ui.button("Отмена").clicked(),
+                    )
+                })
+                .inner
+            });
+        if response.inner.0 {
+            match self.apply_file_properties(&dialog.fields) {
+                Ok(()) => return,
+                Err(error) => dialog.error = Some(error),
+            }
+        } else if response.inner.1 || response.should_close() {
+            return;
+        }
+        self.file_dialog = Some(dialog);
+    }
+
     fn page_setup_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut settings) = self.page_dialog.take() else {
             return;
@@ -4280,6 +4402,7 @@ impl Workbench {
             || self.insertion.is_some()
             || self.editor.is_some()
             || self.table_editor.is_some()
+            || self.file_dialog.is_some()
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
@@ -6478,6 +6601,14 @@ impl Workbench {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.add_enabled(
+                            self.sheet_commands_available(ctx),
+                            egui::Button::new("Свойства файла…"),
+                        ).clicked() {
+                            self.open_file_properties();
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("Закрыть лист (Ctrl+W)").clicked() {
                             self.request_open(Open::CloseTab);
                             ui.close();
@@ -8286,6 +8417,7 @@ impl Workbench {
             || self.editor.is_some()
             || self.table_editor.is_some()
             || self.region_search.is_some()
+            || self.file_dialog.is_some()
             || self.page_dialog.is_some()
             || self.report_dialog.is_some()
             || self.area_dialog.is_some()
@@ -10640,6 +10772,7 @@ impl Workbench {
             self.region_search_dialog(ctx);
             self.formula_dialog(ctx);
             self.table_dialog(ctx);
+            self.file_properties_dialog(ctx);
             self.page_setup_dialog(ctx);
             self.report_export_dialog(ctx);
             self.insert_dialog(ctx);
@@ -14671,6 +14804,74 @@ mod tests {
         let (pasted, _) = editing::paste_regions(list_rs::BLANK, &copied, 18., 24.).unwrap();
         let pasted = Worksheet::load(&pasted, "Вставка".into(), None).unwrap();
         assert_eq!(pasted.sheet.regions[0].visual.text_format, Some(format));
+    }
+
+    #[test]
+    fn file_properties_rebase_input_ranges_without_changing_history_on_cancel() {
+        let ctx = egui::Context::default();
+        let mut app = Workbench::new(&ctx, None).unwrap();
+        let xml = include_str!("../fixtures/editor-page-clipboard.xmcd");
+        app.replace(Worksheet::load(xml, "Проверка".into(), None).unwrap());
+        let index = app.document.by_id("2").unwrap();
+        app.document.update_input(index, Some(5.)).unwrap();
+        let before = app.document.xml.clone();
+        let frame = |app: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 560.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &[], false, |_| {}),
+            )
+        };
+        app.open_file_properties();
+        frame(&mut app, vec![]);
+        assert!(!app.sheet_commands_available(&ctx));
+        let title_id = ctx.memory(|m| m.focused()).unwrap();
+        frame(&mut app, vec![egui::Event::Text("Черновик".into())]);
+        assert!(ctx.read_response(title_id).unwrap().rect.width() >= 300.);
+        assert_eq!(app.file_dialog.as_ref().unwrap().fields.title, "Черновик");
+        frame(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: Some(Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.file_dialog.is_none());
+        assert_eq!(app.document.xml, before);
+        assert!(app.undo_stack.is_empty());
+
+        let fields = editing::FileProperties {
+            title: "Тест <1> & 2".into(),
+            ..Default::default()
+        };
+        app.apply_file_properties(&fields).unwrap();
+        app.apply_file_properties(&fields).unwrap();
+        assert_eq!(app.undo_stack.len(), 1);
+        assert!(app.document.unsaved);
+        assert_eq!(app.document.sheet.input_value(index), Some(5.));
+        let copy = app.document.export().unwrap();
+        let reopened = Worksheet::load(&copy, "Копия".into(), None).unwrap();
+        assert_eq!(editing::FileProperties::read(&copy).unwrap(), fields);
+        assert_eq!(
+            reopened
+                .sheet
+                .display(reopened.by_id("4").unwrap())
+                .unwrap(),
+            "25"
+        );
+        assert_eq!(reopened.page_settings.first_page, 7);
+        assert_eq!(reopened.print_pages().len(), 2);
+        app.undo();
+        assert_eq!(app.document.xml, before);
+        assert_eq!(app.document.sheet.input_value(index), Some(5.));
+        app.redo();
+        assert_eq!(app.document.export().unwrap(), copy);
     }
 
     #[test]

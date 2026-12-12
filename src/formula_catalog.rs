@@ -223,7 +223,7 @@ fn entries(kind: Kind) -> Vec<Entry> {
                 detail,
                 group,
                 aliases: &[],
-                action: PaletteAction::Raw(token),
+                action: PaletteAction::Unit(token),
             })
             .collect();
     }
@@ -476,4 +476,46 @@ fn example(token: &str) -> Option<&'static str> {
         "sqrt" => "sqrt(9) = 3",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use list_rs::math_editor::MathEditor;
+
+    #[test]
+    fn catalog_unit_multiplies_a_number_in_one_undo_step() {
+        let action = entries(Kind::Unit)
+            .into_iter()
+            .find(|entry| entry.token == "MPa")
+            .unwrap()
+            .action;
+        for (start, expected) in [
+            ("2", "2*MPa"),
+            ("2*", "2*MPa"),
+            ("2 * ", "2 * MPa"),
+            ("2.5", "2.5*MPa"),
+            ("2e-3", "2e-3*MPa"),
+            ("", "MPa"),
+            ("x2", "x2MPa"),
+            ("p := 30", "p := 30*MPa"),
+            ("2 ", "2 *MPa"),
+        ] {
+            let mut editor = MathEditor::empty();
+            editor.insert_raw(start);
+            assert!(action.apply(&mut editor));
+            assert_eq!(editor.to_source(), expected);
+            assert!(editor.undo());
+            assert_eq!(editor.to_source(), start);
+        }
+        let mut editor = MathEditor::empty();
+        editor.insert_fraction();
+        editor.insert_raw("3");
+        let path = editor.cursor.path.clone();
+        action.apply(&mut editor);
+        assert_eq!(editor.slot_at(&path).unwrap().to_source(), "3*MPa");
+        editor.select_slot(path.clone());
+        action.apply(&mut editor);
+        assert_eq!(editor.slot_at(&path).unwrap().to_source(), "MPa");
+    }
 }

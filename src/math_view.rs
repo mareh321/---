@@ -60,6 +60,7 @@ pub enum PaletteAction {
     Matrix(usize, usize),
     Call(&'static str),
     Raw(&'static str),
+    Unit(&'static str),
 }
 
 impl PaletteAction {
@@ -79,6 +80,7 @@ impl PaletteAction {
             Self::Matrix(r, c) => editor.insert_matrix(r, c),
             Self::Call(name) => editor.insert_call_template(name),
             Self::Raw(text) => editor.insert_raw(text),
+            Self::Unit(symbol) => editor.insert_unit(symbol),
         })
     }
 }

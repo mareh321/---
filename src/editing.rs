@@ -2395,7 +2395,9 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+mod file_properties;
 mod native_chart;
+pub use file_properties::FileProperties;
 
 fn decode_mathcad_plot_item(
     raw: &[u8],
