@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+  <regions>
+    <region region-id="1" left="30" top="45"><math><m:define><m:id>k</m:id><m:real>3</m:real></m:define></math></region>
+  </regions>
+</worksheet>

@@ -113,10 +113,16 @@ impl ActiveSheet {
 
     fn require_unlocked_region(&self, index: usize) -> Calc<()> {
         let region = &self.sheet.regions[index];
-        if region.imported {
-            return Ok(());
+        if !region.imported {
+            editing::require_unlocked_position(&self.areas, region.visual.top)?;
         }
-        editing::require_unlocked_position(&self.areas, region.visual.top)
+        if region.visual.properties.protected {
+            return Err(format!(
+                "Регион #{} защищён. Снимите защиту в свойствах региона.",
+                region.source_id
+            ));
+        }
+        Ok(())
     }
 
     fn rebuild(&self, xml: &str, replacing: Option<usize>) -> Calc<Self> {
@@ -827,6 +833,7 @@ impl McpServer {
 
     fn tool_edit_native_table(&mut self, args: &Json) -> Calc<Json> {
         let index = self.doc.resolve_region(args)?;
+        self.doc.require_unlocked_region(index)?;
         let region = &self.doc.sheet.regions[index];
         if region.imported || !region.visual.native_input_table {
             return Err("выберите входную таблицу Mathcad на активном листе".into());
@@ -853,6 +860,7 @@ impl McpServer {
 
     fn tool_move_region(&mut self, args: &Json) -> Calc<Json> {
         let idx = self.doc.resolve_region(args)?;
+        self.doc.require_unlocked_region(idx)?;
         let left = args
             .get("left")
             .and_then(Json::as_f64)
@@ -874,6 +882,7 @@ impl McpServer {
 
     fn tool_delete_region(&mut self, args: &Json) -> Calc<Json> {
         let idx = self.doc.resolve_region(args)?;
+        self.doc.require_unlocked_region(idx)?;
         let region_id = self.doc.sheet.regions[idx].source_id.clone();
         let xml = editing::delete_regions(&self.doc.xml, std::slice::from_ref(&region_id))?;
         self.doc = self.doc.rebuild(&xml, Some(idx))?;
@@ -886,6 +895,7 @@ impl McpServer {
 
     fn tool_set_display_unit(&mut self, args: &Json) -> Calc<Json> {
         let idx = self.doc.resolve_region(args)?;
+        self.doc.require_unlocked_region(idx)?;
         let region_id = self.doc.sheet.regions[idx].source_id.clone();
         let unit = args
             .get("unit")

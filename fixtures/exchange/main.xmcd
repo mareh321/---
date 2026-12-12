@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+  <regions>
+    <region region-id="1" left="30" top="45"><reference href="factor.xmcd"/></region>
+    <region region-id="2" left="30" top="90"><math><m:define><m:id>x</m:id><m:real>4</m:real></m:define></math></region>
+    <region region-id="3" left="30" top="135" is-protected="true"><math><m:eval><m:apply><m:mult/><m:id>k</m:id><m:id>x</m:id></m:apply></m:eval></math></region>
+    <region region-id="4" left="30" top="180"><component item-idref="7"><inputs><m:id>x</m:id></inputs><outputs><m:id>external</m:id></outputs></component></region>
+    <region region-id="5" left="30" top="225"><math><m:eval><m:id>external</m:id></m:eval></math></region>
+    <region region-id="6" left="30" top="270"><math><m:eval><m:apply><m:plus/><m:id>x</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+  </regions>
+</worksheet>

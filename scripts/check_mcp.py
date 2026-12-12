@@ -1,6 +1,7 @@
 """Exercise the MCP server as a separate stdio process using scratch files."""
 
 import argparse
+import gzip
 import json
 from pathlib import Path
 from queue import Queue
@@ -11,7 +12,78 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 
-def check(binary, directory, include_pdf):
+def check_exchange(tool, directory):
+    source = Path(__file__).resolve().parents[1] / "fixtures" / "exchange"
+    folder = directory / "project"
+    shutil.copytree(source, folder)
+    main = folder / "main.xmcd"
+    packed = folder / "main.xmcdz"
+    plain = folder / "plain.xmcdz"
+    plain.write_bytes(main.read_bytes())
+    tool("open_sheet", path=str(plain))
+    assert tool("get_region", region_id="3")["value"] == "12"
+    packed.write_bytes(gzip.compress(main.read_bytes()))
+    tool("open_sheet", path=str(packed))
+
+    def verify(product, independent):
+        def region(number):
+            return tool("get_region", region_id=str(number))
+
+        assert region(2)["editable"]
+        assert region(3)["value"] == str(product)
+        assert region(3)["top"] == 135
+        assert "внешний компонент" in region(4)["error"]
+        assert region(5)["error_origin"]["region_id"] == "4"
+        assert region(6)["value"] == str(independent)
+
+    verify(12, 5)
+    tool("set_display_unit", region_id="3", unit="m", error="защищён")
+    tool("delete_region", region_id="3", error="защищён")
+    tool("move_region", region_id="3", left=50, top=350, error="защищён")
+    tool("edit_formula", region_id="3", formula="x + 2 =", error="защищён")
+    tool("edit_formula", region_id="2", formula="x := 6")
+    tool("export_xmcd", path="detached.xmcd", error="относительными")
+    assert not (directory / "detached.xmcd").exists()
+    tool("export_xmcd", path="project/copy.xmcd")
+    verify(18, 7)
+    assert gzip.decompress(packed.read_bytes()) == (source / main.name).read_bytes()
+    assert main.read_bytes() == (source / main.name).read_bytes()
+    copy = (folder / "copy.xmcd").read_text(encoding="utf-8")
+    assert 'is-protected="true"' in copy and 'href="factor.xmcd"' in copy
+    assert '<component item-idref="7">' in copy
+
+    moved = directory / "перенос проекта"
+    folder.rename(moved)
+    target = moved / "copy.xmcd"
+    tool("open_sheet", path=str(target))
+    verify(18, 7)
+    tool("delete_region", region_id="3", error="защищён")
+    tool("export_report", path="result.html")
+    html = (directory / "result.html").read_text(encoding="utf-8")
+    assert '<span class="res">= 18</span>' in html
+
+    factor = moved / "factor.xmcd"
+    original = factor.read_text(encoding="utf-8")
+    factor.unlink()
+    tool("open_sheet", path=str(target), error="не найден")
+    verify(18, 7)
+    factor.write_text(copy.replace('href="factor.xmcd"', 'href="copy.xmcd"'), encoding="utf-8")
+    tool("open_sheet", path=str(target), error="цикл")
+    verify(18, 7)
+    factor.write_text(original.replace(">3<", ">5<"), encoding="utf-8")
+    tool("open_sheet", path=str(target))
+    verify(30, 7)
+
+    locked = moved / "protected.xmcd"
+    locked.write_text(copy.replace('region-id="2"', 'region-id="2" is-protected="1"'), encoding="utf-8")
+    tool("open_sheet", path=str(locked))
+    assert not tool("get_region", region_id="2")["editable"]
+    tool("set_input", region_id="2", value=9, error="защищён")
+    tool("reset_input", region_id="2", error="защищён")
+    assert tool("get_region", region_id="3")["value"] == "30"
+
+
+def check(binary, directory, include_pdf, exchange_only=False):
     with subprocess.Popen(
         [str(binary)],
         cwd=directory,
@@ -86,6 +158,13 @@ def check(binary, directory, include_pdf):
             }
             assert required <= tools, f"Missing MCP tools: {sorted(required - tools)}"
             assert len(request("resources/list")["resources"]) == 3
+
+            if exchange_only:
+                check_exchange(tool, directory)
+                process.stdin.close()
+                assert process.wait(timeout=10) == 0
+                assert not process.stderr.read()
+                return
 
             tool("new_sheet", demo=True)
             tool("set_input", index=2, value=60)
@@ -213,13 +292,20 @@ def check(binary, directory, include_pdf):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O so assertions are enabled.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
-    parser.add_argument("--pdf", action="store_true", help="also test real browser PDF export")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--exchange-only", action="store_true", help="only run IO-02 and QA-04")
+    mode.add_argument("--pdf", action="store_true", help="also test real browser PDF export")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     with TemporaryDirectory(prefix="list-mcp-check-") as scratch:
-        check(executable, Path(scratch), args.pdf)
-    print("MCP stdio: required tools, 3 resources, calculations and file round trip passed.")
+        check(executable, Path(scratch), args.pdf, args.exchange_only)
+    if args.exchange_only:
+        print("IO-02 and QA-04 passed.")
+    else:
+        print("MCP stdio: required tools, 3 resources, calculations and file round trip passed.")
     if args.pdf:
         print("MCP PDF export passed.")
