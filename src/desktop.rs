@@ -1847,6 +1847,26 @@ struct AreaDialog {
     error: Option<String>,
 }
 
+struct AreaLockDialog {
+    id: String,
+    options: Option<editing::AreaLockOptions>,
+    password: String,
+    confirmation: String,
+    error: Option<String>,
+}
+
+impl AreaLockDialog {
+    fn new(id: String, options: Option<editing::AreaLockOptions>) -> Self {
+        Self {
+            id,
+            options,
+            password: String::new(),
+            confirmation: String::new(),
+            error: None,
+        }
+    }
+}
+
 impl AreaDialog {
     fn for_area(area: &editing::AreaSpec) -> Self {
         Self {
@@ -1959,7 +1979,7 @@ struct Workbench {
     chart_trace: Option<ChartTrace>,
     chart_zoom: Option<ChartZoom>,
     area_dialog: Option<AreaDialog>,
-    area_lock_dialog: Option<(String, editing::AreaLockOptions)>,
+    area_lock_dialog: Option<AreaLockDialog>,
     region_properties: Option<RegionPropertiesDialog>,
     textures: HashMap<String, Option<egui::TextureHandle>>,
     auto_reload: bool,
@@ -3842,31 +3862,73 @@ impl Workbench {
     }
 
     fn area_lock_setup_dialog(&mut self, ctx: &egui::Context) {
-        let Some((id, mut options)) = self.area_lock_dialog.take() else {
+        let Some(mut draft) = self.area_lock_dialog.take() else {
             return;
         };
         let dialog = egui::Modal::new(egui::Id::new("area_lock_dialog")).show(ctx, |ui| {
             ui.set_width(390.);
-            ui.heading("Блокировка области");
-            ui.checkbox(&mut options.collapse, "Свернуть при блокировке");
-            ui.checkbox(
-                &mut options.allow_toggle,
-                "Разрешить сворачивать и разворачивать",
+            let locking = draft.options.is_some();
+            ui.heading(if locking {
+                "Блокировка области"
+            } else {
+                "Разблокировка области"
+            });
+            let field = ui.add(
+                TextEdit::singleline(&mut draft.password)
+                    .password(true)
+                    .char_limit(256)
+                    .hint_text(if locking {
+                        "Пароль (необязательно)"
+                    } else {
+                        "Пароль области"
+                    }),
             );
+            if let Some(options) = &mut draft.options {
+                ui.add(
+                    TextEdit::singleline(&mut draft.confirmation)
+                        .password(true)
+                        .char_limit(256)
+                        .hint_text("Повторите пароль"),
+                );
+                ui.checkbox(&mut options.collapse, "Свернуть при блокировке");
+                ui.checkbox(
+                    &mut options.allow_toggle,
+                    "Разрешить сворачивать и разворачивать",
+                );
+            }
+            if let Some(error) = &draft.error {
+                ui.label(RichText::new(error).color(ERROR_DARK));
+            }
             ui.horizontal(|ui| {
                 (
-                    ui.button("Блокировать").clicked(),
+                    ui.button(if locking {
+                        "Блокировать"
+                    } else {
+                        "Разблокировать"
+                    })
+                    .clicked()
+                        || (!locking
+                            && field.lost_focus()
+                            && ui.input(|input| input.key_pressed(Key::Enter))),
                     ui.button("Отмена").clicked(),
                 )
             })
             .inner
         });
         if dialog.inner.0 {
-            self.set_area_lock(ctx, &id, Some(options));
+            let result = if draft.options.is_some() && draft.password != draft.confirmation {
+                Err("Пароли не совпадают".into())
+            } else {
+                self.set_area_lock(ctx, &draft.id, draft.options, &draft.password)
+            };
+            if let Err(error) = result {
+                draft.error = Some(error);
+                self.area_lock_dialog = Some(draft);
+            }
         } else if dialog.inner.1 || dialog.should_close() {
-            ctx.memory_mut(|memory| memory.request_focus(self.area_toggle_id(&id)));
+            ctx.memory_mut(|memory| memory.request_focus(self.area_toggle_id(&draft.id)));
         } else {
-            self.area_lock_dialog = Some((id, options));
+            self.area_lock_dialog = Some(draft);
         }
     }
 
@@ -8130,26 +8192,25 @@ impl Workbench {
         ctx: &egui::Context,
         id: &str,
         options: Option<editing::AreaLockOptions>,
-    ) {
-        let changed = editing::set_area_lock(&self.document.xml, id, options)
-            .and_then(|xml| self.document.rebuild(&xml, None));
-        match changed {
-            Ok(candidate) => {
-                let before = self.document.snapshot();
-                self.document = candidate;
-                self.record_undo(before);
-                self.error = None;
-                self.status = if options.is_some() {
-                    "Область заблокирована"
-                } else {
-                    "Область разблокирована"
-                }
-                .into();
-                ctx.memory_mut(|memory| memory.request_focus(self.area_toggle_id(id)));
-                ctx.request_repaint();
+        password: &str,
+    ) -> Calc<()> {
+        let xml = editing::set_area_lock_with_password(&self.document.xml, id, options, password)?;
+        if xml != self.document.xml {
+            let candidate = self.document.rebuild(&xml, None)?;
+            let before = self.document.snapshot();
+            self.document = candidate;
+            self.record_undo(before);
+            self.error = None;
+            self.status = if options.is_some() {
+                "Область заблокирована"
+            } else {
+                "Область разблокирована"
             }
-            Err(error) => self.error = Some(error),
+            .into();
+            ctx.memory_mut(|memory| memory.request_focus(self.area_toggle_id(id)));
+            ctx.request_repaint();
         }
+        Ok(())
     }
 
     fn sheet_menu_id(&self) -> egui::Id {
@@ -8342,11 +8403,13 @@ impl Workbench {
                     {
                         let locked = !area.locked;
                         ui.close();
-                        if locked {
-                            self.area_lock_dialog =
-                                Some((id.clone(), editing::AreaLockOptions::default()));
-                        } else {
-                            self.set_area_lock(ui.ctx(), id, None);
+                        if locked || area.requires_password() {
+                            self.area_lock_dialog = Some(AreaLockDialog::new(
+                                id.clone(),
+                                locked.then(editing::AreaLockOptions::default),
+                            ));
+                        } else if let Err(error) = self.set_area_lock(ui.ctx(), id, None, "") {
+                            self.error = Some(error);
                         }
                     } else if ui
                         .add_enabled(
@@ -12562,13 +12625,25 @@ mod tests {
             caption_position(&dialog, "Разрешить сворачивать и разворачивать").unwrap(),
             egui::PointerButton::Primary,
         );
+        let draft = app.area_lock_dialog.as_mut().unwrap();
+        draft.password = "Область 42".into();
         let dialog = frame(&mut app, Vec::new());
         click(
             &mut app,
             caption_position(&dialog, "Блокировать").unwrap(),
             egui::PointerButton::Primary,
         );
-        assert!(app.document.areas[0].locked);
+        assert!(!app.document.areas[0].locked);
+        let draft = app.area_lock_dialog.as_mut().unwrap();
+        assert_eq!(draft.error.as_deref(), Some("Пароли не совпадают"));
+        draft.confirmation = draft.password.clone();
+        let dialog = frame(&mut app, Vec::new());
+        click(
+            &mut app,
+            caption_position(&dialog, "Блокировать").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.document.areas[0].requires_password());
         click(&mut app, pos, egui::PointerButton::Secondary);
         let popup = frame(&mut app, Vec::new());
         click(
@@ -12587,6 +12662,24 @@ mod tests {
         click(
             &mut app,
             caption_position(&popup, "Разблокировать область").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.document.areas[0].locked);
+        app.area_lock_dialog.as_mut().unwrap().password = "неверный".into();
+        let dialog = frame(&mut app, Vec::new());
+        click(
+            &mut app,
+            caption_position(&dialog, "Разблокировать").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(app.document.areas[0].locked);
+        let draft = app.area_lock_dialog.as_mut().unwrap();
+        assert_eq!(draft.error.as_deref(), Some("Неверный пароль области"));
+        draft.password = "Область 42".into();
+        let dialog = frame(&mut app, Vec::new());
+        click(
+            &mut app,
+            caption_position(&dialog, "Разблокировать").unwrap(),
             egui::PointerButton::Primary,
         );
         assert!(!app.document.areas[0].locked);
@@ -12716,7 +12809,8 @@ mod tests {
         app.replace(Worksheet::load(&xml, "Проверка".into(), None).unwrap());
         let input = app.document.by_id("3").unwrap();
         app.document.update_input(input, Some(5.)).unwrap();
-        app.set_area_lock(&ctx, &id, Some(editing::AreaLockOptions::default()));
+        app.set_area_lock(&ctx, &id, Some(editing::AreaLockOptions::default()), "")
+            .unwrap();
         assert_eq!(app.undo_stack.len(), 1);
         assert_eq!(app.document.sheet.input_value(input), Some(5.));
         assert!(app.document.update_input(input, Some(7.)).is_err());

@@ -2243,6 +2243,7 @@ pub struct AreaSpec {
     pub locked: bool,
     pub allow_locked_toggle: bool,
     pub display: AreaDisplay,
+    password_verifier: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2264,6 +2265,10 @@ impl AreaSpec {
         !self.locked || self.allow_locked_toggle
     }
 
+    pub fn requires_password(&self) -> bool {
+        self.locked && self.password_verifier.is_some()
+    }
+
     fn xml(&self) -> String {
         let tag = format!(
             "<ls:area xmlns:ls=\"{LIST_NS}\" id=\"{}\" title=\"{}\" top=\"{}\" bottom=\"{}\" collapsed=\"{}\"/>",
@@ -2282,6 +2287,10 @@ impl AreaSpec {
             set_xml_attr(&tag, "allow-toggle", "true")
         } else {
             tag
+        };
+        let tag = match &self.password_verifier {
+            Some(verifier) if self.locked => set_xml_attr(&tag, "lock-verifier", verifier),
+            _ => tag,
         };
         if self.display == AreaDisplay::default() {
             tag
@@ -2754,6 +2763,10 @@ pub fn areas(xml: &str) -> Calc<Vec<AreaSpec>> {
             locked: area_is_locked(node),
             allow_locked_toggle: area_is_locked(node)
                 && node.attribute("allow-toggle") == Some("true"),
+            password_verifier: node
+                .attribute("lock-verifier")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
             display: AreaDisplay::from_xml(node),
         });
     }
@@ -2778,6 +2791,7 @@ pub fn insert_area(xml: &str, title: &str, top: f32, bottom: f32) -> Calc<(Strin
         collapsed: false,
         locked: false,
         allow_locked_toggle: false,
+        password_verifier: None,
         display: AreaDisplay::default(),
     };
     Ok((append_area(xml, &spec)?, id))
@@ -2842,6 +2856,15 @@ pub fn set_area_locked(xml: &str, area_id: &str, locked: bool) -> Calc<String> {
 }
 
 pub fn set_area_lock(xml: &str, area_id: &str, options: Option<AreaLockOptions>) -> Calc<String> {
+    set_area_lock_with_password(xml, area_id, options, "")
+}
+
+pub fn set_area_lock_with_password(
+    xml: &str,
+    area_id: &str,
+    options: Option<AreaLockOptions>,
+    password: &str,
+) -> Calc<String> {
     let doc = document(xml)?;
     let node = area_nodes(doc.root_element())
         .find(|node| node.attribute("id") == Some(area_id))
@@ -2849,6 +2872,15 @@ pub fn set_area_lock(xml: &str, area_id: &str, options: Option<AreaLockOptions>)
     let locked = options.is_some();
     if area_is_locked(node) == locked {
         return Ok(xml.into());
+    }
+    if password.len() > 1024 {
+        return Err("Пароль должен занимать не больше 1024 байт".into());
+    }
+    let existing = node.attribute("lock-verifier");
+    if !locked {
+        if let Some(verifier) = existing.filter(|value| !value.is_empty()) {
+            verify_area_password(password, verifier)?;
+        }
     }
     let (start, end) = region_open_range(xml, node)?;
     let mut tag = set_xml_attr(
@@ -2865,7 +2897,51 @@ pub fn set_area_lock(xml: &str, area_id: &str, options: Option<AreaLockOptions>)
     if options.is_some_and(|options| options.collapse) {
         tag = set_xml_attr(&tag, "collapsed", "true");
     }
+    if locked && !password.is_empty() {
+        tag = set_xml_attr(&tag, "lock-verifier", &derive_area_password(password)?);
+    } else if existing.is_some() {
+        tag = set_xml_attr(&tag, "lock-verifier", "");
+    }
     patch(xml, vec![(start..end, tag)])
+}
+
+// Version 1 stores 16 random salt bytes followed by a 32-byte derived value.
+const AREA_PASSWORD_ROUNDS: std::num::NonZeroU32 = std::num::NonZeroU32::new(600_000).unwrap();
+const AREA_PASSWORD_PREFIX: &str = "pbkdf2-sha256-v1:";
+
+fn derive_area_password(password: &str) -> Calc<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut record = [0; 48];
+    let (salt, digest) = record.split_at_mut(16);
+    SystemRandom::new()
+        .fill(salt)
+        .map_err(|_| "Не удалось создать случайную соль для пароля")?;
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        AREA_PASSWORD_ROUNDS,
+        salt,
+        password.as_bytes(),
+        digest,
+    );
+    Ok(format!("{AREA_PASSWORD_PREFIX}{}", encode_base64(&record)))
+}
+
+fn verify_area_password(password: &str, verifier: &str) -> Calc<()> {
+    let record = verifier
+        .strip_prefix(AREA_PASSWORD_PREFIX)
+        .filter(|value| value.len() == 64)
+        .and_then(decode_base64)
+        .filter(|value| value.len() == 48)
+        .ok_or("Неизвестный или повреждённый формат пароля области")?;
+    let (salt, digest) = record.split_at(16);
+    ring::pbkdf2::verify(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        AREA_PASSWORD_ROUNDS,
+        salt,
+        password.as_bytes(),
+        digest,
+    )
+    .map_err(|_| "Неверный пароль области".into())
 }
 
 pub fn update_area(xml: &str, id: &str, title: &str, top: f32, bottom: f32) -> Calc<String> {
@@ -6191,6 +6267,34 @@ mod tests {
         };
         let xml2 = replace_plot3d(&xml, &id, &updated).unwrap();
         assert_eq!(plots3d(&xml2).unwrap().get(&id), Some(&updated));
+    }
+
+    #[test]
+    fn locked_area_password_survives_copy_and_requires_the_correct_secret() {
+        let source = include_str!("../fixtures/editor-region-geometry.xmcd");
+        let password = "Строка & знак 42 ";
+        let options = AreaLockOptions {
+            collapse: false,
+            allow_toggle: true,
+        };
+        let locked = set_area_lock_with_password(source, "1", Some(options), password).unwrap();
+        let another = set_area_lock_with_password(source, "1", Some(options), password).unwrap();
+        assert_ne!(locked, another);
+        assert!(!locked.contains("Строка"));
+        assert!(areas(&locked).unwrap()[0].requires_password());
+        assert!(set_area_lock(&locked, "1", None).is_err());
+        assert!(set_area_lock_with_password(&locked, "1", None, password.trim()).is_err());
+        let clipboard = encode_area_clipboard(&locked, "1").unwrap();
+        let (pasted, id) = paste_area_clipboard(crate::BLANK, &clipboard, 25., 100.).unwrap();
+        assert!(areas(&pasted).unwrap()[0].requires_password());
+        assert!(toggle_area(&pasted, &id).is_ok());
+        assert!(set_area_locked(&pasted, &id, false).is_err());
+        let unlocked = set_area_lock_with_password(&pasted, &id, None, password).unwrap();
+        assert!(!areas(&unlocked).unwrap()[0].requires_password());
+        let relocked = set_area_locked(&unlocked, &id, true).unwrap();
+        assert!(set_area_locked(&relocked, &id, false).is_ok());
+        let damaged = locked.replace(AREA_PASSWORD_PREFIX, "future:");
+        assert!(set_area_lock_with_password(&damaged, "1", None, password).is_err());
     }
 
     #[test]

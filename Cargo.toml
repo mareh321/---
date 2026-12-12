@@ -1,6 +1,6 @@
 [package]
 name = "list-rs"
-version = "0.6.61"
+version = "0.6.62"
 edition = "2021"
 default-run = "list-rs"
 
@@ -26,6 +26,7 @@ roxmltree = { version = "0.21.1", default-features = false, features = ["std", "
 num-complex = "0.4.6"
 flate2 = "1.1"
 base64 = "0.23"
+ring = "0.17.14"
 cfb = "0.16"
 tempfile = "3"
 arboard = { version = "3.7", optional = true }
