@@ -83,7 +83,40 @@ def check_exchange(tool, directory):
     assert tool("get_region", region_id="3")["value"] == "30"
 
 
-def check(binary, directory, include_pdf, exchange_only=False):
+def check_numerics(tool, directory):
+    tool("new_sheet")
+    ids = {}
+    for formula in (
+        "prod([2; 3; 4]) =",
+        "p(x) := x^6",
+        "diff(p, 2, 6) =",
+        "v := [2; 3; 4]",
+        "prod(v) =",
+        "loss(x,y) := 1000000*x + (y-3)^2",
+        "minimize(loss,[0;0],[0;0],[10;10]) =",
+    ):
+        region = tool("insert_region", kind="formula", formula=formula)["region"]
+        ids[formula] = region["region_id"]
+
+    def verify():
+        def value(formula):
+            return tool("get_region", region_id=ids[formula])["value"]
+
+        assert value("prod([2; 3; 4]) =") == value("prod(v) =") == "24"
+        assert abs(float(value("diff(p, 2, 6) =")) - 720) < 1e-4
+        point = value("minimize(loss,[0;0],[0;0],[10;10]) =")
+        x, y = map(float, point.splitlines())
+        assert x == 0 and abs(y - 3) < 1e-6, point
+
+    verify()
+    tool("export_xmcd", path="solver.xmcd")
+    tool("open_sheet", path="solver.xmcd")
+    verify()
+    tool("edit_formula", region_id=ids["v := [2; 3; 4]"], formula="v := [-5; 3; 4]")
+    assert tool("get_region", region_id=ids["prod(v) ="])["value"] == "-60"
+
+
+def check(binary, directory, include_pdf, exchange_only=False, numerics_only=False):
     with subprocess.Popen(
         [str(binary)],
         cwd=directory,
@@ -159,8 +192,9 @@ def check(binary, directory, include_pdf, exchange_only=False):
             assert required <= tools, f"Missing MCP tools: {sorted(required - tools)}"
             assert len(request("resources/list")["resources"]) == 3
 
-            if exchange_only:
-                check_exchange(tool, directory)
+            if exchange_only or numerics_only:
+                scenario = check_exchange if exchange_only else check_numerics
+                scenario(tool, directory)
                 process.stdin.close()
                 assert process.wait(timeout=10) == 0
                 assert not process.stderr.read()
@@ -298,12 +332,15 @@ if __name__ == "__main__":
     parser.add_argument("executable", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--exchange-only", action="store_true", help="only run IO-02 and QA-04")
+    mode.add_argument("--numerics-only", action="store_true", help="only run the A02 worksheet round trip")
     mode.add_argument("--pdf", action="store_true", help="also test real browser PDF export")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     with TemporaryDirectory(prefix="list-mcp-check-") as scratch:
-        check(executable, Path(scratch), args.pdf, args.exchange_only)
-    if args.exchange_only:
+        check(executable, Path(scratch), args.pdf, args.exchange_only, args.numerics_only)
+    if args.numerics_only:
+        print("A02: products, differentiation and box optimization passed.")
+    elif args.exchange_only:
         print("IO-02 and QA-04 passed.")
     else:
         print("MCP stdio: required tools, 3 resources, calculations and file round trip passed.")

@@ -3608,6 +3608,28 @@ mod tests {
     }
 
     #[test]
+    fn vector_product_without_bound_variable_tracks_changed_input() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+            xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+          <region region-id="1" top="1"><math><m:define><m:id>x</m:id><m:real>2</m:real></m:define></math></region>
+          <region region-id="2" top="2"><math><m:define><m:id>v</m:id><m:matrix rows="3" cols="1">
+            <m:id>x</m:id><m:real>3</m:real><m:real>4</m:real></m:matrix></m:define></math></region>
+          <region region-id="3" top="3"><math><m:eval><m:apply><m:product/><m:id>v</m:id></m:apply></m:eval></math></region>
+          <region region-id="4" top="4"><math><m:eval><m:apply><m:id>prod</m:id><m:id>v</m:id></m:apply></m:eval></math></region>
+        </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        for index in [2, 3] {
+            assert_eq!(sheet.display(index).unwrap(), "24");
+        }
+        sheet.set_input(0, Some(-5.), None).unwrap();
+        sheet.incremental();
+        for index in [2, 3] {
+            assert_eq!(sheet.display(index).unwrap(), "-60");
+        }
+    }
+
+    #[test]
     fn native_calculus_vector_sum_preserves_units() {
         let xml = r#"
           <worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
@@ -4855,8 +4877,17 @@ mod tests {
         let report = sheet.verify_snapshots_report();
         assert!(report.ok, "{report:?}");
         assert_eq!(report.matched, 5);
-        assert_eq!(sheet.display(0).unwrap(), "0.002");
-        assert_eq!(sheet.display(1).unwrap(), "0.004");
+        // Compare the actual tolerances independently of the sheet's notation.
+        let tolerance = |s: &Sheet, i| {
+            s.datum_for_export(i)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .real_scalar()
+                .unwrap()
+        };
+        assert_eq!(tolerance(&sheet, 0), 0.002);
+        assert_eq!(tolerance(&sheet, 1), 0.004);
 
         assert!(sheet.set_input(2, Some(0.0001), None).unwrap());
         assert_eq!(sheet.incremental(), 2);
@@ -4871,8 +4902,8 @@ mod tests {
             .replace(" constraint-tolerance=\"0.004\"", "");
         let mut defaults = Sheet::import(&without_settings).unwrap();
         defaults.full();
-        assert_eq!(defaults.display(0).unwrap(), "0.001");
-        assert_eq!(defaults.display(1).unwrap(), "0.001");
+        assert_eq!(tolerance(&defaults, 0), 0.001);
+        assert_eq!(tolerance(&defaults, 1), 0.001);
     }
 
     #[test]
@@ -5219,6 +5250,25 @@ mod tests {
         opt_sheet.full();
         let ox: f64 = opt_sheet.display(6).unwrap().parse().unwrap();
         assert!((ox - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn box_optimizer_frees_unblocked_axes_and_rejects_unbounded_progress() {
+        let xml = include_str!("../fixtures/solver-box-limits.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        for index in [1, 5] {
+            let point = sheet
+                .datum_for_export(index)
+                .unwrap()
+                .vector_values()
+                .unwrap();
+            assert_eq!(point.len(), 2);
+            assert_eq!(point[0].number, 0.);
+            assert!((point[1].number - 3.).abs() < 1e-6, "{point:?}");
+        }
+        assert!(sheet.display(3).unwrap_err().contains("итераций"));
+        assert_eq!(sheet.display(4).unwrap(), "3");
     }
 
     #[test]

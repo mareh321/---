@@ -1,0 +1,116 @@
+<?xml version='1.0' encoding='utf-8'?>
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+  <regions>
+    <region region-id="1" top="45">
+      <math>
+        <m:define>
+          <m:function>
+            <m:id>loss</m:id>
+            <m:boundVars>
+              <m:id>x</m:id>
+              <m:id>y</m:id>
+            </m:boundVars>
+          </m:function>
+          <m:apply>
+            <m:plus />
+            <m:apply>
+              <m:mult />
+              <m:real>1000000</m:real>
+              <m:id>x</m:id>
+            </m:apply>
+            <m:apply>
+              <m:pow />
+              <m:apply>
+                <m:minus />
+                <m:id>y</m:id>
+                <m:real>3</m:real>
+              </m:apply>
+              <m:real>2</m:real>
+            </m:apply>
+          </m:apply>
+        </m:define>
+      </math>
+    </region>
+    <region region-id="2" top="90">
+      <math>
+        <m:eval>
+          <m:apply>
+            <m:id>minimize</m:id>
+            <m:id>loss</m:id>
+            <m:matrix rows="2" cols="1">
+              <m:real>0</m:real>
+              <m:real>0</m:real>
+            </m:matrix>
+            <m:matrix rows="2" cols="1">
+              <m:real>0</m:real>
+              <m:real>0</m:real>
+            </m:matrix>
+            <m:matrix rows="2" cols="1">
+              <m:real>10</m:real>
+              <m:real>10</m:real>
+            </m:matrix>
+          </m:apply>
+        </m:eval>
+      </math>
+    </region>
+    <region region-id="3" top="135">
+      <math>
+        <m:define>
+          <m:function>
+            <m:id>linear</m:id>
+            <m:boundVars>
+              <m:id>x</m:id>
+            </m:boundVars>
+          </m:function>
+          <m:id>x</m:id>
+        </m:define>
+      </math>
+    </region>
+    <region region-id="4" top="180">
+      <math>
+        <m:eval>
+          <m:apply>
+            <m:id>maximize</m:id>
+            <m:id>linear</m:id>
+            <m:real>0</m:real>
+          </m:apply>
+        </m:eval>
+      </math>
+    </region>
+    <region region-id="5" top="225">
+      <math>
+        <m:eval>
+          <m:apply>
+            <m:id>maximize</m:id>
+            <m:id>linear</m:id>
+            <m:real>-1</m:real>
+            <m:real>0</m:real>
+            <m:real>3</m:real>
+          </m:apply>
+        </m:eval>
+      </math>
+    </region>
+    <region region-id="6" top="270">
+      <math>
+        <m:eval>
+          <m:apply>
+            <m:id>minimize</m:id>
+            <m:id>loss</m:id>
+            <m:matrix rows="2" cols="1">
+              <m:real>1</m:real>
+              <m:real>1</m:real>
+            </m:matrix>
+            <m:matrix rows="2" cols="1">
+              <m:real>0</m:real>
+              <m:real>0</m:real>
+            </m:matrix>
+            <m:matrix rows="2" cols="1">
+              <m:real>0</m:real>
+              <m:real>10</m:real>
+            </m:matrix>
+          </m:apply>
+        </m:eval>
+      </math>
+    </region>
+  </regions>
+</worksheet>

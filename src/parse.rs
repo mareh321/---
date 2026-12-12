@@ -574,6 +574,10 @@ impl Compiler<'_> {
             [lambda, limit] => (*lambda, Some(*limit)),
             _ => return Err(format!("{operator}: неверное число полей оператора")),
         };
+        if operator == "product" && limit.is_none() && !named(lambda, ML, "lambda") {
+            let vector = self.compile(lambda, params, locals, depth + 1)?;
+            return Ok(Expr::Builtin("prod".into(), vec![vector]));
+        }
         if !named(lambda, ML, "lambda") {
             return Err(format!(
                 "{operator}: ожидается выражение с переменной оператора"

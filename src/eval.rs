@@ -1842,6 +1842,111 @@ fn call_unary(function: &Function, x: Value, ctx: &Context<'_>) -> Calc<Value> {
         .scalar()
 }
 
+// For orders 6..8, shrinking a single stencil quickly amplifies roundoff.
+// Compare successive Richardson rows on a geometric grid and retain the
+// estimate with the smallest combined truncation and rounding indicator.
+fn high_derivative(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    x0: Value,
+    weights: &[f64],
+    ctx: &Context<'_>,
+) -> Calc<Value> {
+    let n = weights.len() - 1;
+    // Even orders include the centre. Odd orders still require f(x0) to exist.
+    ctx.spend(1)?;
+    let centre = sample(x0)?;
+    let mut previous: Vec<Value> = Vec::new();
+    let mut best: Option<(Value, f64)> = None;
+    // Cap the initial spacing: for large x, taking a fixed fraction of x
+    // can make an oscillating function appear locally constant.
+    let mut h = x0.number.abs().clamp(1., 4.) * 0.5;
+    // A symmetric stencil alone can return an exact zero at a corner (e.g.
+    // odd derivatives of abs at zero). Compare one-sided slopes near x0,
+    // cancelling the quadratic term and allowing for subtraction roundoff.
+    let delta = h * 1e-5;
+    ctx.spend(4)?;
+    let mut rise = |step: f64| -> Calc<Value> {
+        let near = sample(x0.with_number(x0.number + step)?)?.binary("minus", centre)?;
+        let far = sample(x0.with_number(x0.number + 2. * step)?)?.binary("minus", centre)?;
+        near.multiply_number(4.)?.binary("minus", far)
+    };
+    let right = rise(delta)?;
+    let left = rise(-delta)?;
+    let noise = 64. * f64::EPSILON * centre.magnitude();
+    if right.binary("plus", left)?.magnitude()
+        > noise + 1e-3 * right.magnitude().max(left.magnitude()).max(delta * delta)
+    {
+        return Err("diff: не удалось подтвердить точность производной в точке излома".into());
+    }
+    for _ in 0..24 {
+        ctx.spend(weights.len())?;
+        let spacing = x0.with_number(h)?;
+        let mut scale = 0.;
+        let mut estimate = || -> Calc<Value> {
+            let terms = weights.iter().enumerate().map(|(i, &weight)| {
+                let offset = i as f64 - n as f64 * 0.5;
+                let value = if offset == 0. {
+                    centre
+                } else {
+                    sample(x0.with_number(x0.number + offset * h)?)?
+                };
+                if !value.compatible(centre) {
+                    return Err("diff: меняется размерность функции".into());
+                }
+                let term = value.multiply_number(weight)?;
+                scale += term.magnitude();
+                Ok(term)
+            });
+            let mut raw = sum(terms)?;
+            for _ in 0..n {
+                raw = raw.binary("div", spacing)?;
+            }
+            Ok(raw)
+        };
+        let raw = match estimate() {
+            Ok(raw) => raw,
+            // A wide stencil can reach outside the function's domain.
+            // Never extrapolate across a missing row.
+            Err(_) => {
+                previous.clear();
+                h *= std::f64::consts::FRAC_1_SQRT_2;
+                continue;
+            }
+        };
+        let rounding = 8. * f64::EPSILON * scale / h.powi(n as i32);
+        h *= std::f64::consts::FRAC_1_SQRT_2;
+        let mut row = vec![raw];
+        for (j, &coarser) in previous.iter().take(4).enumerate() {
+            // h² halves at each refinement.
+            let delta = row[j].binary("minus", coarser)?;
+            row.push(row[j].binary("plus", delta.multiply_number(1. / ((2 << j) - 1) as f64)?)?);
+        }
+        if row.len() >= 4 {
+            let value = row[row.len() - 1];
+            let error = value
+                .binary("minus", row[row.len() - 2])?
+                .magnitude()
+                .max(
+                    value
+                        .binary("minus", previous[previous.len() - 1])?
+                        .magnitude(),
+                )
+                .max(rounding);
+            if error.is_finite() && best.is_none_or(|(_, prior)| error < prior) {
+                best = Some((value, error));
+            }
+            if best.is_some_and(|(_, prior)| rounding > 32. * prior) {
+                break;
+            }
+        }
+        previous = row;
+    }
+    match best {
+        Some((value, error)) if error <= 1e-4 * value.magnitude().max(1.) => Ok(value),
+        _ => Err("diff: не удалось подтвердить точность производной высокого порядка".into()),
+    }
+}
+
 fn numeric_diff(
     sample: &mut impl FnMut(Value) -> Calc<Value>,
     x0: Value,
@@ -1861,8 +1966,15 @@ fn numeric_diff(
         3. => &[-1., 3., -3., 1.],
         4. => &[1., -4., 6., -4., 1.],
         5. => &[-1., 5., -10., 10., -5., 1.],
-        _ => return Err("diff: порядок производной должен быть целым числом от 1 до 5".into()),
+        6. => &[1., -6., 15., -20., 15., -6., 1.],
+        7. => &[-1., 7., -21., 35., -35., 21., -7., 1.],
+        8. => &[1., -8., 28., -56., 70., -56., 28., -8., 1.],
+        _ => return Err("diff: порядок производной должен быть целым числом от 1 до 8".into()),
     };
+
+    if order > 5. {
+        return high_derivative(sample, x0, coefficients, ctx);
+    }
 
     // Centered differences have error O(h²). Two Richardson stages
     // remove the h² and h⁴ terms. The step balances truncation and rounding.
@@ -3938,6 +4050,7 @@ fn solve_bfgs(
     mut eval_obj: impl FnMut(&[f64]) -> Calc<f64>,
     x0: &[f64],
     bounds: Option<(&[f64], &[f64])>,
+    difference_scale: f64,
     ctx: &Context<'_>,
 ) -> Calc<Vec<f64>> {
     let n = x0.len();
@@ -3954,7 +4067,7 @@ fn solve_bfgs(
     let grad = |pt: &[f64], f: &mut dyn FnMut(&[f64]) -> Calc<f64>| -> Calc<Vec<f64>> {
         let mut g = vec![0.0; n];
         for j in 0..n {
-            let h = (pt[j].abs() * 1e-5).max(1e-6);
+            let h = pt[j].abs().max(1.) * difference_scale;
             let mut xp = pt.to_vec();
             let mut xm = pt.to_vec();
             xp[j] += h;
@@ -3964,7 +4077,7 @@ fn solve_bfgs(
                 xm[j] = xm[j].max(lo[j]);
             }
             let span = xp[j] - xm[j];
-            if span.abs() < 1e-14 {
+            if span == 0. {
                 g[j] = 0.0;
             } else {
                 g[j] = (f(&xp)? - f(&xm)?) / span;
@@ -3982,68 +4095,84 @@ fn solve_bfgs(
 
     for _ in 0..160 {
         ctx.spend(n * 4 + 4)?;
-        // Projected gradient norm check
-        let mut pg_norm_sq = 0.0;
-        for i in 0..n {
-            let mut gi = g[i];
-            if let Some((lo, hi)) = bounds {
-                if (x[i] <= lo[i] + 1e-12 && gi > 0.0) || (x[i] >= hi[i] - 1e-12 && gi < 0.0) {
-                    gi = 0.0;
+        // A steep outward slope at an active bound must not mask descent
+        // along a free axis, either in H*g or in the line search.
+        let mut projected = g.clone();
+        let mut blocked = vec![false; n];
+        if let Some((lo, hi)) = bounds {
+            for i in 0..n {
+                if (x[i] <= lo[i] && g[i] > 0.) || (x[i] >= hi[i] && g[i] < 0.) || lo[i] == hi[i] {
+                    projected[i] = 0.;
+                    blocked[i] = true;
                 }
             }
-            pg_norm_sq += gi * gi;
         }
-        if pg_norm_sq.sqrt() <= 1e-8 {
+        let norm = projected.iter().copied().fold(0., f64::hypot);
+        if !norm.is_finite() {
+            return Err("Оптимизация: не удалось вычислить конечный градиент".into());
+        }
+        if norm <= 1e-8 {
             return Ok(x);
         }
 
-        // Direction d = -H * g
-        let mut d = vec![0.0; n];
+        let mut d = vec![0.; n];
         for i in 0..n {
-            for j in 0..n {
-                d[i] -= h_inv[i][j] * g[j];
-            }
-        }
-        let mut dg: f64 = d.iter().zip(&g).map(|(a, b)| a * b).sum();
-        if !dg.is_finite() || dg >= 0.0 {
-            // Reset to steepest descent
-            for i in 0..n {
+            if !blocked[i] {
                 for j in 0..n {
-                    h_inv[i][j] = if i == j { 1.0 } else { 0.0 };
+                    d[i] -= h_inv[i][j] * projected[j];
                 }
-                d[i] = -g[i];
             }
-            dg = -g.iter().map(|v| v * v).sum::<f64>();
         }
-
-        // Backtracking line search
-        let mut alpha = 1.0;
-        let mut accepted = false;
         let mut x_next = x.clone();
-        let mut f_next = fx;
-        for _ in 0..24 {
-            for i in 0..n {
-                x_next[i] = x[i] + alpha * d[i];
+        let mut accepted = None;
+        // Retry with steepest feasible descent if projection spoiled the
+        // quasi-Newton direction. Test Armijo against the actual displacement.
+        for retry in [false, true] {
+            if retry {
+                for i in 0..n {
+                    h_inv[i].fill(0.);
+                    h_inv[i][i] = 1.;
+                    d[i] = -projected[i];
+                }
             }
-            clamp_box(&mut x_next, bounds);
-            if let Ok(val) = eval_obj(&x_next) {
-                if val.is_finite() && val <= fx + 1e-4 * alpha * dg.min(0.0) {
-                    f_next = val;
-                    accepted = true;
+            let mut alpha = 1.;
+            for _ in 0..48 {
+                for i in 0..n {
+                    x_next[i] = x[i] + alpha * d[i];
+                }
+                clamp_box(&mut x_next, bounds);
+                if x_next == x {
                     break;
                 }
+                let slope: f64 = (0..n).map(|i| g[i] * (x_next[i] - x[i])).sum();
+                if slope < 0. && slope.is_finite() {
+                    if let Ok(val) = eval_obj(&x_next) {
+                        if val.is_finite() && val <= fx + 1e-4 * slope {
+                            accepted = Some(val);
+                            break;
+                        }
+                    }
+                }
+                alpha *= 0.5;
             }
-            alpha *= 0.5;
+            if accepted.is_some() {
+                break;
+            }
         }
-        if !accepted {
-            break;
-        }
+        let f_next = accepted.ok_or("Оптимизация: не удалось подобрать шаг спуска")?;
 
         let s: Vec<f64> = x_next.iter().zip(&x).map(|(a, b)| a - b).collect();
-        let s_norm = s.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let small_step = s
+            .iter()
+            .zip(&x_next)
+            .all(|(step, value)| step.abs() <= 1e-11 * (1. + value.abs()));
         x = x_next;
         fx = f_next;
-        if s_norm <= 1e-11 * (1.0 + x.iter().map(|v| v.abs()).sum::<f64>()) {
+        if small_step
+            && s.iter()
+                .zip(&g)
+                .all(|(step, grad)| (step * grad).abs() <= 1e-12 * (1. + fx.abs()))
+        {
             return Ok(x);
         }
         let g_next = grad(&x, &mut eval_obj)?;
@@ -4068,7 +4197,7 @@ fn solve_bfgs(
         }
         g = g_next;
     }
-    Ok(x)
+    Err("Оптимизация: достигнут предел итераций без сходимости".into())
 }
 
 fn solve_system_builtin(
@@ -4138,6 +4267,7 @@ fn optimize_builtin(
         },
         &x0,
         bounds_ref,
+        f64::EPSILON.cbrt(),
         ctx,
     )?;
     f64_vec_to_datum(&sol, scalar_out)
@@ -4226,7 +4356,13 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
                 1.0
             };
             if sb.constraints.is_empty() {
-                let sol = solve_bfgs(|x| Ok(sign * eval_with_vars(obj, x)?), &x0, None, ctx)?;
+                let sol = solve_bfgs(
+                    |x| Ok(sign * eval_with_vars(obj, x)?),
+                    &x0,
+                    None,
+                    f64::EPSILON.cbrt(),
+                    ctx,
+                )?;
                 return f64_vec_to_datum(&sol, scalar_out).map(CachedValue::from);
             }
             let violation = |kind: &ConstraintKind, expr: &Expr, pt: &[f64]| -> Calc<f64> {
@@ -4252,6 +4388,9 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
                     },
                     &x,
                     None,
+                    // The squared inequality penalty changes curvature abruptly
+                    // at the boundary. Keep the stencil below the feasibility scale.
+                    f64::EPSILON.sqrt(),
                     ctx,
                 )?;
                 let mut max_violation = 0.0_f64;
@@ -4680,6 +4819,16 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             Ok(sum(a.values.iter().copied().map(Ok))?.into())
         }
         ("vectorSum", [_]) => Err("оператор суммы элементов требует вектор".into()),
+        ("prod", [Datum::Matrix(a)]) if a.rows == 1 || a.cols == 1 => {
+            ctx.spend(a.values.len())?;
+            let mut values = a.values.iter().copied();
+            let first = values.next().ok_or("prod: пустой вектор")?;
+            Ok(values
+                .try_fold(first, |acc, item| acc.binary("mult", item))?
+                .into())
+        }
+        ("prod", [Datum::Range(span)]) => Ok(fold_range(&mut Ok, *span, "mult", ctx)?.into()),
+        ("prod", [_]) => Err("prod требует вектор или диапазон".into()),
         ("sum", [Datum::Matrix(a)]) => Ok(sum(a.values.iter().copied().map(Ok))?.into()),
         ("sum", [Datum::Range(span)]) => Ok(sum(span.values())?.into()),
         ("plus" | "minus", [Datum::Matrix(a), Datum::Matrix(b)]) => {
@@ -4774,7 +4923,7 @@ mod tests {
                 .unwrap();
             assert!(actual.compatible(unit));
         }
-        for order in [0., 2.5, 6.] {
+        for order in [0., 2.5, 9.] {
             assert!(evaluate("diff", vec![poly(), v(2.), v(order)]).is_err());
         }
         let step_range = || Expr::Range(vec![v(2.), v(1.5), v(1.)]);
@@ -4782,6 +4931,53 @@ mod tests {
             let actual = evaluate(op, vec![make_fn(Expr::Param(0)), step_range()]).unwrap();
             assert_eq!(actual.number, expected);
         }
+    }
+
+    #[test]
+    fn high_derivatives_check_accuracy_units_and_failure() {
+        let v = |n| Expr::Literal(Value::scalar(n).unwrap());
+        let diff = |body, point, n| {
+            let f = Expr::Function(Arc::new(Function {
+                params: vec!["x".into()],
+                body,
+            }));
+            Expr::Builtin("diff".into(), vec![f, point, v(n)])
+                .eval(&[])?
+                .scalar()
+        };
+        let unary = |name: &str| Expr::Builtin(name.into(), vec![Expr::Param(0)]);
+        let power = |n| Expr::Builtin("pow".into(), vec![Expr::Param(0), v(n)]);
+        let metre = Value::constant("m").unwrap();
+        for (n, factorial, sine) in [
+            (6., 720., -1_f64.sin()),
+            (7., 5040., -1_f64.cos()),
+            (8., 40320., 1_f64.sin()),
+        ] {
+            let point = Expr::Literal(metre.multiply_number(2.).unwrap());
+            let actual = diff(power(n), point, n).unwrap().real_scalar().unwrap();
+            assert!((actual - factorial).abs() < 1e-3, "order {n}: {actual}");
+            let actual = diff(unary("sin"), v(1.), n).unwrap().number;
+            assert!((actual - sine).abs() < 1e-5, "order {n}: {actual}");
+            let actual = diff(unary("exp"), v(1.), n).unwrap().number;
+            assert!(
+                (actual - std::f64::consts::E).abs() < 1e-5,
+                "order {n}: {actual}"
+            );
+        }
+        let length = diff(power(7.), Expr::Literal(metre), 6.).unwrap();
+        assert!(length.compatible(metre));
+        assert!((length.number - 5040.).abs() < 1e-4);
+        let logarithm = diff(unary("ln"), v(5.), 6.).unwrap().number;
+        assert!((logarithm + 120. / 5_f64.powi(6)).abs() < 1e-6);
+        for n in [6., 7., 8.] {
+            assert!(diff(unary("abs"), v(0.), n)
+                .unwrap_err()
+                .contains("точность"));
+        }
+        let large = diff(unary("sin"), v(10000.), 6.).unwrap().number;
+        assert!((large + 10000_f64.sin()).abs() < 1e-5);
+        let offset = Expr::Builtin("plus".into(), vec![v(1e18), unary("sin")]);
+        assert!(diff(offset, v(1.), 8.).unwrap_err().contains("точность"));
     }
 
     #[test]
@@ -4866,6 +5062,40 @@ mod tests {
         )
         .eval(&[]);
         assert!(bad_units.is_err());
+    }
+
+    #[test]
+    fn vector_product_accepts_ranges_complex_values_and_units() {
+        let v = |n| Expr::Literal(Value::scalar(n).unwrap());
+        let prod = |arg| Expr::Builtin("prod".into(), vec![arg]).eval(&[])?.scalar();
+        let metre = Value::constant("m").unwrap();
+        let value = prod(Expr::Matrix(
+            1,
+            3,
+            vec![
+                Expr::Literal(metre),
+                v(-2.),
+                Expr::Literal(metre.multiply_number(3.).unwrap()),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(value.number, -6.);
+        assert!(value.compatible(metre.binary("mult", metre).unwrap()));
+        let z = |im| Expr::Literal(Value::complex(2., im).unwrap());
+        assert_eq!(
+            prod(Expr::Matrix(2, 1, vec![z(3.), z(-3.)]))
+                .unwrap()
+                .number,
+            13.
+        );
+        assert_eq!(
+            prod(Expr::Range(vec![v(4.), v(3.), v(1.)])).unwrap().number,
+            24.
+        );
+        assert!(prod(Expr::Matrix(2, 2, vec![v(1.), v(2.), v(3.), v(4.)]))
+            .unwrap_err()
+            .contains("вектор"));
+        assert!(prod(v(2.)).is_err());
     }
 
     #[test]
