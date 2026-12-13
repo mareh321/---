@@ -4362,6 +4362,50 @@ mod tests {
         assert!((value(&sheet, 7) - 0.505_f64.exp()).abs() < 3e-5);
     }
 
+    #[test]
+    fn ode_until_system_shares_event_time_across_components() {
+        let mut sheet = Sheet::import(include_str!("../fixtures/ode-system-stop.xmcd")).unwrap();
+        sheet.full();
+        for level in [0.75, 0.5, 1., 2.5, 4., 0.75] {
+            sheet.set(0, Some(level), None).unwrap();
+            sheet.incremental();
+            let t = level / 2.;
+            for (i, expected) in [(3, t), (4, t * t), (5, level)] {
+                let v = sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+                assert!((v - expected).abs() < 1e-12, "{i}: {v}");
+            }
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn ode_until_vector_origin_units_and_reverse_direction() {
+        let sheet = integral_test_sheet(&[
+            "ORIGIN := 1",
+            "D(t,Y) := [Y[2];2*m/s^2]",
+            "A := odesolve_until(D,1*s,[1*m;2*m/s],0*s,2,1.5*m/s,-1,2)",
+            "when := A[2,1]",
+            "position := A[2,2]",
+            "speed := A[2,3]",
+            "bad := odesolve_until(D,1*s,[1*m;2*m/s],0*s,2,1.5*m/s,-1,3)",
+            "units := odesolve_until(D,1*s,[1*m;2*m/s],0*s,2,1.5*m,-1,2)",
+            "low := odesolve_until(D,1*s,[1*m;2*m/s],0*s,2,1.5*m/s,-1,0)",
+            "start := odesolve_until(D,1*s,[1*m;2*m/s],0*s,2,2*m/s,0,2)",
+            "first := start[1,2]",
+            "past := start[2,2]",
+            "B := odesolve_until(D,1*s,[1*m;2*m/s],0*s,2,0.5625*m)",
+            "second := B[2,3]",
+        ]);
+        assert_eq!(sheet.display(3).unwrap(), "0.75 s");
+        assert_eq!(sheet.display(4).unwrap(), "0.5625 m");
+        assert_eq!(sheet.display(5).unwrap(), sheet.display(13).unwrap());
+        assert!(sheet.display(6).unwrap_err().contains("компоненты"));
+        assert!(sheet.display(7).unwrap_err().contains("размерности"));
+        assert!(sheet.display(8).is_err());
+        assert_eq!(sheet.display(10).unwrap(), "1 m");
+        assert!(sheet.display(11).is_err());
+    }
+
     #[cfg(feature = "mcp")]
     #[test]
     fn ode_until_stops_before_pole_and_refines_inside_step() {

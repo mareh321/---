@@ -1144,6 +1144,14 @@ impl Compiler<'_> {
                             self.defaults.directory.clone(),
                         ));
                     }
+                    if name == "odesolve_until" && args.len() >= 8 {
+                        if args.len() > 8 {
+                            return Err(
+                                "odesolve_until: ожидается не более восьми аргументов".into()
+                            );
+                        }
+                        args.push(self.origin());
+                    }
                     if matches!(name.as_str(), "Rkadapt" | "rkadapt" | "Adams" | "BDF")
                         && args.len() == 5
                     {

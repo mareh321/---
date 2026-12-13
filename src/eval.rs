@@ -3364,11 +3364,19 @@ fn ode_rk4_step(
 
 #[derive(Clone, Copy)]
 struct OdeStop {
+    component: usize,
     level: Value,
     direction: f64,
 }
 
 impl OdeStop {
+    fn selected(&self, state: &Datum) -> Calc<Value> {
+        ode_components(state)?
+            .get(self.component)
+            .copied()
+            .ok_or_else(|| "odesolve_until: индекс компоненты вне вектора состояния".into())
+    }
+
     fn check(&self, state: Value) -> Calc<()> {
         if !matches!(self.direction, -1. | 0. | 1.) {
             return Err("odesolve_until: направление должно быть −1, 0 или 1".into());
@@ -3399,39 +3407,42 @@ impl OdeStop {
         start: Value,
         state: &Datum,
         end: Value,
-        final_value: Value,
-    ) -> Calc<Option<Value>> {
+        end_state: &Datum,
+    ) -> Calc<Option<(Value, Datum)>> {
+        let final_value = self.selected(end_state)?;
         self.check(final_value)?;
-        let a = state.scalar()?.number;
+        let a = self.selected(state)?.number;
         let b = final_value.number;
         if !self.crossing(a, b) {
             return Ok(None);
         }
         if a == self.level.number {
-            return Ok(Some(start));
+            return Ok(Some((start, state.clone())));
         }
         if b == self.level.number {
-            return Ok(Some(end));
+            return Ok(Some((end, end_state.clone())));
         }
         let (mut lo, mut hi) = (start, end);
+        let mut hi_state = end_state.clone();
         for _ in 0..64 {
             let mid = lo.with_number(0.5 * lo.number + 0.5 * hi.number)?;
             if mid.number == lo.number || mid.number == hi.number {
                 break;
             }
-            let point =
-                ode_rk4_step(sample, start, state, mid.binary("minus", start)?)?.scalar()?;
+            let mid_state = ode_rk4_step(sample, start, state, mid.binary("minus", start)?)?;
+            let point = self.selected(&mid_state)?;
             self.check(point)?;
             if point.number == self.level.number {
-                return Ok(Some(mid));
+                return Ok(Some((mid, mid_state)));
             }
             if (point.number < self.level.number) == (a < b) {
                 lo = mid;
             } else {
                 hi = mid;
+                hi_state = mid_state;
             }
         }
-        Ok(Some(hi))
+        Ok(Some((hi, hi_state)))
     }
 }
 
@@ -4391,7 +4402,7 @@ fn solve_ode(
     let final_value = matches!(output, OdeOutput::Final);
     let stop = match output {
         OdeOutput::Until(event) => {
-            event.check(y0.scalar()?)?;
+            event.check(event.selected(y0)?)?;
             Some(event)
         }
         _ => None,
@@ -4447,7 +4458,7 @@ fn solve_ode(
     }
     let mut x = x0;
     if let Some(event) = stop {
-        if event.direction == 0. && event.level.number == y.scalar()?.number {
+        if event.direction == 0. && event.level.number == event.selected(&y)?.number {
             return Ok(Datum::Matrix(Arc::new(Matrix::from_values(
                 1, cols, table,
             )?)));
@@ -4466,9 +4477,12 @@ fn solve_ode(
             OdeMethod::Fixed => {
                 let value = ode_rk4_step(&mut sample, x, &y, next.binary("minus", x)?)?;
                 if let Some(event) = stop {
-                    if let Some(time) = event.locate(&mut sample, x, &y, next, value.scalar()?)? {
+                    if let Some((time, hit)) = event.locate(&mut sample, x, &y, next, &value)? {
                         if time.number != x.number {
-                            table.extend([time, event.level]);
+                            table.push(time);
+                            let row = table.len();
+                            table.extend_from_slice(ode_components(&hit)?);
+                            table[row + event.component] = event.level;
                         }
                         return Ok(Datum::Matrix(Arc::new(Matrix::from_values(
                             table.len() / cols,
@@ -4753,7 +4767,11 @@ fn ode_event(source: &Datum, level: Value, direction: f64, ctx: &Context<'_>) ->
         }
         previous = t.number;
     }
-    let event = OdeStop { level, direction };
+    let event = OdeStop {
+        level,
+        direction,
+        component: 0,
+    };
     for i in 1..table.rows {
         let a = table.get(i - 1, column)?.number;
         let b = table.get(i, column)?.number;
@@ -5896,12 +5914,15 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
         }
         (
             "odesolve_until",
-            [Datum::Function(f), Datum::Scalar(x0), y0 @ Datum::Scalar(_), Datum::Scalar(x1), Datum::Scalar(n), Datum::Scalar(level), tail @ ..],
+            [Datum::Function(f), Datum::Scalar(x0), y0, Datum::Scalar(x1), Datum::Scalar(n), Datum::Scalar(level), tail @ ..],
         ) => {
-            let direction = match tail {
-                [] => 0.,
-                [Datum::Scalar(value)] => value.real_scalar()?,
-                _ => return Err("odesolve_until: ожидается одно направление".into()),
+            let (direction, component) = match tail {
+                [] => (0., 0),
+                [Datum::Scalar(value)] => (value.real_scalar()?, 0),
+                [Datum::Scalar(value), Datum::Scalar(slot), Datum::Scalar(origin)] => {
+                    (value.real_scalar()?, index(*slot, origin.real_scalar()?)?)
+                }
+                _ => return Err("odesolve_until: ожидаются направление и индекс компоненты".into()),
             };
             solve_ode(
                 f,
@@ -5910,6 +5931,7 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
                 *x1,
                 index(*n, 0.)?,
                 OdeOutput::Until(OdeStop {
+                    component,
                     level: *level,
                     direction,
                 }),

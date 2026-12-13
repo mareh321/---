@@ -215,6 +215,26 @@ def check_ode_refinement_and_stop(tool, directory):
     tool("open_sheet", path="until-copy.xmcd", discard_unsaved=True)
     verify_stop(0.75)
 
+    def verify_system(level):
+        t = level / 2
+        table = tool("get_region", region_id="3")["value"].splitlines()
+        assert len(table) == math.ceil(t * 2) + 1
+        for row in table:
+            time, position, speed = map(float, row.split())
+            assert abs(position - time ** 2) < 1e-10 and abs(speed - 2 * time) < 1e-10
+        for region, expected in (("4", t), ("5", t ** 2), ("6", level)):
+            actual = float(tool("get_region", region_id=region)["value"])
+            assert abs(actual - expected) < 1e-10, (region, actual, expected)
+
+    open_example("ode-system-stop.xmcd")
+    verify_system(0.75)
+    for level in (1, 4, 2.5):
+        tool("set_input", region_id="1", value=level)
+        verify_system(level)
+    tool("export_xmcd", path="system-copy.xmcd")
+    tool("open_sheet", path="system-copy.xmcd", discard_unsaved=True)
+    verify_system(2.5)
+
 
 def check_ode_auto(tool, directory):
     """Check automatic Odesolve and direct BDF after editing and reopening XMCD."""
