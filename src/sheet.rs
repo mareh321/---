@@ -572,10 +572,35 @@ fn compile_ode_block<'a, 'i>(
             Vec::new()
         }
     });
-    if !matches!(
-        target,
-        parse::Target::Variable(_) | parse::Target::Vector(_)
-    ) || output_count != output_names.len()
+    let params = match target {
+        parse::Target::Function(_, params) => {
+            let params = params.clone()?;
+            if !algebraic.is_empty() {
+                return Err(
+                    "Odesolve: параметры для алгебраических ограничений пока не поддерживаются"
+                        .into(),
+                );
+            }
+            if params.is_empty()
+                || params.len() > 32
+                || params.iter().enumerate().any(|(i, name)| {
+                    params[..i].contains(name)
+                        || name == &independent
+                        || output_names.contains(name)
+                })
+            {
+                return Err("Odesolve: ожидаются от 1 до 32 разных параметров, отличных от времени и функций состояния".into());
+            }
+            params
+        }
+        parse::Target::Variable(_) | parse::Target::Vector(_) => Vec::new(),
+        parse::Target::Indexed(..) => {
+            return Err("Odesolve: нельзя присвоить решение элементу массива".into())
+        }
+    };
+    let mut rhs_params = vec![independent.clone(), crate::eval::ODE_STATE_ARG.into()];
+    rhs_params.extend_from_slice(&params);
+    if output_count != output_names.len()
         || output_count != equations.len() + algebraic.len()
         || equations.is_empty()
     {
@@ -583,6 +608,7 @@ fn compile_ode_block<'a, 'i>(
     }
     let method = if algebraic.is_empty() {
         match op.attribute("method").unwrap_or("adams/bdf (auto)") {
+            "adams/bdf (auto)" => OdeMethod::Auto(compiler.expression_tolerance()?),
             "adaptive" => OdeMethod::Adaptive(compiler.expression_tolerance()?),
             "radau" => OdeMethod::Radau(compiler.expression_tolerance()?),
             "fixed" => OdeMethod::Fixed,
@@ -609,7 +635,10 @@ fn compile_ode_block<'a, 'i>(
         let equation = equations.remove(name);
         for order in 0..*count {
             initials.push(match initial_conditions.remove(&(name.clone(), order)) {
-                Some((x, y)) => Some((compiler.expression(x)?, compiler.expression(y)?)),
+                Some((x, y)) => Some((
+                    compiler.expression_with_params(x, &params)?,
+                    compiler.expression_with_params(y, &params)?,
+                )),
                 None if equation.is_none() => None,
                 None => {
                     return Err(format!(
@@ -629,18 +658,18 @@ fn compile_ode_block<'a, 'i>(
             rhs.push(Expr::Builtin(
                 "minus".into(),
                 vec![
-                    compiler.ode_rhs(left, &independent, &states)?,
-                    compiler.ode_rhs(right, &independent, &states)?,
+                    compiler.ode_rhs(left, &rhs_params, &states)?,
+                    compiler.ode_rhs(right, &rhs_params, &states)?,
                 ],
             ));
             continue;
         };
-        let mut highest = compiler.ode_rhs(equation.right, &independent, &states)?;
+        let mut highest = compiler.ode_rhs(equation.right, &rhs_params, &states)?;
         for (positive, term) in equation.remaining {
             let op = if positive { "minus" } else { "plus" };
             highest = Expr::Builtin(
                 op.into(),
-                vec![highest, compiler.ode_rhs(term, &independent, &states)?],
+                vec![highest, compiler.ode_rhs(term, &rhs_params, &states)?],
             );
         }
         if !equation.left_sign {
@@ -651,7 +680,7 @@ fn compile_ode_block<'a, 'i>(
                 "div".into(),
                 vec![
                     highest,
-                    compiler.ode_rhs(coefficient, &independent, &states)?,
+                    compiler.ode_rhs(coefficient, &rhs_params, &states)?,
                 ],
             );
         }
@@ -665,22 +694,30 @@ fn compile_ode_block<'a, 'i>(
     }
     let intervals = optional_steps
         .first()
-        .map(|&steps| compiler.expression(steps))
+        .map(|&steps| compiler.expression_with_params(steps, &params))
         .transpose()?
         .unwrap_or(Expr::Literal(Value::scalar(1000.)?));
-    Ok(Expr::OdeBlock(std::sync::Arc::new(OdeBlock {
-        variable: independent.clone(),
+    let body = Expr::OdeBlock(std::sync::Arc::new(OdeBlock {
+        variable: independent,
         rhs: Function {
-            params: vec![independent, "Y".into()],
+            params: rhs_params,
             body: Expr::Matrix(count, 1, rhs),
         },
         initials,
         result_slots,
         algebraic_slots,
-        end: compiler.expression(end)?,
+        end: compiler.expression_with_params(end, &params)?,
         intervals,
         method,
-    })))
+    }));
+    if params.is_empty() {
+        Ok(body)
+    } else {
+        Ok(Expr::Function(std::sync::Arc::new(Function {
+            params,
+            body,
+        })))
+    }
 }
 
 fn compile_solve_block<'a, 'input>(
@@ -4363,9 +4400,177 @@ mod tests {
     }
 
     #[test]
+    fn native_ode_parameters_shadow_sheet_names_and_isolate_calls() {
+        let xml = include_str!("../fixtures/ode-parameters.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let value = |s: &Sheet, i| s.datum_for_export(i).unwrap().scalar().unwrap().number;
+        let independent = value(&sheet, 9);
+        assert!((independent - (1. - (-1_f64).exp())).abs() < 1e-5);
+        assert!((value(&sheet, 8) - 1.).abs() < 1e-5);
+        sheet.set(0, Some(2.), None).unwrap();
+        assert_eq!(sheet.incremental(), 3);
+        assert!((value(&sheet, 8) - (1. - (-2_f64).exp())).abs() < 1e-5);
+        assert_eq!(value(&sheet, 9), independent);
+        sheet.set(1, Some(0.), None).unwrap();
+        sheet.incremental();
+        for index in [6, 7] {
+            assert!(sheet.display(index).unwrap_err().contains("TOL"));
+        }
+        sheet.set(1, Some(1e-5), None).unwrap();
+        sheet.incremental();
+        assert_eq!(value(&sheet, 9), independent);
+    }
+
+    #[test]
+    fn native_ode_parameters_bind_initial_value_end_and_grid() {
+        let xml = include_str!("../fixtures/ode-parameters.xmcd")
+            .replace(
+                "<m:id>k</m:id></m:boundVars>",
+                "<m:id>k</m:id><m:id>p</m:id><m:id>n</m:id></m:boundVars>",
+            )
+            .replace(
+                "<m:real>0</m:real></m:apply><m:real>0</m:real>",
+                "<m:real>0</m:real></m:apply><m:id>p</m:id>",
+            )
+            .replace(
+                "<m:real>1</m:real><m:real>10</m:real>",
+                "<m:id>p</m:id><m:id>n</m:id>",
+            )
+            .replace(
+                "<m:id>fy</m:id><m:id>k</m:id>",
+                "<m:id>fy</m:id><m:real>1</m:real><m:real>2</m:real><m:real>10</m:real>",
+            );
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let y = sheet.datum_for_export(8).unwrap().scalar().unwrap().number;
+        assert!((y - (1. + (-1_f64).exp())).abs() < 1e-5);
+        assert!(sheet.display(7).unwrap_err().contains("число аргументов"));
+        assert!(sheet.display(9).is_err());
+        for name in ["t", "y", "k"] {
+            let bad = xml.replace(
+                "<m:id>n</m:id></m:boundVars>",
+                &format!("<m:id>{name}</m:id></m:boundVars>"),
+            );
+            let mut sheet = Sheet::import(&bad).unwrap();
+            sheet.full();
+            assert!(sheet.display(5).unwrap_err().contains("разных параметров"));
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn bdf_table_accumulates_small_nonzero_rates() {
+        let sheet = integral_test_sheet(&[
+            "TOL := 0.001",
+            "D(t,Y) := 0.000001",
+            "A := BDF(0,0,1,1000,D)",
+            "last := A[1000,1]",
+        ]);
+        let actual = sheet.datum_for_export(3).unwrap().scalar().unwrap().number;
+        assert!((actual - 1e-6).abs() < 1e-16, "{actual}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn bdf_table_refines_at_requested_nodes_and_retries_singular_step() {
+        let mut sheet = integral_test_sheet(&[
+            "TOL := 0.01",
+            "D(t,Y) := Y[0]",
+            "A := BDF(1,0,4,4,D)",
+            "last := A[4,1]",
+            "mid := A[2,0]",
+            "extra := A[5,0]",
+        ]);
+        let relative = |s: &Sheet| {
+            (s.datum_for_export(3).unwrap().scalar().unwrap().number / 4_f64.exp() - 1.).abs()
+        };
+        let loose = relative(&sheet);
+        assert!(loose < 0.01);
+        assert_eq!(sheet.display(4).unwrap(), "2");
+        assert!(sheet.display(5).is_err());
+        sheet.set(0, Some(1e-5), None).unwrap();
+        sheet.incremental();
+        let strict = relative(&sheet);
+        assert!(strict < loose && strict < 1e-5, "{strict}");
+    }
+
+    #[test]
+    fn native_ode_auto_sweeps_stiffness_and_recovers_after_bad_tol() {
+        let xml = include_str!("../fixtures/ode-auto.xmcd");
+        for doc in [
+            xml.to_owned(),
+            xml.replace(r#" method="adams/bdf (auto)""#, ""),
+        ] {
+            let mut sheet = Sheet::import(&doc).unwrap();
+            sheet.full();
+            for k in [1000., 0., 1., 5., 7., 12., 50., 100., 10000.] {
+                sheet.set(0, Some(k), None).unwrap();
+                sheet.incremental();
+                for (i, t) in [(6, 0.1_f64), (7, 1.)] {
+                    let actual = sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+                    let exact = 1. - (-k * t).exp();
+                    assert!(
+                        (actual - exact).abs() <= 1e-5,
+                        "k={k}, t={t}: {actual} vs {exact}"
+                    );
+                }
+            }
+            sheet.set(1, Some(0.), None).unwrap();
+            sheet.incremental();
+            assert!(sheet.display(5).unwrap_err().contains("TOL"));
+            assert!(sheet.display(7).is_err());
+            assert_eq!(sheet.display(8).unwrap(), "42");
+            sheet.set(1, Some(1e-5), None).unwrap();
+            sheet.incremental();
+            assert!(
+                (sheet.datum_for_export(7).unwrap().scalar().unwrap().number - 1.).abs() < 1e-5
+            );
+        }
+    }
+
+    #[test]
+    fn native_ode_auto_event_beyond_endpoint_is_not_a_hit() {
+        let doc = include_str!("../fixtures/ode-event.xmcd")
+            .replace("fixed", "adams/bdf (auto)")
+            .replace(">3</m:real>", ">3.000000000000001</m:real>");
+        let mut sheet = Sheet::import(&doc).unwrap();
+        sheet.full();
+        assert!(sheet.display(7).unwrap_err().contains("не достигнут"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn bdf_table_stiff_system_reverse_time_units_and_validation() {
+        let sheet = integral_test_sheet(&[
+            "TOL := 0.00001",
+            "D(t,Y) := [Y[1]; -1000*(Y[1]-1)]",
+            "A := BDF([0;0], 0, 1, 10, D)",
+            "position := A[10,1]",
+            "speed := A[10,2]",
+            "V(t,Y) := 2*m/s",
+            "B := BDF(9*m, 4*s, 1*s, 5, V)",
+            "distance := B[5,1]",
+            "time := B[5,0]",
+            "wrong := BDF(1,0,1,5,V)",
+            "size := BDF(1,0,1,5,D)",
+            "bad := BDF(1,0,1,0,D)",
+        ]);
+        for (index, expected) in [(3, 0.999), (4, 1.)] {
+            let got = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+            assert!((got.number - expected).abs() < 1e-5, "{got}");
+        }
+        assert_eq!(sheet.display(7).unwrap(), "3 m");
+        assert_eq!(sheet.display(8).unwrap(), "1 s");
+        assert!(sheet.display(9).unwrap_err().contains("размерности"));
+        assert!(sheet.display(10).is_err());
+        assert!(sheet.display(11).is_err());
+    }
+
+    #[test]
     fn native_ode_event_between_nodes_and_at_endpoint() {
         let xml = include_str!("../fixtures/ode-event.xmcd");
-        for method in ["fixed", "adaptive", "radau"] {
+        for method in ["fixed", "adaptive", "radau", "adams/bdf (auto)"] {
             let mut sheet = Sheet::import(&xml.replace("fixed", method)).unwrap();
             sheet.full();
             for index in [4, 5] {
@@ -4401,9 +4606,12 @@ mod tests {
         let mut radau = Sheet::import(&xml.replace("fixed", "radau")).unwrap();
         radau.full();
         assert_eq!(radau.display_with_precision(4, Some(8)).unwrap(), "2.5");
-        let mut unsupported = Sheet::import(&xml.replace("fixed", "adams/bdf (auto)")).unwrap();
+        let mut unsupported = Sheet::import(&xml.replace("fixed", "unknown-method")).unwrap();
         unsupported.full();
-        assert!(unsupported.display(3).unwrap_err().contains("adams/bdf"));
+        assert!(unsupported
+            .display(3)
+            .unwrap_err()
+            .contains("unknown-method"));
         assert_eq!(unsupported.display(5).unwrap(), "42");
     }
 

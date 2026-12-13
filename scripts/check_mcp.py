@@ -164,6 +164,71 @@ def check_numerics(tool, directory):
     assert abs(float(estimate["value"].splitlines()[0]) - 2 * (0.61 ** 0.5 + 0.39 ** 0.5)) < 1e-8
 
 
+def check_ode_auto(tool, directory):
+    """Check automatic Odesolve and direct BDF after editing and reopening XMCD."""
+    import math
+    import xml.etree.ElementTree as ET
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "ode-auto.xmcd"
+    shutil.copyfile(fixture, directory / fixture.name)
+    tool("open_sheet", path=fixture.name, discard_unsaved=True)
+
+    def verify(k):
+        for region, t in (("7", 0.1), ("8", 1.0)):
+            actual = float(tool("get_region", region_id=region)["value"])
+            assert abs(actual + math.expm1(-k * t)) <= 1e-5, (region, k, actual)
+        assert tool("get_region", region_id="9")["value"] == "42"
+
+    verify(1000)
+    for k in (0, 0.01, 1, 4, 6.5, 6.501, 10, 25, 50, 100, 500, 10000, 2):
+        tool("set_input", region_id="1", value=k)
+        verify(k)
+    tool("export_xmcd", path="auto-copy.xmcd")
+    doc = ET.parse(directory / "auto-copy.xmcd")
+    assert doc.find(".//{*}Odesolve").get("method") == "adams/bdf (auto)"
+    tool("open_sheet", path="auto-copy.xmcd", discard_unsaved=True)
+    verify(2)
+    tool("set_input", region_id="1", value=1000)
+    verify(1000)
+
+    # y' = 2t + k*t*(1-t)^3*(t^2-y). Stiffness rises and then falls.
+    fixture = fixture.with_name("ode-switch.xmcd")
+    shutil.copyfile(fixture, directory / fixture.name)
+    tool("open_sheet", path=fixture.name, discard_unsaved=True)
+    for k in (1000, 10000, 100000):
+        tool("set_input", region_id="1", value=k)
+        for node in range(11):
+            t = node / 10
+            result = tool("eval_expr", expression=f"f({t}) =", use_current_sheet=True)
+            actual = float(result["value"])
+            assert abs(actual - t * t) <= 1e-5, (k, t, actual)
+
+    fixture = fixture.with_name("ode-parameters.xmcd")
+    shutil.copyfile(fixture, directory / fixture.name)
+    tool("open_sheet", path=fixture.name, discard_unsaved=True)
+    for k in (1000, 3, 0, 0.5):
+        tool("set_input", region_id="1", value=k)
+        for region, rate in (("9", k), ("10", 1)):
+            actual = float(tool("get_region", region_id=region)["value"])
+            assert abs(actual + math.expm1(-rate)) <= 1e-5, (region, rate, actual)
+    tool("export_xmcd", path="params-copy.xmcd")
+    tool("open_sheet", path="params-copy.xmcd", discard_unsaved=True)
+    for region, rate in (("9", 0.5), ("10", 1)):
+        actual = float(tool("get_region", region_id=region)["value"])
+        assert abs(actual + math.expm1(-rate)) <= 1e-5, (region, rate, actual)
+
+    tool("new_sheet", discard_unsaved=True)
+    for formula in ("TOL := 0.00001", "D(t,Y) := 1000*(1-Y[0])",
+                    "A := BDF(0,0,1,10,D)", "A[10,1] ="):
+        result = tool("insert_region", kind="formula", formula=formula)["region"]
+    tool("export_xmcd", path="bdf-copy.xmcd")
+    for reopen in (False, True):
+        if reopen:
+            tool("open_sheet", path="bdf-copy.xmcd", discard_unsaved=True)
+        actual = float(tool("get_region", region_id=result["region_id"])["value"])
+        assert abs(actual - 1) <= 1e-5, actual
+
+
 def check_numerical_parameters(tool):
     """Sweep the A02 inputs using the same dependency graph for every update."""
     tool("new_sheet", discard_unsaved=True)
@@ -327,6 +392,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
                 scenario(tool, directory)
                 if numerics_only:
                     check_numerical_parameters(tool)
+                    check_ode_auto(tool, directory)
                 process.stdin.close()
                 assert process.wait(timeout=10) == 0
                 assert not process.stderr.read()
@@ -471,7 +537,7 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="list-mcp-check-") as scratch:
         check(executable, Path(scratch), args.pdf, args.exchange_only, args.numerics_only)
     if args.numerics_only:
-        print("A02: products, differentiation, integrals and box optimization passed.")
+        print("A02: products, differentiation, integrals, box optimization and ODEs passed.")
     elif args.exchange_only:
         print("IO-02 and QA-04 passed.")
     else:

@@ -711,22 +711,28 @@ impl Compiler<'_> {
     }
 
     pub fn expression(&mut self, node: Xml<'_, '_>) -> Calc<Expr> {
-        let mut locals = Vec::new();
-        self.compile(node, &[], &mut locals, 0)
+        self.expression_with_params(node, &[])
+    }
+
+    pub(crate) fn expression_with_params(
+        &mut self,
+        node: Xml<'_, '_>,
+        params: &[String],
+    ) -> Calc<Expr> {
+        self.compile(node, params, &mut Vec::new(), 0)
     }
 
     pub(crate) fn ode_rhs(
         &mut self,
         node: Xml<'_, '_>,
-        independent: &str,
+        params: &[String],
         states: &[(String, usize)],
     ) -> Calc<Expr> {
-        let params = [independent.to_owned(), "\0ode".to_owned()];
         let mut locals = states
             .iter()
             .flat_map(|(name, count)| (0..*count).map(move |order| format!("\0ode:{name}:{order}")))
             .collect();
-        self.compile(node, &params, &mut locals, 0)
+        self.compile(node, params, &mut locals, 0)
     }
 
     pub fn expression_with_locals(
@@ -959,7 +965,10 @@ impl Compiler<'_> {
                 if args.len() > 32 {
                     return Err("слишком много аргументов".into());
                 }
-                if params.get(1).is_some_and(|param| param == "\0ode") {
+                if params
+                    .get(1)
+                    .is_some_and(|param| param == crate::eval::ODE_STATE_ARG)
+                {
                     if let Some(term) = ode_term(node) {
                         let prefix = format!("\0ode:{}:", term.name);
                         let key = format!("{prefix}{}", term.order);
@@ -1135,7 +1144,9 @@ impl Compiler<'_> {
                             self.defaults.directory.clone(),
                         ));
                     }
-                    if matches!(name.as_str(), "Rkadapt" | "rkadapt" | "Adams") && args.len() == 5 {
+                    if matches!(name.as_str(), "Rkadapt" | "rkadapt" | "Adams" | "BDF")
+                        && args.len() == 5
+                    {
                         args.push(self.resolve_name("TOL".into(), params, locals)?);
                     }
                 } else if matches!(name.as_str(), "matcol" | "matrow") && args.len() == 2 {

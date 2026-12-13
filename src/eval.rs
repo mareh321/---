@@ -1164,6 +1164,7 @@ pub struct OdeBlock {
 pub enum OdeMethod<T, R = T> {
     Fixed,
     Adaptive(T),
+    Auto(T),
     Radau(R),
 }
 
@@ -1534,7 +1535,9 @@ impl Expr {
                 block.intervals.shift_refs(offset);
                 match &mut block.method {
                     OdeMethod::Fixed => {}
-                    OdeMethod::Adaptive(tol) | OdeMethod::Radau(tol) => tol.shift_refs(offset),
+                    OdeMethod::Adaptive(tol) | OdeMethod::Auto(tol) | OdeMethod::Radau(tol) => {
+                        tol.shift_refs(offset)
+                    }
                 }
             }
             Self::Symbolic(_, bindings) => {
@@ -3285,7 +3288,26 @@ fn eval_block(stmts: &[Stmt], locals: &mut Vec<(String, Datum)>, ctx: &Context<'
     Ok(Flow::Next(last))
 }
 
+// XML identifiers cannot contain NUL. Only an internal Odesolve RHS can
+// capture the enclosing call's parameters after time and state.
+pub(crate) const ODE_STATE_ARG: &str = "\0ode";
+
 fn call_binary(function: &Function, x: Datum, y: Datum, ctx: &Context<'_>) -> Calc<Datum> {
+    if function.params.len() > 2
+        && function.params[1] == ODE_STATE_ARG
+        && function.params.len() == 2 + ctx.params.len()
+        && ctx.call_depth < 32
+    {
+        let mut args = Vec::with_capacity(function.params.len());
+        args.extend([x, y]);
+        args.extend_from_slice(ctx.params);
+        return function.body.evaluate(&Context {
+            params: &args,
+            locals: &[],
+            call_depth: ctx.call_depth + 1,
+            ..*ctx
+        });
+    }
     if function.params.len() != 2 || ctx.call_depth >= 32 {
         return Err("odesolve требует функцию двух аргументов f(x, y)".into());
     }
@@ -3548,7 +3570,7 @@ impl RadauMass {
     }
 }
 
-fn radau_column(base: &[Value], scale: &[f64], increment: &[f64]) -> Calc<Datum> {
+fn ode_scaled_column(base: &[Value], scale: &[f64], increment: &[f64]) -> Calc<Datum> {
     let values = base
         .iter()
         .zip(scale)
@@ -3595,7 +3617,7 @@ fn radau_step(
     // Work in dimensionless increments relative to each component, while
     // callbacks receive and return the original physical quantities.
     let mut rates = |at, change: &[f64]| -> Calc<Vec<f64>> {
-        let state = radau_column(base, &scale, change)?;
+        let state = ode_scaled_column(base, &scale, change)?;
         let derivative = sample(at, &state)?;
         let values = ode_components(&derivative)?;
         if values.len() != count {
@@ -3711,7 +3733,7 @@ fn radau_step(
             } else {
                 norm(&defect)
             };
-            return Ok(Some((radau_column(base, &scale, &stages[2])?, error)));
+            return Ok(Some((ode_scaled_column(base, &scale, &stages[2])?, error)));
         }
         if jacobian.is_none() {
             let mut j = vec![vec![0.; count]; count];
@@ -3832,39 +3854,208 @@ fn advance_radau(
     Ok(y)
 }
 
+/// Real, dimensionless h*f for the implicit step and stiffness estimate.
+fn multistep_rates(derivative: &Datum, h: Value, base: &[Value], scale: &[f64]) -> Calc<Vec<f64>> {
+    let values = ode_components(derivative)?;
+    if values.len() != base.len() {
+        return Err("Adams/BDF: число производных не совпадает с размером состояния".into());
+    }
+    values
+        .iter()
+        .zip(base)
+        .zip(scale)
+        .map(|((&slope, &state), &unit)| {
+            let delta = slope.binary("mult", h)?;
+            if delta.imaginary != 0. || !delta.compatible(state) {
+                return Err(
+                    "Adams/BDF: требуется действительная производная согласованной размерности"
+                        .into(),
+                );
+            }
+            Ok(delta.number / unit)
+        })
+        .collect()
+}
+
+fn step_jacobian(
+    mut rates: impl FnMut(&[f64]) -> Calc<Vec<f64>>,
+    at: &[f64],
+    current: &[f64],
+) -> Calc<Vec<Vec<f64>>> {
+    let n = at.len();
+    let mut jac = vec![vec![0.; n]; n];
+    let mut point = at.to_vec();
+    for col in 0..n {
+        let eps = 1e-7 * at[col].abs().max(1.);
+        point[col] += eps;
+        let shifted = rates(&point)?;
+        point[col] = at[col];
+        for row in 0..n {
+            jac[row][col] = (shifted[row] - current[row]) / eps;
+        }
+    }
+    Ok(jac)
+}
+
+fn prefer_bdf(
+    sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
+    t: Value,
+    y: &Datum,
+    h: Value,
+    slope: &Datum,
+    implicit: bool,
+) -> Calc<bool> {
+    let base = ode_components(y)?;
+    let scale: Vec<_> = base.iter().map(|v| v.number.abs().max(1.)).collect();
+    let current = multistep_rates(slope, h, base, &scale)?;
+    let jac = step_jacobian(
+        |delta| {
+            let state = ode_scaled_column(base, &scale, delta)?;
+            multistep_rates(&sample(t, &state)?, h, base, &scale)
+        },
+        &vec![0.; base.len()],
+        &current,
+    )?;
+    // Hysteresis avoids repeatedly throwing away Adams history near the boundary.
+    let norm = jac
+        .iter()
+        .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
+        .fold(0., f64::max);
+    Ok(norm > if implicit { 0.25 } else { 0.65 })
+}
+
+/// Backward Euler for the first step, then constant-step BDF2.
+/// Solve z = a*h*f(t_next,y+z) + (y-y_prev)/3 in scaled coordinates.
+fn bdf_step(
+    sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
+    next: Value,
+    y: &Datum,
+    prior: Option<&Datum>,
+    h: Value,
+    tol: f64,
+) -> Calc<Option<Datum>> {
+    let base = ode_components(y)?;
+    let scale: Vec<_> = base.iter().map(|v| v.number.abs().max(1.)).collect();
+    let mut offset = vec![0.; base.len()];
+    let weight = if let Some(prior) = prior {
+        for (i, old) in ode_components(prior)?.iter().enumerate() {
+            offset[i] = (base[i].number - old.number) / scale[i] / 3.;
+        }
+        2. / 3.
+    } else {
+        1.
+    };
+    let mut rates = |delta: &[f64]| {
+        let state = ode_scaled_column(base, &scale, delta)?;
+        multistep_rates(&sample(next, &state)?, h, base, &scale)
+    };
+    let mut delta = vec![0.; base.len()];
+    let threshold = (tol * 0.01).clamp(64. * f64::EPSILON, 1e-8);
+    for iteration in 0..10 {
+        let current = rates(&delta)?;
+        let residual: Vec<_> = (0..base.len())
+            .map(|i| offset[i] + weight * current[i] - delta[i])
+            .collect();
+        // A small nonzero rate at every node can accumulate over a long grid.
+        // Never accept the initial zero increment on tolerance alone.
+        if residual
+            .iter()
+            .all(|v| *v == 0. || (iteration > 0 && v.abs() <= threshold))
+        {
+            return ode_scaled_column(base, &scale, &delta).map(Some);
+        }
+        let mut matrix = step_jacobian(&mut rates, &delta, &current)?;
+        for (i, row) in matrix.iter_mut().enumerate() {
+            for entry in row.iter_mut() {
+                *entry *= -weight;
+            }
+            row[i] += 1.;
+        }
+        let Some(correction) = solve_linear_f64(matrix, residual) else {
+            return Ok(None);
+        };
+        for (value, change) in delta.iter_mut().zip(correction) {
+            *value += change;
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Multistep {
+    Adams,
+    Bdf,
+    Auto,
+}
+
+// Add one weighted increment to the state. Updating y four times can lose
+// the last bit of an otherwise exact endpoint, even for a constant slope.
+fn adams_advance(y: &Datum, h: Value, slopes: [&Datum; 4], weights: [f64; 4]) -> Calc<Datum> {
+    let [a, b, c, d] = slopes.map(ode_components);
+    let [a, b, c, d] = [a?, b?, c?, d?];
+    let base = ode_components(y)?;
+    if [a, b, c, d].iter().any(|v| v.len() != base.len()) {
+        return Err("Adams: число производных не совпадает с размером состояния".into());
+    }
+    let factor = h.multiply_number(1. / 24.)?;
+    let values = base
+        .iter()
+        .enumerate()
+        .map(|(i, &state)| {
+            let mut sum = a[i].multiply_number(weights[0])?;
+            for (slope, weight) in [b, c, d].iter().zip(&weights[1..]) {
+                sum = sum.binary("plus", slope[i].multiply_number(*weight)?)?;
+            }
+            state.binary("plus", sum.binary("mult", factor)?)
+        })
+        .collect::<Calc<Vec<_>>>()?;
+    Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+        base.len(),
+        1,
+        values,
+    )?)))
+}
+
 /// Fourth-order Adams–Bashforth predictor / Adams–Moulton corrector.
 /// Refine internal steps in pairs of runs, keeping the requested output grid.
-fn adams_table(
+fn multistep_table(
     function: &Function,
     start: Value,
     initial: &Datum,
     end: Value,
     steps: usize,
     tolerance: f64,
+    mode: Multistep,
     ctx: &Context<'_>,
 ) -> Calc<Datum> {
     if start.imaginary != 0. || end.imaginary != 0. || !start.compatible(end) {
-        return Err("Adams: пределы должны быть действительными и одной размерности".into());
+        return Err("Adams/BDF: пределы должны быть действительными и одной размерности".into());
     }
     if !(1..=20_000).contains(&steps) {
-        return Err("Adams: число интервалов должно быть от 1 до 20000".into());
+        return Err("Adams/BDF: число интервалов должно быть от 1 до 20000".into());
     }
     if tolerance <= 0. {
-        return Err("Adams: TOL должен быть положительным числом".into());
+        return Err("Adams/BDF: TOL должен быть положительным числом".into());
     }
     let initial = ode_column(initial.clone())?;
     let cols = 1 + ode_components(&initial)?.len();
     let rows = steps + 1;
     if rows * cols > MAX_CELLS {
-        return Err("Adams: слишком большая результирующая таблица".into());
+        return Err("Adams/BDF: слишком большая результирующая таблица".into());
     }
     let mut sample = |t: Value, y: &Datum| {
         ctx.spend(cols)?;
         ode_column(call_binary(function, t.into(), y.clone(), ctx)?)
     };
+    if mode != Multistep::Adams
+        && (cols > 33 || ode_components(&initial)?.iter().any(|v| v.imaginary != 0.))
+    {
+        return Err("Adams/BDF: требуется от 1 до 32 действительных компонент состояния".into());
+    }
+    let mut previous_implicit = false;
     let mut previous: Vec<Value> = Vec::new();
     let mut subdivisions = 4_usize.div_ceil(steps);
-    while subdivisions * steps <= 200_000 {
+    'refine: while subdivisions * steps <= 200_000 {
         let count = steps * subdivisions;
         let h = start.with_number((end.number - start.number) / count as f64)?;
         let mut y = initial.clone();
@@ -3873,6 +4064,9 @@ fn adams_table(
         table.push(start);
         table.extend_from_slice(ode_components(&y)?);
         let mut history = std::collections::VecDeque::with_capacity(4);
+        let mut implicit = false;
+        let mut used_implicit = false;
+        let mut prior = None;
         for i in 1..=count {
             let next = if i == count {
                 end
@@ -3880,24 +4074,47 @@ fn adams_table(
                 start.with_number(start.number + i as f64 * h.number)?
             };
             if start.number != end.number && next.number == t.number {
-                return Err("Adams: шаг неразличим при заданной точности".into());
+                return Err("Adams/BDF: шаг неразличим при заданной точности".into());
             }
-            history.push_front(sample(t, &y)?);
-            if history.len() < 4 {
+            let before = y.clone();
+            if mode != Multistep::Bdf {
+                let slope = sample(t, &y)?;
+                if mode == Multistep::Auto {
+                    implicit = prefer_bdf(&mut sample, t, &y, h, &slope, implicit)?;
+                }
+                history.push_front(slope);
+            } else {
+                implicit = true;
+            }
+            if implicit {
+                used_implicit = true;
+                history.clear();
+                let Some(state) = bdf_step(&mut sample, next, &y, prior.as_ref(), h, tolerance)?
+                else {
+                    previous.clear();
+                    subdivisions *= 2;
+                    continue 'refine;
+                };
+                y = state;
+            } else if history.len() < 4 {
                 y = ode_rk4_step(&mut sample, t, &y, h)?;
             } else {
-                let mut predicted = y.clone();
-                for (slope, weight) in history.iter().zip([55., -59., 37., -9.]) {
-                    predicted =
-                        ode_add_scaled(&predicted, slope, h.multiply_number(weight / 24.)?)?;
-                }
+                let predicted = adams_advance(
+                    &y,
+                    h,
+                    [&history[0], &history[1], &history[2], &history[3]],
+                    [55., -59., 37., -9.],
+                )?;
                 let future = sample(next, &predicted)?;
-                y = ode_add_scaled(&y, &future, h.multiply_number(9. / 24.)?)?;
-                for (slope, weight) in history.iter().zip([19., -5., 1.]) {
-                    y = ode_add_scaled(&y, slope, h.multiply_number(weight / 24.)?)?;
-                }
+                y = adams_advance(
+                    &y,
+                    h,
+                    [&future, &history[0], &history[1], &history[2]],
+                    [9., 19., -5., 1.],
+                )?;
                 history.pop_back();
             }
+            prior = Some(before);
             t = next;
             if i % subdivisions == 0 {
                 table.push(t);
@@ -3905,11 +4122,17 @@ fn adams_table(
             }
         }
         if !previous.is_empty() {
+            // A change of family between grids invalidates the Richardson factor.
+            let divisor = match (previous_implicit, used_implicit) {
+                (false, false) => 15.,
+                (true, true) => 3.,
+                _ => 1.,
+            };
             let mut max_error = 0_f64;
             for (i, (&fine, &coarse)) in table.iter().zip(&previous).enumerate() {
                 if i % cols != 0 {
                     let delta = fine.binary("minus", coarse)?.magnitude();
-                    max_error = max_error.max(delta / fine.magnitude().max(1.) / 15.);
+                    max_error = max_error.max(delta / fine.magnitude().max(1.) / divisor);
                 }
             }
             if max_error <= tolerance {
@@ -3918,10 +4141,11 @@ fn adams_table(
                 )?)));
             }
         }
+        previous_implicit = used_implicit;
         previous = table;
         subdivisions *= 2;
     }
-    Err("Adams: не удалось достичь TOL на внутренней сетке".into())
+    Err("Adams/BDF: не удалось достичь TOL на внутренней сетке".into())
 }
 
 fn solve_ode(
@@ -3998,6 +4222,9 @@ fn solve_ode(
             x0.with_number(x0.number + index as f64 * step)?
         };
         y = match &method {
+            OdeMethod::Auto(tol) => {
+                return multistep_table(function, x0, y0, x1, steps, *tol, Multistep::Auto, ctx)
+            }
             OdeMethod::Fixed => ode_rk4_step(&mut sample, x, &y, next.binary("minus", x)?)?,
             OdeMethod::Adaptive(tol) => {
                 advance_adaptive_ode(&mut sample, x, next, y, &mut next_step, *tol)?
@@ -4168,6 +4395,7 @@ impl OdeBlock {
         };
         let method = match &self.method {
             OdeMethod::Fixed => OdeMethod::Fixed,
+            OdeMethod::Auto(tol) => OdeMethod::Auto(tolerance(tol)?),
             OdeMethod::Adaptive(tol) => OdeMethod::Adaptive(tolerance(tol)?),
             OdeMethod::Radau(tol) => OdeMethod::Radau(RadauOptions {
                 tolerance: tolerance(tol)?,
@@ -5341,9 +5569,22 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             ctx,
         ),
         (
-            "Adams",
+            name @ ("Adams" | "BDF"),
             [y0, Datum::Scalar(x0), Datum::Scalar(x1), Datum::Scalar(n), Datum::Function(f), Datum::Scalar(tol)],
-        ) => adams_table(f, *x0, y0, *x1, index(*n, 0.)?, tol.real_scalar()?, ctx),
+        ) => multistep_table(
+            f,
+            *x0,
+            y0,
+            *x1,
+            index(*n, 0.)?,
+            tol.real_scalar()?,
+            if name == "Adams" {
+                Multistep::Adams
+            } else {
+                Multistep::Bdf
+            },
+            ctx,
+        ),
         (
             "Rkadapt" | "rkadapt",
             [y0, Datum::Scalar(x0), Datum::Scalar(x1), Datum::Scalar(n), Datum::Function(f), Datum::Scalar(tol)],
@@ -5522,6 +5763,29 @@ mod tests {
     fn matrix(rows: usize, cols: usize, entries: &[f64]) -> Arc<Matrix> {
         let values = entries.iter().map(|&x| Value::scalar(x).unwrap()).collect();
         Arc::new(Matrix::from_values(rows, cols, values).unwrap())
+    }
+
+    #[test]
+    fn native_ode_auto_switches_both_ways_and_retains_mode_in_between() {
+        let y = Datum::Matrix(matrix(1, 1, &[1.]));
+        let h = Value::scalar(0.1).unwrap();
+        let mut sample = |t: Value, state: &Datum| -> Calc<Datum> {
+            let value = ode_components(state)?[0].number;
+            Ok(Datum::Matrix(matrix(1, 1, &[-t.number * value])))
+        };
+        let mut implicit = false;
+        for (rate, expected) in [
+            (1., false),
+            (4., false),
+            (8., true),
+            (4., true),
+            (2., false),
+        ] {
+            let t = Value::scalar(rate).unwrap();
+            let slope = sample(t, &y).unwrap();
+            implicit = prefer_bdf(&mut sample, t, &y, h, &slope, implicit).unwrap();
+            assert_eq!(implicit, expected, "rate={rate}");
+        }
     }
 
     #[test]
