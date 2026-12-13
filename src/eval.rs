@@ -3362,7 +3362,81 @@ fn ode_rk4_step(
     ode_add_scaled(y, &combined, h.multiply_number(1. / 6.)?)
 }
 
+#[derive(Clone, Copy)]
+struct OdeStop {
+    level: Value,
+    direction: f64,
+}
+
+impl OdeStop {
+    fn check(&self, state: Value) -> Calc<()> {
+        if !matches!(self.direction, -1. | 0. | 1.) {
+            return Err("odesolve_until: направление должно быть −1, 0 или 1".into());
+        }
+        if !state.compatible(self.level)
+            || state.imaginary != 0.
+            || self.level.imaginary != 0.
+            || !state.number.is_finite()
+            || !self.level.number.is_finite()
+        {
+            return Err(
+                "odesolve_until: нужны действительные значения одной размерности с уровнем".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn crossing(&self, a: f64, b: f64) -> bool {
+        (self.direction == 0. || (self.direction > 0. && b > a) || (self.direction < 0. && b < a))
+            && self.level.number >= a.min(b)
+            && self.level.number <= a.max(b)
+    }
+
+    // Reintegrate from the last accepted node, never from an interpolated state.
+    fn locate(
+        &self,
+        sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
+        start: Value,
+        state: &Datum,
+        end: Value,
+        final_value: Value,
+    ) -> Calc<Option<Value>> {
+        self.check(final_value)?;
+        let a = state.scalar()?.number;
+        let b = final_value.number;
+        if !self.crossing(a, b) {
+            return Ok(None);
+        }
+        if a == self.level.number {
+            return Ok(Some(start));
+        }
+        if b == self.level.number {
+            return Ok(Some(end));
+        }
+        let (mut lo, mut hi) = (start, end);
+        for _ in 0..64 {
+            let mid = lo.with_number(0.5 * lo.number + 0.5 * hi.number)?;
+            if mid.number == lo.number || mid.number == hi.number {
+                break;
+            }
+            let point =
+                ode_rk4_step(sample, start, state, mid.binary("minus", start)?)?.scalar()?;
+            self.check(point)?;
+            if point.number == self.level.number {
+                return Ok(Some(mid));
+            }
+            if (point.number < self.level.number) == (a < b) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(Some(hi))
+    }
+}
+
 enum OdeOutput {
+    Until(OdeStop),
     Final,
     Table,
     MathcadTable(OdeMethod<f64, RadauOptions>),
@@ -4016,8 +4090,166 @@ fn adams_advance(y: &Datum, h: Value, slopes: [&Datum; 4], weights: [f64; 4]) ->
     )?)))
 }
 
-/// Fourth-order Adams–Bashforth predictor / Adams–Moulton corrector.
-/// Refine internal steps in pairs of runs, keeping the requested output grid.
+/// Each trial uses a uniform internal step. A rejected span can be split
+/// without carrying multistep history across a change of step size.
+#[derive(Clone, Copy)]
+struct OdeSpan<'a> {
+    start: Value,
+    end: Value,
+    // Empty for an internal span ending between two requested output times.
+    outputs: &'a [Value],
+}
+
+impl<'a> OdeSpan<'a> {
+    fn split(self) -> Calc<(Self, Self)> {
+        let half = self.outputs.len() / 2;
+        let (left, right) = self.outputs.split_at(half);
+        let mid = if let Some(&time) = left.last() {
+            time
+        } else {
+            self.start
+                .with_number(0.5 * self.start.number + 0.5 * self.end.number)?
+        };
+        if mid.number == self.start.number || mid.number == self.end.number {
+            return Err("Adams/BDF: шаг неразличим при заданной точности".into());
+        }
+        Ok((
+            Self {
+                start: self.start,
+                end: mid,
+                outputs: left,
+            },
+            Self {
+                start: mid,
+                end: self.end,
+                outputs: right,
+            },
+        ))
+    }
+}
+
+struct MultistepTrial {
+    states: Vec<Datum>,
+    order: i32,
+}
+
+impl MultistepTrial {
+    // For forced BDF2 the leading error is quadratic in the uniform step.
+    // Cancel it before comparing successive estimates on a difficult span.
+    fn extrapolate_bdf(&self, coarse: &Self) -> Calc<Self> {
+        let states = self
+            .states
+            .iter()
+            .zip(&coarse.states)
+            .map(|(fine, coarse)| {
+                let diff = ode_add_scaled(fine, coarse, Value::scalar(-1.)?)?;
+                ode_add_scaled(fine, &diff, Value::scalar(1. / 3.)?)
+            })
+            .collect::<Calc<Vec<_>>>()?;
+        Ok(Self { states, order: 3 })
+    }
+
+    fn error_against(&self, coarse: &Self) -> Calc<f64> {
+        // A change of family between grids invalidates the Richardson factor.
+        let divisor = if self.order == coarse.order {
+            2_f64.powi(self.order) - 1.
+        } else {
+            1.
+        };
+        let mut error = 0_f64;
+        for (fine, coarse) in self.states.iter().zip(&coarse.states) {
+            for (&fine, &coarse) in ode_components(fine)?.iter().zip(ode_components(coarse)?) {
+                let delta = fine.binary("minus", coarse)?.magnitude();
+                error = error.max(delta / fine.magnitude().max(1.) / divisor);
+            }
+        }
+        Ok(error)
+    }
+}
+
+fn multistep_trial(
+    sample: &mut impl FnMut(Value, &Datum) -> Calc<Datum>,
+    span: OdeSpan<'_>,
+    initial: &Datum,
+    subdivisions: usize,
+    tolerance: f64,
+    mode: Multistep,
+) -> Calc<Option<MultistepTrial>> {
+    let OdeSpan {
+        start,
+        end,
+        outputs,
+    } = span;
+    let steps = outputs.len().max(1);
+    let mut states = Vec::with_capacity(steps);
+    let count = steps * subdivisions;
+    let h = start.with_number((end.number - start.number) / count as f64)?;
+    let mut y = initial.clone();
+    let mut t = start;
+    let mut history = std::collections::VecDeque::with_capacity(4);
+    let mut implicit = false;
+    let mut used_implicit = false;
+    let mut prior = None;
+    for i in 1..=count {
+        let next = if i == count {
+            end
+        } else if i % subdivisions == 0 {
+            outputs[i / subdivisions - 1]
+        } else {
+            start.with_number(start.number + i as f64 * h.number)?
+        };
+        if start.number != end.number && next.number == t.number {
+            return Err("Adams/BDF: шаг неразличим при заданной точности".into());
+        }
+        let before = y.clone();
+        if mode != Multistep::Bdf {
+            let slope = sample(t, &y)?;
+            if mode == Multistep::Auto {
+                implicit = prefer_bdf(sample, t, &y, h, &slope, implicit)?;
+            }
+            history.push_front(slope);
+        } else {
+            implicit = true;
+        }
+        if implicit {
+            used_implicit = true;
+            history.clear();
+            let Some(state) = bdf_step(sample, next, &y, prior.as_ref(), h, tolerance)? else {
+                return Ok(None);
+            };
+            y = state;
+        } else if history.len() < 4 {
+            y = ode_rk4_step(sample, t, &y, h)?;
+        } else {
+            let predicted = adams_advance(
+                &y,
+                h,
+                [&history[0], &history[1], &history[2], &history[3]],
+                [55., -59., 37., -9.],
+            )?;
+            let future = sample(next, &predicted)?;
+            y = adams_advance(
+                &y,
+                h,
+                [&future, &history[0], &history[1], &history[2]],
+                [9., 19., -5., 1.],
+            )?;
+            history.pop_back();
+        }
+        prior = Some(before);
+        t = next;
+        if i % subdivisions == 0 {
+            states.push(y.clone());
+        }
+    }
+    Ok(Some(MultistepTrial {
+        states,
+        order: if used_implicit { 2 } else { 4 },
+    }))
+}
+
+/// Integrate in order on nested grids. Only accepted spans contribute
+/// rows to the result. A rejected span leaves the last accepted state intact.
 fn multistep_table(
     function: &Function,
     start: Value,
@@ -4052,100 +4284,92 @@ fn multistep_table(
     {
         return Err("Adams/BDF: требуется от 1 до 32 действительных компонент состояния".into());
     }
-    let mut previous_implicit = false;
-    let mut previous: Vec<Value> = Vec::new();
-    let mut subdivisions = 4_usize.div_ceil(steps);
-    'refine: while subdivisions * steps <= 200_000 {
-        let count = steps * subdivisions;
-        let h = start.with_number((end.number - start.number) / count as f64)?;
-        let mut y = initial.clone();
-        let mut t = start;
-        let mut table = Vec::with_capacity(rows * cols);
-        table.push(start);
-        table.extend_from_slice(ode_components(&y)?);
-        let mut history = std::collections::VecDeque::with_capacity(4);
-        let mut implicit = false;
-        let mut used_implicit = false;
-        let mut prior = None;
-        for i in 1..=count {
-            let next = if i == count {
-                end
-            } else {
-                start.with_number(start.number + i as f64 * h.number)?
-            };
-            if start.number != end.number && next.number == t.number {
-                return Err("Adams/BDF: шаг неразличим при заданной точности".into());
-            }
-            let before = y.clone();
-            if mode != Multistep::Bdf {
-                let slope = sample(t, &y)?;
-                if mode == Multistep::Auto {
-                    implicit = prefer_bdf(&mut sample, t, &y, h, &slope, implicit)?;
-                }
-                history.push_front(slope);
-            } else {
-                implicit = true;
-            }
-            if implicit {
-                used_implicit = true;
-                history.clear();
-                let Some(state) = bdf_step(&mut sample, next, &y, prior.as_ref(), h, tolerance)?
-                else {
-                    previous.clear();
-                    subdivisions *= 2;
-                    continue 'refine;
-                };
-                y = state;
-            } else if history.len() < 4 {
-                y = ode_rk4_step(&mut sample, t, &y, h)?;
-            } else {
-                let predicted = adams_advance(
-                    &y,
-                    h,
-                    [&history[0], &history[1], &history[2], &history[3]],
-                    [55., -59., 37., -9.],
-                )?;
-                let future = sample(next, &predicted)?;
-                y = adams_advance(
-                    &y,
-                    h,
-                    [&future, &history[0], &history[1], &history[2]],
-                    [9., 19., -5., 1.],
-                )?;
-                history.pop_back();
-            }
-            prior = Some(before);
-            t = next;
-            if i % subdivisions == 0 {
-                table.push(t);
-                table.extend_from_slice(ode_components(&y)?);
-            }
-        }
-        if !previous.is_empty() {
-            // A change of family between grids invalidates the Richardson factor.
-            let divisor = match (previous_implicit, used_implicit) {
-                (false, false) => 15.,
-                (true, true) => 3.,
-                _ => 1.,
-            };
-            let mut max_error = 0_f64;
-            for (i, (&fine, &coarse)) in table.iter().zip(&previous).enumerate() {
-                if i % cols != 0 {
-                    let delta = fine.binary("minus", coarse)?.magnitude();
-                    max_error = max_error.max(delta / fine.magnitude().max(1.) / divisor);
-                }
-            }
-            if max_error <= tolerance {
-                return Ok(Datum::Matrix(Arc::new(Matrix::from_values(
-                    rows, cols, table,
-                )?)));
-            }
-        }
-        previous_implicit = used_implicit;
-        previous = table;
-        subdivisions *= 2;
+    // Compute the requested times once so a local retry cannot shift a node.
+    let spacing = (end.number - start.number) / steps as f64;
+    let mut outputs = Vec::with_capacity(steps);
+    for i in 1..steps {
+        outputs.push(start.with_number(start.number + i as f64 * spacing)?);
     }
-    Err("Adams/BDF: не удалось достичь TOL на внутренней сетке".into())
+    outputs.push(end);
+    let mut table = Vec::with_capacity(rows * cols);
+    table.push(start);
+    table.extend_from_slice(ode_components(&initial)?);
+    let mut state = initial;
+    let mut pending = vec![OdeSpan {
+        start,
+        end,
+        outputs: &outputs,
+    }];
+    while let Some(span) = pending.pop() {
+        let count = span.outputs.len().max(1);
+        // Share the error allowance between segments. Reserve a small floor
+        // for short initial layers where proportional scaling hits roundoff.
+        let local_tol = match mode {
+            Multistep::Auto if start.number != end.number => {
+                let fraction = (span.end.number - span.start.number) / (end.number - start.number);
+                tolerance * fraction.clamp(1. / 64., 0.25)
+            }
+            Multistep::Bdf => tolerance * 0.1,
+            _ => tolerance,
+        };
+        let mut subdivisions = 4_usize.div_ceil(count);
+        let mut previous = None;
+        let mut extrapolated = None;
+        loop {
+            let trial = multistep_trial(&mut sample, span, &state, subdivisions, local_tol, mode)?;
+            if let (Some(fine), Some(coarse)) = (&trial, &previous) {
+                let mut accepted = (fine.error_against(coarse)? <= local_tol).then_some(fine);
+                if mode == Multistep::Bdf && accepted.is_none() {
+                    let estimate = fine.extrapolate_bdf(coarse)?;
+                    let converged = match &extrapolated {
+                        Some(old) => estimate.error_against(old)? <= local_tol,
+                        None => false,
+                    };
+                    extrapolated = Some(estimate);
+                    // The Euler startup can dominate the estimate on short
+                    // grids. Require at least 8, 16 and 32 BDF steps before
+                    // trusting the third-order comparison.
+                    if converged && subdivisions * count >= 32 {
+                        accepted = extrapolated.as_ref();
+                    }
+                }
+                if let Some(fine) = accepted {
+                    for (&t, y) in span.outputs.iter().zip(&fine.states) {
+                        table.push(t);
+                        table.extend_from_slice(ode_components(y)?);
+                    }
+                    state = fine
+                        .states
+                        .last()
+                        .ok_or("Adams/BDF: пустой результат шага")?
+                        .clone();
+                    break;
+                }
+            }
+            // Isolate rapid changes instead of repeatedly integrating the
+            // smooth tail on the smallest step. BDF needs an extra grid
+            // comparison before its first extrapolated error is available.
+            let split = match mode {
+                Multistep::Auto => previous.is_some() && subdivisions * count >= 16,
+                Multistep::Bdf => subdivisions >= 4 && subdivisions * count >= 64,
+                Multistep::Adams => false,
+            };
+            if trial.is_none() || split {
+                let (left, right) = span.split()?;
+                pending.push(right);
+                pending.push(left);
+                break;
+            }
+            previous = trial;
+            subdivisions *= 2;
+            if subdivisions * count > 200_000 {
+                return Err("Adams/BDF: не удалось достичь TOL на внутренней сетке".into());
+            }
+        }
+    }
+    Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+        rows, cols, table,
+    )?)))
 }
 
 fn solve_ode(
@@ -4165,6 +4389,13 @@ fn solve_ode(
     }
     let mathcad = matches!(output, OdeOutput::MathcadTable(_));
     let final_value = matches!(output, OdeOutput::Final);
+    let stop = match output {
+        OdeOutput::Until(event) => {
+            event.check(y0.scalar()?)?;
+            Some(event)
+        }
+        _ => None,
+    };
     let method = match output {
         OdeOutput::MathcadTable(method) => method,
         _ => OdeMethod::Fixed,
@@ -4215,6 +4446,13 @@ fn solve_ode(
         table.extend_from_slice(ode_components(&y)?);
     }
     let mut x = x0;
+    if let Some(event) = stop {
+        if event.direction == 0. && event.level.number == y.scalar()?.number {
+            return Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+                1, cols, table,
+            )?)));
+        }
+    }
     for index in 1..=steps {
         let next = if index == steps {
             x1
@@ -4225,7 +4463,22 @@ fn solve_ode(
             OdeMethod::Auto(tol) => {
                 return multistep_table(function, x0, y0, x1, steps, *tol, Multistep::Auto, ctx)
             }
-            OdeMethod::Fixed => ode_rk4_step(&mut sample, x, &y, next.binary("minus", x)?)?,
+            OdeMethod::Fixed => {
+                let value = ode_rk4_step(&mut sample, x, &y, next.binary("minus", x)?)?;
+                if let Some(event) = stop {
+                    if let Some(time) = event.locate(&mut sample, x, &y, next, value.scalar()?)? {
+                        if time.number != x.number {
+                            table.extend([time, event.level]);
+                        }
+                        return Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+                            table.len() / cols,
+                            cols,
+                            table,
+                        )?)));
+                    }
+                }
+                value
+            }
             OdeMethod::Adaptive(tol) => {
                 advance_adaptive_ode(&mut sample, x, next, y, &mut next_step, *tol)?
             }
@@ -4238,6 +4491,9 @@ fn solve_ode(
             table.push(x);
             table.extend_from_slice(ode_components(&y)?);
         }
+    }
+    if stop.is_some() {
+        return Err("odesolve_until: уровень не достигнут в заданном направлении".into());
     }
     if cols == 0 {
         Ok(y)
@@ -4497,14 +4753,11 @@ fn ode_event(source: &Datum, level: Value, direction: f64, ctx: &Context<'_>) ->
         }
         previous = t.number;
     }
+    let event = OdeStop { level, direction };
     for i in 1..table.rows {
         let a = table.get(i - 1, column)?.number;
         let b = table.get(i, column)?.number;
-        if (direction > 0. && b <= a)
-            || (direction < 0. && b >= a)
-            || level.number < a.min(b)
-            || level.number > a.max(b)
-        {
+        if !event.crossing(a, b) {
             continue;
         }
         let left = table.get(i - 1, 0)?;
@@ -5638,6 +5891,28 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
                     jacobian,
                     mass,
                 })),
+                ctx,
+            )
+        }
+        (
+            "odesolve_until",
+            [Datum::Function(f), Datum::Scalar(x0), y0 @ Datum::Scalar(_), Datum::Scalar(x1), Datum::Scalar(n), Datum::Scalar(level), tail @ ..],
+        ) => {
+            let direction = match tail {
+                [] => 0.,
+                [Datum::Scalar(value)] => value.real_scalar()?,
+                _ => return Err("odesolve_until: ожидается одно направление".into()),
+            };
+            solve_ode(
+                f,
+                *x0,
+                y0,
+                *x1,
+                index(*n, 0.)?,
+                OdeOutput::Until(OdeStop {
+                    level: *level,
+                    direction,
+                }),
                 ctx,
             )
         }

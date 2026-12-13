@@ -4362,6 +4362,70 @@ mod tests {
         assert!((value(&sheet, 7) - 0.505_f64.exp()).abs() < 3e-5);
     }
 
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn ode_until_stops_before_pole_and_refines_inside_step() {
+        let sheet = integral_test_sheet(&[
+            "D(t,y) := 1/(1-t)",
+            "full := odesolve_table(D,0,0,2,200)",
+            "part := odesolve_until(D,0,0,2,200,0.5,1)",
+            "hit := ode_event(part,0.5,1)",
+            "endtime := part[40,0]",
+            "level := part[40,1]",
+            "beyond := part[41,0]",
+            "P(t,y) := 2*t",
+            "A := odesolve_until(P,0,0,2,2,0.25)",
+            "time := A[1,0]",
+            "extra := A[2,0]",
+        ]);
+        assert!(sheet.display(1).is_err());
+        assert!(sheet.display(2).is_ok(), "{:?}", sheet.display(2));
+        for index in [3, 4] {
+            let time = sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number;
+            assert!((time - (1. - (-0.5_f64).exp())).abs() < 1e-9, "{time}");
+        }
+        assert_eq!(sheet.display(5).unwrap(), "0.5");
+        assert!(sheet.display(6).is_err());
+        assert_eq!(sheet.display(9).unwrap(), "0.5");
+        assert!(sheet.display(10).is_err());
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn ode_until_reverse_units_directions_and_endpoints() {
+        let sheet = integral_test_sheet(&[
+            "V(t,y) := 2*m/s",
+            "A := odesolve_until(V,3*s,7*m,0*s,3,4*m,-1)",
+            "when := A[2,0]",
+            "where := A[2,1]",
+            "wrong := odesolve_until(V,3*s,7*m,0*s,3,4*m,1)",
+            "units := odesolve_until(V,3*s,7*m,0*s,3,4*s)",
+            "dir := odesolve_until(V,3*s,7*m,0*s,3,4*m,2)",
+            "F(t,y) := 1",
+            "start := odesolve_until(F,0,1,1,4,1)",
+            "extra := start[1,0]",
+            "finish := odesolve_until(F,0,1,1,4,2)",
+            "last := finish[4,0]",
+            "miss := odesolve_until(F,0,1,1,4,3)",
+            "zero := odesolve_until(F,0,1,1,0,2)",
+        ]);
+        assert_eq!(sheet.display(2).unwrap(), "1.5 s");
+        assert_eq!(sheet.display(3).unwrap(), "4 m");
+        assert!(sheet.display(4).unwrap_err().contains("направлении"));
+        assert!(sheet.display(5).unwrap_err().contains("размерности"));
+        assert!(sheet.display(6).unwrap_err().contains("направление"));
+        assert!(sheet.display(8).is_ok());
+        assert!(sheet.display(9).is_err());
+        assert_eq!(sheet.display(11).unwrap(), "1");
+        assert!(sheet.display(12).unwrap_err().contains("не достигнут"));
+        assert!(sheet.display(13).is_err());
+    }
+
     #[test]
     fn native_ode_event_table_units_reverse_and_validation() {
         let formulas = [
@@ -4460,6 +4524,40 @@ mod tests {
 
     #[cfg(feature = "mcp")]
     #[test]
+    fn bdf_table_resolves_nonlinear_layer_at_every_output_time() {
+        let mut sheet = integral_test_sheet(&[
+            "TOL := 0.0000001",
+            "k := 1000",
+            "D(t,Y) := k*(1-Y[0])*(1-Y[0])",
+            "A := BDF(0,0,1,10,D)",
+        ]);
+        let mut failures = Vec::new();
+        for tol in [1e-7, 1e-6, 1e-5] {
+            for k in [1000., 7., 30., 0.1, 1., 200., 500.] {
+                sheet.set(1, Some(k), None).unwrap();
+                sheet.set(0, Some(tol), None).unwrap();
+                sheet.incremental();
+                assert!(sheet.display(3).is_ok(), "{tol}: {:?}", sheet.display(3));
+                let (rows, cols, table) =
+                    sheet.datum_for_export(3).unwrap().as_real_matrix().unwrap();
+                assert_eq!((rows, cols), (11, 2));
+                for row in 0..=10 {
+                    let t = row as f64 / 10.;
+                    let exact = k * t / (1. + k * t);
+                    assert!((table[2 * row] - t).abs() < 1e-14);
+                    let actual = table[2 * row + 1];
+                    if (actual - exact).abs() > tol {
+                        failures.push((k, tol, t, (actual - exact) / tol));
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
     fn bdf_table_accumulates_small_nonzero_rates() {
         let sheet = integral_test_sheet(&[
             "TOL := 0.001",
@@ -4493,6 +4591,69 @@ mod tests {
         sheet.incremental();
         let strict = relative(&sheet);
         assert!(strict < loose && strict < 1e-5, "{strict}");
+    }
+
+    #[test]
+    fn native_ode_auto_refines_nonlinear_initial_layer_without_exhausting_budget() {
+        let doc = include_str!("../fixtures/ode-nonlinear.xmcd");
+        let mut sheet = Sheet::import(doc).unwrap();
+        sheet.full();
+        for tolerance in [1e-7, 1e-6, 1e-5, 1e-7] {
+            sheet.set(1, Some(tolerance), None).unwrap();
+            sheet.incremental();
+            assert!(
+                sheet.display(5).is_ok(),
+                "TOL={tolerance}: {:?}",
+                sheet.display(5)
+            );
+            for (index, t) in [(6, 0.1), (7, 1.)] {
+                let actual = sheet
+                    .datum_for_export(index)
+                    .unwrap()
+                    .scalar()
+                    .unwrap()
+                    .number;
+                let expected = 1000. * t / (1. + 1000. * t);
+                assert!(
+                    (actual - expected).abs() <= tolerance,
+                    "TOL={tolerance}, t={t}: {actual} vs {expected}"
+                );
+            }
+            assert_eq!(sheet.display(8).unwrap(), "42");
+        }
+    }
+
+    #[test]
+    fn native_ode_auto_backward_layer_preserves_grid_and_refuses_indistinguishable_times() {
+        let xml = include_str!("../fixtures/ode-nonlinear.xmcd")
+            .replace(">1000<", ">-1000<")
+            .replace(">0.1<", ">-0.1<")
+            .replace(
+                "<m:real>1</m:real><m:real>10</m:real>",
+                "<m:real>-1</m:real><m:real>10</m:real>",
+            )
+            .replace(
+                "<m:id>f</m:id><m:real>1</m:real>",
+                "<m:id>f</m:id><m:real>-1</m:real>",
+            );
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        for (index, t) in [(6, 0.1), (7, 1.)] {
+            let actual = sheet
+                .datum_for_export(index)
+                .unwrap()
+                .scalar()
+                .unwrap()
+                .number;
+            assert!((actual - 1000. * t / (1. + 1000. * t)).abs() < 1e-7);
+        }
+        let tiny = xml.replace(
+            "<m:real>0</m:real></m:apply>",
+            "<m:real>-1.0000000000000002</m:real></m:apply>",
+        );
+        let mut sheet = Sheet::import(&tiny).unwrap();
+        sheet.full();
+        assert!(sheet.display(5).unwrap_err().contains("шаг неразличим"));
     }
 
     #[test]

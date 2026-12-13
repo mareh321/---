@@ -164,6 +164,58 @@ def check_numerics(tool, directory):
     assert abs(float(estimate["value"].splitlines()[0]) - 2 * (0.61 ** 0.5 + 0.39 ** 0.5)) < 1e-8
 
 
+def check_ode_refinement_and_stop(tool, directory):
+    """NUM-06: resolve the initial layer and stop before a later singularity."""
+    import math
+
+    def open_example(name):
+        source = Path(__file__).resolve().parents[1] / "fixtures" / name
+        shutil.copyfile(source, directory / name)
+        tool("open_sheet", path=name, discard_unsaved=True)
+
+    def verify_layer(tol):
+        for i in range(11):
+            t = i / 10
+            result = tool("eval_expr", expression=f"f({t}) =", use_current_sheet=True)
+            actual = float(result["value"])
+            assert abs(actual - 1000 * t / (1 + 1000 * t)) <= tol, (tol, t, actual)
+
+    open_example("ode-nonlinear.xmcd")
+    for tol in (1e-6, 1e-7, 1e-8):
+        tool("set_input", region_id="2", value=tol)
+        verify_layer(tol)
+    tool("export_xmcd", path="nonlinear-copy.xmcd")
+    tool("open_sheet", path="nonlinear-copy.xmcd", discard_unsaved=True)
+    verify_layer(1e-8)
+
+    tool("new_sheet", discard_unsaved=True)
+    for formula in ("TOL := 0.0000001", "D(t,Y) := 1000*(1-Y[0])*(1-Y[0])",
+                    "A := BDF(0,0,1,10,D)"):
+        result = tool("insert_region", kind="formula", formula=formula)["region"]
+    rows = result["value"].splitlines()
+    assert len(rows) == 11
+    for i, row in enumerate(rows):
+        t, y = map(float, row.split())
+        assert abs(t - i / 10) < 1e-12
+        assert abs(y - 1000 * t / (1 + 1000 * t)) <= 1e-7, row
+
+    def verify_stop(level):
+        table = tool("get_region", region_id="3")["value"].splitlines()
+        expected = 1 - math.exp(-level)
+        assert len(table) == math.ceil(expected * 100) + 1
+        t, y = map(float, table[-1].split())
+        assert abs(t - expected) < 1e-9 and y == level, (t, y)
+        assert float(tool("get_region", region_id="6")["value"]) < 1e-9
+
+    open_example("ode-until.xmcd")
+    verify_stop(0.5)
+    tool("set_input", region_id="1", value=0.75)
+    verify_stop(0.75)
+    tool("export_xmcd", path="until-copy.xmcd")
+    tool("open_sheet", path="until-copy.xmcd", discard_unsaved=True)
+    verify_stop(0.75)
+
+
 def check_ode_auto(tool, directory):
     """Check automatic Odesolve and direct BDF after editing and reopening XMCD."""
     import math
@@ -393,6 +445,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
                 if numerics_only:
                     check_numerical_parameters(tool)
                     check_ode_auto(tool, directory)
+                    check_ode_refinement_and_stop(tool, directory)
                 process.stdin.close()
                 assert process.wait(timeout=10) == 0
                 assert not process.stderr.read()
