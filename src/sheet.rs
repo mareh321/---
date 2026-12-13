@@ -534,6 +534,7 @@ fn compile_ode_block<'a, 'i>(
     let mut algebraic = Vec::new();
     let mut equations = HashMap::new();
     let mut initial_conditions = HashMap::new();
+    let mut second_value = None;
     let mut order_in_sheet = Vec::new();
     for &(kind, left, right) in constraints {
         if kind != ConstraintKind::Eq {
@@ -542,10 +543,13 @@ fn compile_ode_block<'a, 'i>(
         if let Some(term) = parse::ode_term(left) {
             if identifier(term.point).as_deref() != Ok(independent.as_str()) {
                 let key = (term.name, term.order);
-                if initial_conditions
-                    .insert(key.clone(), (term.point, right))
-                    .is_some()
-                {
+                if let Some(first) = initial_conditions.insert(key.clone(), (term.point, right)) {
+                    // Resolve the actual endpoints at evaluation time. Both
+                    // coordinates can be worksheet inputs or function arguments.
+                    if key.1 == 0 && second_value.is_none() {
+                        second_value = Some((key.0, first));
+                        continue;
+                    }
                     return Err(format!(
                         "Odesolve: повтор начального условия для {} порядка {}",
                         key.0, key.1
@@ -621,6 +625,22 @@ fn compile_ode_block<'a, 'i>(
         .iter()
         .map(|name| (name.clone(), equations.get(name).map_or(1, |eq| eq.order)))
         .collect();
+    let boundary_value = match second_value {
+        Some((name, (point, value))) => {
+            if states.len() != 1
+                || states[0].0 != name
+                || states[0].1 != 2
+                || initial_conditions.len() != 1
+            {
+                return Err("Odesolve: два значения на границах требуют одного уравнения второго порядка без лишних условий".into());
+            }
+            Some((
+                compiler.expression_with_params(point, &params)?,
+                compiler.expression_with_params(value, &params)?,
+            ))
+        }
+        None => None,
+    };
     let mut algebraic = algebraic.into_iter();
     let count: usize = states.iter().map(|(_, order)| *order).sum();
     if count > 32 {
@@ -639,7 +659,7 @@ fn compile_ode_block<'a, 'i>(
                     compiler.expression_with_params(x, &params)?,
                     compiler.expression_with_params(y, &params)?,
                 )),
-                None if equation.is_none() => None,
+                None if equation.is_none() || (order == 1 && boundary_value.is_some()) => None,
                 None => {
                     return Err(format!(
                         "Odesolve: нет начального условия для {name} порядка {order}"
@@ -704,6 +724,7 @@ fn compile_ode_block<'a, 'i>(
             body: Expr::Matrix(count, 1, rhs),
         },
         initials,
+        boundary_value,
         result_slots,
         algebraic_slots,
         end: compiler.expression_with_params(end, &params)?,
@@ -4845,6 +4866,184 @@ mod tests {
             .contains("зависимой формуле #3"));
         assert!(sheet.display(4).unwrap_err().contains("повтор"));
         assert_eq!(sheet.display(5).unwrap(), "42");
+    }
+
+    #[test]
+    fn native_bvp_mixed_units_and_velocity_on_either_end() {
+        let doc = include_str!("../fixtures/bvp-mixed-units.xmcd");
+        let mut sheet = Sheet::import(doc).unwrap();
+        sheet.full();
+        for (i, expected) in [(7, "1 m"), (8, "1.515625 m"), (9, "3 m"), (10, "0.5 s")] {
+            assert_eq!(sheet.display(i).unwrap(), expected);
+        }
+        let doc = include_str!("../fixtures/bvp-endpoints.xmcd");
+        let derivative = doc.replace(
+            "<m:id>x</m:id><m:real>0</m:real>",
+            "<m:id>x'</m:id><m:real>0</m:real>",
+        );
+        let mut sheet = Sheet::import(&derivative).unwrap();
+        sheet.full();
+        for (i, expected) in [(7, 2.), (8, 1.75), (9, 1.)] {
+            let v = sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+            assert!((v - expected).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn native_bvp_nonlinear_default_grid_all_methods() {
+        let template =
+            include_str!("../fixtures/bvp-nonlinear.xmcd").replace("<m:real>20</m:real>", "");
+        for method in ["fixed", "adaptive", "radau", "adams/bdf (auto)"] {
+            let mut sheet = Sheet::import(&template.replace("adaptive", method)).unwrap();
+            sheet.full();
+            assert!(sheet.display(6).is_ok(), "{method}: {:?}", sheet.display(6));
+            for (i, expected) in [(7, 1.), (8, 2. / 3.), (9, 0.5), (10, 0.25)] {
+                let v = sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+                assert!((v - expected).abs() < 1e-7, "{method} {i}: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_bvp_invalid_endpoints_and_resonance_remain_local() {
+        let doc = include_str!("../fixtures/bvp-endpoints.xmcd");
+        let resonance=doc.replace("<m:real>-2</m:real>","<m:apply><m:mult/><m:real>-9.869604401089358</m:real><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply>");
+        for (xml, expected) in [
+            (
+                doc.replace(
+                    "<m:id>x</m:id><m:real>1</m:real>",
+                    "<m:id>x</m:id><m:real>0</m:real>",
+                ),
+                "повтор",
+            ),
+            (
+                doc.replace(
+                    "<m:id>x</m:id><m:real>1</m:real>",
+                    "<m:id>x</m:id><m:real>2</m:real>",
+                ),
+                "концом интервала",
+            ),
+            (
+                doc.replace("<m:real>5</m:real>", "<m:real>0</m:real>"),
+                "интервалов",
+            ),
+            (resonance.clone(), "единственность"),
+            (
+                resonance.replace(
+                    "<m:id>boundary</m:id><m:real>1</m:real>",
+                    "<m:id>boundary</m:id><m:real>0</m:real>",
+                ),
+                "единственность",
+            ),
+        ] {
+            let mut sheet = Sheet::import(&xml).unwrap();
+            sheet.full();
+            assert!(
+                sheet.display(6).unwrap_err().contains(expected),
+                "{:?}",
+                sheet.display(6)
+            );
+            assert!(sheet.display(8).is_err());
+            assert_eq!(sheet.display(11).unwrap(), "42");
+        }
+    }
+
+    #[test]
+    fn native_bvp_descending_interval_and_swapped_conditions() {
+        let template = include_str!("../fixtures/bvp-endpoints.xmcd");
+        let reversed = template
+            .replace(
+                "<m:id>t</m:id><m:real>1</m:real><m:real>5</m:real>",
+                "<m:id>t</m:id><m:real>0</m:real><m:real>5</m:real>",
+            )
+            .replace(
+                "<m:real>0.4375</m:real><m:real>1</m:real>",
+                "<m:real>0.4375</m:real><m:real>-1</m:real>",
+            );
+        for doc in [template, &reversed] {
+            let mut lines: Vec<_> = doc.lines().collect();
+            lines.swap(6, 7);
+            let swapped = lines.join("\n").replace("top=\"225\"", "top=\"280\"");
+            for xml in [doc, &swapped] {
+                let mut sheet = Sheet::import(xml).unwrap();
+                sheet.full();
+                for (i, expected) in [(7, 0.), (8, 0.75), (9, 1.), (10, 0.25)] {
+                    let v = sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+                    assert!((v - expected).abs() < 1e-9, "{i}: {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_bvp_layer_matches_at_interior_node() {
+        let template = include_str!("../fixtures/bvp-layer.xmcd");
+        for method in ["fixed", "adaptive", "radau", "adams/bdf (auto)"] {
+            for n in [119, 120, 1000] {
+                let doc = template
+                    .replace("adaptive", method)
+                    .replace(">120</m:real>", &format!(">{n}</m:real>"));
+                let mut sheet = Sheet::import(&doc).unwrap();
+                sheet.full();
+                assert!(
+                    sheet.display(6).is_ok(),
+                    "{method}/{n}: {:?}",
+                    sheet.display(6)
+                );
+                for (i, t) in [(7, 0.), (8, 0.5), (9, 1.), (10, 0.125)] {
+                    let actual = sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+                    let exact = ((1. - t) * 30_f64).sinh() / 30_f64.sinh();
+                    let limit = if method == "fixed" { 1e-5 } else { 1e-7 };
+                    assert!(
+                        (actual - exact).abs() < limit,
+                        "{method}/{n} f({t})={actual}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_bvp_two_values_recalculate_hermite_samples_and_events() {
+        let doc = include_str!("../fixtures/bvp-endpoints.xmcd");
+        let mut sheet = Sheet::import(doc).unwrap();
+        sheet.full();
+        let value = |s: &Sheet, i| s.datum_for_export(i).unwrap().scalar().unwrap().number;
+        for b in [1., 2., -1., 1.] {
+            sheet.set(0, Some(b), None).unwrap();
+            sheet.incremental();
+            assert!(sheet.display(6).is_ok(), "{:?}", sheet.display(6));
+            assert_eq!(value(&sheet, 7), 0.);
+            assert!((value(&sheet, 8) - (0.25 + 0.5 * b)).abs() < 1e-10);
+            assert!((value(&sheet, 9) - b).abs() < 1e-10);
+            if b == 1. {
+                assert!((value(&sheet, 10) - 0.25).abs() < 1e-10);
+            }
+            if b < 0. {
+                assert!(sheet.display(10).is_err());
+            }
+        }
+        assert_eq!(sheet.display(11).unwrap(), "42");
+    }
+
+    #[test]
+    fn native_bvp_nonlinear_shooting_uses_tolerance_and_recovers() {
+        let mut sheet = Sheet::import(include_str!("../fixtures/bvp-nonlinear.xmcd")).unwrap();
+        sheet.full();
+        for tol in [1e-7, 0., 1e-8] {
+            sheet.set(1, Some(tol), None).unwrap();
+            sheet.incremental();
+            if tol == 0. {
+                assert!(sheet.display(6).unwrap_err().contains("TOL"));
+                assert!(sheet.display(8).is_err());
+                continue;
+            }
+            assert!(sheet.display(6).is_ok(), "{:?}", sheet.display(6));
+            for (i, expected) in [(7, 1.), (8, 2. / 3.), (9, 0.5), (10, 0.25)] {
+                let v = sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+                assert!((v - expected).abs() < tol, "{i}: {v} vs {expected}");
+            }
+        }
     }
 
     #[test]

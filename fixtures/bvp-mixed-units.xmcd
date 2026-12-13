@@ -1,0 +1,16 @@
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+  <regions>
+    <region region-id="1" top="45" left="30"><math><m:define><m:id>speed</m:id><m:apply><m:mult/><m:real>3</m:real><m:apply><m:div/><m:id>m</m:id><m:id>s</m:id></m:apply></m:apply></m:define></math></region>
+    <region region-id="2" top="90" left="30"><math><m:define><m:id>TOL</m:id><m:real>0.0000001</m:real></m:define></math></region>
+    <region region-id="3" top="135" left="30"><math><m:id>Given</m:id></math></region>
+    <region region-id="4" top="180" left="30"><math><m:apply><m:equal/><m:apply><m:id>x''</m:id><m:id>t</m:id></m:apply><m:apply><m:mult/><m:real>2</m:real><m:apply><m:div/><m:id>m</m:id><m:apply><m:pow/><m:id>s</m:id><m:real>2</m:real></m:apply></m:apply></m:apply></m:apply></math></region>
+    <region region-id="5" top="225" left="30"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:apply><m:mult/><m:real>0</m:real><m:id>s</m:id></m:apply></m:apply><m:apply><m:mult/><m:real>1</m:real><m:id>m</m:id></m:apply></m:apply></math></region>
+    <region region-id="6" top="270" left="30"><math><m:apply><m:equal/><m:apply><m:id>x'</m:id><m:apply><m:mult/><m:real>1</m:real><m:id>s</m:id></m:apply></m:apply><m:id>speed</m:id></m:apply></math></region>
+    <region region-id="7" top="315" left="30"><math><m:define><m:id>f</m:id><m:apply><m:Odesolve method="fixed"/><m:id>t</m:id><m:apply><m:mult/><m:real>1</m:real><m:id>s</m:id></m:apply><m:real>4</m:real></m:apply></m:define></math></region>
+    <region region-id="8" top="360" left="30"><math><m:eval><m:apply><m:id>f</m:id><m:apply><m:mult/><m:real>0</m:real><m:id>s</m:id></m:apply></m:apply></m:eval></math></region>
+    <region region-id="9" top="405" left="30"><math><m:eval><m:apply><m:id>f</m:id><m:apply><m:mult/><m:real>0.375</m:real><m:id>s</m:id></m:apply></m:apply></m:eval></math></region>
+    <region region-id="10" top="450" left="30"><math><m:eval><m:apply><m:id>f</m:id><m:apply><m:mult/><m:real>1</m:real><m:id>s</m:id></m:apply></m:apply></m:eval></math></region>
+    <region region-id="11" top="495" left="30"><math><m:eval><m:apply><m:id>ode_event</m:id><m:id>f</m:id><m:apply><m:mult/><m:real>1.75</m:real><m:id>m</m:id></m:apply><m:real>1</m:real></m:apply></m:eval></math></region>
+    <region region-id="12" top="540" left="30"><math><m:eval><m:real>42</m:real></m:eval></math></region>
+  </regions>
+</worksheet>

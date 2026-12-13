@@ -164,6 +164,45 @@ def check_numerics(tool, directory):
     assert abs(float(estimate["value"].splitlines()[0]) - 2 * (0.61 ** 0.5 + 0.39 ** 0.5)) < 1e-8
 
 
+def check_bvp(tool, directory):
+    """Check edits, export, units and recovery in real solver blocks."""
+    from math import sinh, sqrt
+
+    def load(name):
+        source = Path(__file__).resolve().parents[1] / "fixtures" / name
+        shutil.copyfile(source, directory / name)
+        tool("open_sheet", path=name, discard_unsaved=True)
+
+    def value(i):
+        return tool("get_region", region_id=str(i))["value"]
+
+    def verify(b):
+        event = (1 + b - sqrt((1 + b)**2 - 1.75)) / 2
+        for i, expected in enumerate([0, .25 + b / 2, b, event, 42], 8):
+            assert abs(float(value(i)) - expected) < 1e-8, (b, i, value(i))
+
+    load("bvp-endpoints.xmcd")
+    verify(1)
+    tool("set_input", region_id="1", value=2)
+    verify(2)
+    tool("export_xmcd", path="bvp-copy.xmcd")
+    tool("open_sheet", path="bvp-copy.xmcd", discard_unsaved=True)
+    verify(2)
+    load("bvp-mixed-units.xmcd")
+    assert [value(i) for i in range(8, 12)] == ["1 m", "1.515625 m", "3 m", "0.5 s"]
+    load("bvp-layer.xmcd")
+    for i, t in [(9, .5), (11, .125)]:
+        assert abs(float(value(i)) - sinh(30 * (1 - t)) / sinh(30)) < 1e-7
+    load("bvp-nonlinear.xmcd")
+    tool("set_input", region_id="2", value=0)
+    failed = tool("get_region", region_id="9")
+    assert failed.get("error") and not failed.get("value"), failed
+    assert value(12) == "42"
+    tool("set_input", region_id="2", value=1e-7)
+    assert abs(float(value(9)) - 2 / 3) < 1e-7
+    assert abs(float(value(11)) - .25) < 1e-7
+
+
 def check_dae_branches(tool, directory):
     """NUM-06: explicit roots survive edits, failed solves and file round trips."""
     from math import sqrt
@@ -504,6 +543,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
                     check_ode_auto(tool, directory)
                     check_ode_refinement_and_stop(tool, directory)
                     check_dae_branches(tool, directory)
+                    check_bvp(tool, directory)
                 process.stdin.close()
                 assert process.wait(timeout=10) == 0
                 assert not process.stderr.read()

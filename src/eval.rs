@@ -1145,7 +1145,14 @@ pub enum Expr {
     SolveBlock(Box<SolveBlockExpr>),
     Unpack(Box<Expr>, usize),
     OdeBlock(Arc<OdeBlock>),
-    OdeSample(Arc<Matrix>, usize, Option<Arc<OdeBlock>>),
+    OdeSample(Arc<Matrix>, usize, OdeInterpolation),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum OdeInterpolation {
+    Linear,
+    Hermite,
+    Algebraic(Arc<OdeBlock>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -1153,6 +1160,7 @@ pub struct OdeBlock {
     pub variable: String,
     pub rhs: Function,
     pub initials: Vec<Option<(Expr, Expr)>>,
+    pub boundary_value: Option<(Expr, Expr)>,
     pub result_slots: Vec<usize>,
     pub algebraic_slots: Vec<usize>,
     pub end: Expr,
@@ -1531,6 +1539,10 @@ impl Expr {
                     x.shift_refs(offset);
                     y.shift_refs(offset);
                 }
+                if let Some((point, value)) = &mut block.boundary_value {
+                    point.shift_refs(offset);
+                    value.shift_refs(offset);
+                }
                 block.end.shift_refs(offset);
                 block.intervals.shift_refs(offset);
                 match &mut block.method {
@@ -1627,13 +1639,13 @@ impl Expr {
                 Ok(value)
             }
             Self::OdeBlock(block) => Ok(block.evaluate(ctx)?.datum),
-            Self::OdeSample(table, slot, constraint) => {
+            Self::OdeSample(table, slot, interpolation) => {
                 let at = ctx
                     .params
                     .first()
                     .ok_or("Odesolve: нет аргумента функции")?
                     .scalar()?;
-                interpolate_ode(table, *slot, at, constraint.as_deref(), ctx).map(Datum::from)
+                interpolate_ode(table, *slot, at, interpolation, ctx).map(Datum::from)
             }
             Self::SolverError(index) => NameRef::SolverError(*index).read(ctx.entry(*index)?),
             Self::Param(index) => ctx
@@ -3538,13 +3550,16 @@ const RADAU_TABLE: [[f64; 3]; 3] = [
     ],
 ];
 
+#[derive(Clone)]
 struct RadauMass {
     rows: Vec<Vec<f64>>,
     null_rows: Vec<Vec<f64>>,
 }
 
+#[derive(Clone)]
 struct RadauOptions {
     tolerance: f64,
+    shooting: bool,
     jacobian: Option<Arc<Function>>,
     mass: Option<RadauMass>,
     constraints: Option<Arc<OdeBlock>>,
@@ -3726,8 +3741,14 @@ fn radau_step(
     let times = [t0?, t1?, t2?];
     let mut stages = [zero.clone(), zero.clone(), zero];
     let mut jacobian: Option<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = None;
-    let convergence = (tolerance * 0.02).clamp(64. * f64::EPSILON, 1e-8);
-    for _ in 0..8 {
+    // A small starting slope in a boundary shot can grow exponentially.
+    // Do not accept zero stages just because this step is locally tiny.
+    let convergence = if options.shooting {
+        64. * f64::EPSILON
+    } else {
+        (tolerance * 0.02).clamp(64. * f64::EPSILON, 1e-8)
+    };
+    for iteration in 0..8 {
         let slopes = [
             rates(times[0], &stages[0])?,
             rates(times[1], &stages[1])?,
@@ -3766,7 +3787,11 @@ fn radau_step(
                 mass.satisfies_constraints(&rhs, convergence)
             })
         });
-        if constraints_met && residual.iter().all(|value| value.abs() <= convergence) {
+        if constraints_met
+            && residual.iter().all(|value| {
+                *value == 0. || ((!options.shooting || iteration > 0) && value.abs() <= convergence)
+            })
+        {
             // The embedded rule adds a starting-rate term and preserves
             // quadrature moments through degree two.
             let at_start = RADAU_NODES.map(|node| {
@@ -4079,6 +4104,7 @@ enum Multistep {
     Adams,
     Bdf,
     Auto,
+    AutoShot,
 }
 
 // Add one weighted increment to the state. Updating y four times can lose
@@ -4223,7 +4249,7 @@ fn multistep_trial(
         let before = y.clone();
         if mode != Multistep::Bdf {
             let slope = sample(t, &y)?;
-            if mode == Multistep::Auto {
+            if matches!(mode, Multistep::Auto | Multistep::AutoShot) {
                 implicit = prefer_bdf(sample, t, &y, h, &slope, implicit)?;
             }
             history.push_front(slope);
@@ -4321,10 +4347,18 @@ fn multistep_table(
     }];
     while let Some(span) = pending.pop() {
         let count = span.outputs.len().max(1);
+        // Growing modes can invalidate a long trial near its far end.
+        // Bound repeated work without changing the user grid or error test.
+        if mode == Multistep::AutoShot && count > 32 {
+            let (left, right) = span.split()?;
+            pending.push(right);
+            pending.push(left);
+            continue;
+        }
         // Share the error allowance between segments. Reserve a small floor
         // for short initial layers where proportional scaling hits roundoff.
         let local_tol = match mode {
-            Multistep::Auto if start.number != end.number => {
+            Multistep::Auto | Multistep::AutoShot if start.number != end.number => {
                 let fraction = (span.end.number - span.start.number) / (end.number - start.number);
                 tolerance * fraction.clamp(1. / 64., 0.25)
             }
@@ -4369,7 +4403,9 @@ fn multistep_table(
             // smooth tail on the smallest step. BDF needs an extra grid
             // comparison before its first extrapolated error is available.
             let split = match mode {
-                Multistep::Auto => previous.is_some() && subdivisions * count >= 16,
+                Multistep::Auto | Multistep::AutoShot => {
+                    previous.is_some() && subdivisions * count >= 16
+                }
                 Multistep::Bdf => subdivisions >= 4 && subdivisions * count >= 64,
                 Multistep::Adams => false,
             };
@@ -4523,6 +4559,229 @@ fn solve_ode(
         Ok(Datum::Matrix(Arc::new(Matrix::from_values(
             rows, cols, table,
         )?)))
+    }
+}
+
+/// Scalar second-order shooting. The two entries in the state are y and y'.
+/// The unknown at the start need not be the quantity prescribed at the end.
+struct BoundaryShot {
+    unknown: usize,
+    target_slot: usize,
+    target: Value,
+}
+
+/// Integrating an unstable trajectory across the entire interval amplifies
+/// roundoff. For two prescribed values, shoot toward a common interior node
+/// and match both y and y'. Each side uses the requested integration method.
+fn match_boundary_shots(
+    left: Value,
+    right: Value,
+    start: Value,
+    end: Value,
+    steps: usize,
+    tol: f64,
+    integrate: impl Fn(Vec<Value>, Value, Value, usize, bool) -> Calc<Arc<Matrix>>,
+) -> Calc<Arc<Matrix>> {
+    let split = steps / 2;
+    let span = end.binary("minus", start)?;
+    let middle = start.binary("plus", span.multiply_number(split as f64 / steps as f64)?)?;
+    let secant = right.binary("minus", left)?.binary("div", span)?;
+    let scale = left.number.abs().max(right.number.abs()).max(1.);
+    let rate = scale / span.number.abs();
+    let shoot = |side: usize, slope: f64, pilot: bool| -> Calc<([f64; 2], Arc<Matrix>)> {
+        let (from, y, count) = if side == 0 {
+            (start, left, split)
+        } else {
+            (end, right, steps - split)
+        };
+        let table = integrate(
+            vec![y, secant.with_number(slope * rate)?],
+            from,
+            middle,
+            count,
+            pilot,
+        )?;
+        let value = table.get(table.rows - 1, 1)?;
+        let speed = table.get(table.rows - 1, 2)?;
+        if value.imaginary != 0.
+            || speed.imaginary != 0.
+            || !value.compatible(left)
+            || !speed.compatible(secant)
+        {
+            return Err(
+                "Odesolve: неверная размерность или комплексное значение в точке стыковки".into(),
+            );
+        }
+        Ok(([value.number / scale, speed.number / rate], table))
+    };
+    let mut slopes = [secant.number / rate; 2];
+    // Estimate both slopes before asking the adaptive solvers to
+    // integrate growing modes with very poor initial guesses.
+    let mut pilot = true;
+    let mut shots = [shoot(0, slopes[0], pilot)?, shoot(1, slopes[1], pilot)?];
+    let mut jac = None;
+    for _ in 0..10 {
+        let gap = [shots[0].0[0] - shots[1].0[0], shots[0].0[1] - shots[1].0[1]];
+        if pilot && gap[0].abs().max(gap[1].abs()) <= 1e-5 {
+            pilot = false;
+            shots = [shoot(0, slopes[0], false)?, shoot(1, slopes[1], false)?];
+            continue;
+        }
+        if !pilot
+            && gap[0].abs() <= tol
+            && gap[1].abs() <= tol * slopes[0].abs().max(slopes[1].abs()).max(1.)
+        {
+            let mut rows = Vec::with_capacity((steps + 1) * 3);
+            rows.extend_from_slice(&shots[0].1.values);
+            // The right shot runs backward. The matching node occurs once.
+            for row in shots[1].1.values.chunks_exact(3).rev().skip(1) {
+                rows.extend_from_slice(row);
+            }
+            return Ok(Arc::new(Matrix::from_values(steps + 1, 3, rows)?));
+        }
+        // Keep the Jacobian for successive corrections unless the local
+        // linear approximation stops improving the matching residual.
+        if jac.is_none() {
+            let mut matrix = vec![vec![0.; 2]; 2];
+            for side in 0..2 {
+                let delta = 1e-4 * slopes[side].abs().max(1.);
+                let (shifted, _) = shoot(side, slopes[side] + delta, pilot)?;
+                let sign = if side == 0 { 1. } else { -1. };
+                for row in 0..2 {
+                    matrix[row][side] = sign * (shifted[row] - shots[side].0[row]) / delta;
+                }
+            }
+            jac = Some(matrix);
+        }
+        let update = solve_linear_f64(jac.as_ref().unwrap().clone(), gap.to_vec())
+            .ok_or("Odesolve: не удалось однозначно определить производные на границах")?;
+        for side in 0..2 {
+            slopes[side] -= update[side];
+            shots[side] = shoot(side, slopes[side], pilot)?;
+        }
+        let after = (shots[0].0[0] - shots[1].0[0]).hypot(shots[0].0[1] - shots[1].0[1]);
+        if after >= 0.5 * gap[0].hypot(gap[1]) {
+            jac = None;
+        }
+    }
+    Err("Odesolve: не удалось согласовать значение и производную в точке стыковки".into())
+}
+
+impl BoundaryShot {
+    fn solve(
+        &self,
+        initial: &[Value],
+        start: Value,
+        end: Value,
+        steps: usize,
+        tol: Option<f64>,
+        integrate: impl Fn(Vec<Value>, Value, Value, usize, bool) -> Calc<Arc<Matrix>>,
+    ) -> Calc<Arc<Matrix>> {
+        let span = end.binary("minus", start)?;
+        let guess = initial[self.unknown];
+        let scale = self
+            .target
+            .number
+            .abs()
+            .max(initial[self.target_slot].number.abs())
+            .max(1.);
+        let limit = tol.unwrap_or(1e-10).min(1e-8) * scale;
+        let trial = |v: f64, pilot: bool| -> Calc<(f64, Arc<Matrix>)> {
+            let mut state = initial.to_vec();
+            state[self.unknown] = guess.with_number(v)?;
+            let table = integrate(state, start, end, steps, pilot)?;
+            let actual = table.get(table.rows - 1, 1 + self.target_slot)?;
+            if actual.imaginary != 0. || !actual.compatible(self.target) {
+                return Err(
+                    "Odesolve: неверная размерность или комплексное значение на границе".into(),
+                );
+            }
+            Ok((actual.number - self.target.number, table))
+        };
+        // Normalize the sensitivity so the test works for either missing
+        // value or missing derivative, including dimensional data.
+        let unit = if self.unknown == self.target_slot {
+            1.
+        } else {
+            1. / span.number.abs()
+        };
+        let width = guess.number.abs().max(scale * unit);
+        let mut a = guess.number;
+        let (mut fa, _) = trial(a, true)?;
+        let mut b = a - width * 1e-4_f64.copysign(fa);
+        let (mut fb, _) = trial(b, true)?;
+        let sensitivity = |a: f64, fa: f64, b: f64, fb: f64| -> Calc<f64> {
+            let slope = (fb - fa) / (b - a);
+            if !slope.is_finite() || slope.abs() / unit < 1e-7 {
+                return Err("Odesolve: граничное условие слабо зависит от начальных данных. Проверьте единственность решения и сетку".into());
+            }
+            Ok(slope)
+        };
+        let mut slope = sensitivity(a, fa, b, fb)?;
+        if self.target_slot == 0 && self.unknown == 1 && slope.abs() / unit > 1000. && steps >= 2 {
+            return match_boundary_shots(
+                initial[0],
+                self.target,
+                start,
+                end,
+                steps,
+                tol.unwrap_or(1e-8).min(1e-7),
+                integrate,
+            );
+        }
+        // Trial trajectories do not need the display grid. Avoid repeating
+        // thousands of intervals on every Newton/secant iteration.
+        for _ in 0..20 {
+            if fa.abs() < fb.abs() {
+                std::mem::swap(&mut a, &mut b);
+                std::mem::swap(&mut fa, &mut fb);
+            }
+            if fb.abs() <= limit * 0.1 {
+                break;
+            }
+            let step = fb / slope;
+            let mut accepted = None;
+            for k in 0..10 {
+                let v = b - step * 0.5_f64.powi(k);
+                if v == b {
+                    break;
+                }
+                let (error, _) = trial(v, true)?;
+                if error.abs() < fb.abs() {
+                    accepted = Some((v, error));
+                    break;
+                }
+            }
+            let Some((v, error)) = accepted else {
+                break;
+            };
+            a = b;
+            fa = fb;
+            b = v;
+            fb = error;
+            slope = sensitivity(a, fa, b, fb)?;
+        }
+        // Only a trajectory computed with the requested solver and grid
+        // may be published. Correct any pilot discretization error there.
+        let (mut error, mut table) = trial(b, false)?;
+        for _ in 0..8 {
+            if error.abs() <= limit {
+                return Ok(table);
+            }
+            let next = b - error / slope;
+            if next == b {
+                break;
+            }
+            let (new_error, next_table) = trial(next, false)?;
+            if new_error.abs() <= limit {
+                return Ok(next_table);
+            }
+            slope = sensitivity(b, error, next, new_error)?;
+            b = next;
+            error = new_error;
+            table = next_table;
+        }
+        Err("Odesolve: метод стрельбы не согласовал граничные условия. Проверьте сетку и значения на концах".into())
     }
 }
 
@@ -4858,28 +5117,85 @@ impl OdeBlock {
 
     fn evaluate(self: &Arc<Self>, ctx: &Context<'_>) -> Calc<CachedValue> {
         let scalar = |expr: &Expr| expr.evaluate(ctx)?.scalar();
-        let (time, _) = self
-            .initials
-            .iter()
-            .flatten()
-            .next()
-            .ok_or("Odesolve: нет начальной точки")?;
-        let x0 = scalar(time)?;
+        let end = scalar(&self.end)?;
         let mut initial_values = Vec::with_capacity(self.initials.len());
+        let mut points = Vec::with_capacity(self.initials.len());
         for initial in &self.initials {
-            let Some((x, y)) = initial else {
+            if let Some((x, y)) = initial {
+                points.push(Some(scalar(x)?));
+                initial_values.push(scalar(y)?);
+            } else {
+                points.push(None);
                 initial_values.push(Value::scalar(1.)?);
-                continue;
-            };
-            let at = scalar(x)?;
-            if at.imaginary != 0. || !x0.compatible(at) || x0.number != at.number {
-                return Err(
-                    "Odesolve: начальные условия должны иметь общую действительную точку".into(),
-                );
             }
-            initial_values.push(scalar(y)?);
         }
         let count = initial_values.len();
+        let mut x0 = points
+            .iter()
+            .flatten()
+            .copied()
+            .next()
+            .ok_or("Odesolve: нет начальной точки")?;
+        let mut boundary = None;
+        if count == 2 && self.result_slots.len() == 1 && self.algebraic_slots.is_empty() {
+            let (other, other_value, other_slot) = if let Some((x, y)) = &self.boundary_value {
+                (scalar(x)?, scalar(y)?, 0)
+            } else {
+                (
+                    points[1].ok_or("Odesolve: нет начальной производной")?,
+                    initial_values[1],
+                    1,
+                )
+            };
+            if self.boundary_value.is_some() || other.number != x0.number {
+                if [x0, other, end]
+                    .iter()
+                    .any(|t| t.imaginary != 0. || !t.compatible(end))
+                {
+                    return Err("Odesolve: точки краевой задачи должны быть действительными и одной размерности".into());
+                }
+                if x0.number == other.number {
+                    return Err("Odesolve: повтор начального условия. Для краевой задачи нужны две разные точки".into());
+                }
+                let (known_slot, known, target_slot, target) = if other.number == end.number {
+                    (0, initial_values[0], other_slot, other_value)
+                } else if x0.number == end.number {
+                    x0 = other;
+                    (other_slot, other_value, 0, initial_values[0])
+                } else {
+                    return Err("Odesolve: начальные условия должны иметь общую действительную точку либо одно условие должно совпадать с концом интервала".into());
+                };
+                if known.imaginary != 0. || target.imaginary != 0. {
+                    return Err("Odesolve: требуются действительные граничные значения".into());
+                }
+                let span = end.binary("minus", x0)?;
+                let unknown = 1 - known_slot;
+                initial_values[known_slot] = known;
+                initial_values[unknown] = match (known_slot, target_slot) {
+                    (0, 0) => target.binary("minus", known)?.binary("div", span)?,
+                    (0, 1) => target,
+                    (1, 0) => target.binary("minus", known.binary("mult", span)?)?,
+                    _ => {
+                        return Err("Odesolve: нужны значения функции хотя бы на одном конце".into())
+                    }
+                };
+                boundary = Some(BoundaryShot {
+                    unknown,
+                    target_slot,
+                    target,
+                });
+            }
+        }
+        if boundary.is_none()
+            && points
+                .iter()
+                .flatten()
+                .any(|at| at.imaginary != 0. || !x0.compatible(*at) || x0.number != at.number)
+        {
+            return Err(
+                "Odesolve: начальные условия должны иметь общую действительную точку".into(),
+            );
+        }
         let tolerance = |value: &Expr| -> Calc<f64> {
             let tol = scalar(value)?.real_scalar()?;
             if tol <= 0. {
@@ -4894,22 +5210,57 @@ impl OdeBlock {
             OdeMethod::Radau(tol) => OdeMethod::Radau(RadauOptions {
                 tolerance: tolerance(tol)?,
                 jacobian: None,
+                shooting: boundary.is_some(),
                 mass: self.dae_mass(x0, &mut initial_values, ctx)?,
                 constraints: (!self.algebraic_slots.is_empty()).then(|| self.clone()),
             }),
         };
-        let init = Datum::Matrix(Arc::new(Matrix::from_values(count, 1, initial_values)?));
-        let Datum::Matrix(table) = solve_ode(
-            &self.rhs,
-            x0,
-            &init,
-            scalar(&self.end)?,
-            index(scalar(&self.intervals)?, 0.)?,
-            OdeOutput::MathcadTable(method),
-            ctx,
-        )?
-        else {
-            return Err("Odesolve: не получена таблица решения".into());
+        let steps = index(scalar(&self.intervals)?, 0.)?;
+        if !(1..=20_000).contains(&steps) {
+            return Err("Odesolve: число интервалов должно быть от 1 до 20000".into());
+        }
+        let integrate = |state: Vec<Value>, x0: Value, end: Value, steps: usize, pilot: bool| {
+            let (steps, solver) = if pilot {
+                (128, OdeMethod::Fixed)
+            } else {
+                (steps, method.clone())
+            };
+            let init = Datum::Matrix(Arc::new(Matrix::from_values(count, 1, state)?));
+            let result = match (&solver, boundary.is_some()) {
+                (OdeMethod::Auto(tol), true) => multistep_table(
+                    &self.rhs,
+                    x0,
+                    &init,
+                    end,
+                    steps,
+                    *tol,
+                    Multistep::AutoShot,
+                    ctx,
+                ),
+                _ => solve_ode(
+                    &self.rhs,
+                    x0,
+                    &init,
+                    end,
+                    steps,
+                    OdeOutput::MathcadTable(solver),
+                    ctx,
+                ),
+            };
+            let Datum::Matrix(table) = result? else {
+                return Err("Odesolve: не получена таблица решения".into());
+            };
+            Ok(table)
+        };
+        let table = if let Some(problem) = &boundary {
+            let tol = match &method {
+                OdeMethod::Fixed => None,
+                OdeMethod::Auto(tol) | OdeMethod::Adaptive(tol) => Some(*tol),
+                OdeMethod::Radau(options) => Some(options.tolerance),
+            };
+            problem.solve(&initial_values, x0, end, steps, tol, integrate)?
+        } else {
+            integrate(initial_values, x0, end, steps, false)?
         };
         let outputs: Vec<_> = self
             .result_slots
@@ -4920,7 +5271,13 @@ impl OdeBlock {
                     body: Expr::OdeSample(
                         table.clone(),
                         slot + 1,
-                        self.algebraic_slots.contains(&slot).then(|| self.clone()),
+                        if boundary.is_some() {
+                            OdeInterpolation::Hermite
+                        } else if self.algebraic_slots.contains(&slot) {
+                            OdeInterpolation::Algebraic(self.clone())
+                        } else {
+                            OdeInterpolation::Linear
+                        },
                     ),
                 }))
             })
@@ -4946,14 +5303,16 @@ impl OdeBlock {
     }
 }
 
-// Bracket events in integration order. Algebraic samples need a nonlinear refinement.
+// Bracket in integration order and refine with the same interpolant as f(t).
 fn ode_event(source: &Datum, level: Value, direction: f64, ctx: &Context<'_>) -> Calc<Value> {
-    let (table, column, constraint) = match source {
+    let (table, column, interpolation) = match source {
         Datum::Function(f) => match &f.body {
-            Expr::OdeSample(table, slot, constraint) => (table, *slot, constraint.as_deref()),
+            Expr::OdeSample(table, slot, interpolation) => (table, *slot, interpolation),
             _ => return Err("ode_event: требуется функция из блока Odesolve".into()),
         },
-        Datum::Matrix(table) if table.cols == 2 && table.rows >= 2 => (table, 1, None),
+        Datum::Matrix(table) if table.cols == 2 && table.rows >= 2 => {
+            (table, 1, &OdeInterpolation::Linear)
+        }
         _ => {
             return Err("ode_event: требуется решение Odesolve или таблица из двух столбцов".into())
         }
@@ -5011,14 +5370,14 @@ fn ode_event(source: &Datum, level: Value, direction: f64, ctx: &Context<'_>) ->
         if b == level.number {
             return Ok(right);
         }
-        if let Some(block) = constraint {
+        if !matches!(interpolation, OdeInterpolation::Linear) {
             let (mut lo, mut hi) = (left, right);
             for _ in 0..64 {
                 let mid = lo.with_number(0.5 * lo.number + 0.5 * hi.number)?;
                 if mid.number == lo.number || mid.number == hi.number {
                     return Ok(mid);
                 }
-                let y = interpolate_ode(table, column, mid, Some(block), ctx)?.number;
+                let y = interpolate_ode(table, column, mid, interpolation, ctx)?.number;
                 if y == level.number {
                     return Ok(mid);
                 }
@@ -5044,7 +5403,7 @@ fn interpolate_ode(
     table: &Matrix,
     column: usize,
     at: Value,
-    constraint: Option<&OdeBlock>,
+    interpolation: &OdeInterpolation,
     ctx: &Context<'_>,
 ) -> Calc<Value> {
     let first = table.get(0, 0)?;
@@ -5083,8 +5442,24 @@ fn interpolate_ode(
         let b = table.get(hi, col)?;
         a.binary("plus", b.binary("minus", a)?.multiply_number(weight)?)
     };
-    let Some(block) = constraint else {
-        return linear(column);
+    let block = match interpolation {
+        OdeInterpolation::Linear => return linear(column),
+        OdeInterpolation::Hermite => {
+            // A scalar second-order trajectory stores [t, y, y'].
+            let dt = table.get(hi, 0)?.binary("minus", table.get(lo, 0)?)?;
+            let a = table.get(lo, column)?;
+            let b = table.get(hi, column)?;
+            let left = table.get(lo, column + 1)?.binary("mult", dt)?;
+            let right = table.get(hi, column + 1)?.binary("mult", dt)?;
+            let u = weight;
+            let v = 1. - u;
+            return a
+                .multiply_number(v * v * (1. + 2. * u))?
+                .binary("plus", b.multiply_number(u * u * (1. + 2. * v))?)?
+                .binary("plus", left.multiply_number(u * v * v)?)?
+                .binary("minus", right.multiply_number(u * u * v)?);
+        }
+        OdeInterpolation::Algebraic(block) => block,
     };
     let mut state = (1..table.cols).map(linear).collect::<Calc<Vec<_>>>()?;
     let initial = &table.values[lo * table.cols + 1..(lo + 1) * table.cols];
@@ -6135,6 +6510,7 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
                     jacobian,
                     mass,
                     constraints: None,
+                    shooting: false,
                 })),
                 ctx,
             )
