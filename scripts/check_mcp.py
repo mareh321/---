@@ -103,6 +103,8 @@ def check_native_calculus(tool):
             data = tool("get_region", region_id=str(region))
             actual = float(data["value"])
             assert abs(actual-expected) < tolerance, (name, region, actual, expected)
+            if name == "box":
+                assert actual == 2, actual
     tool("new_sheet", discard_unsaved=True)
     print("Four Mathcad 15 worksheets: calculus, box constraints, BVP and DAE passed.")
 

@@ -3,6 +3,7 @@ use crate::value::{display_number, Calc, NumberDisplay, Value};
 use num_complex::Complex64;
 use std::{cell::Cell, fmt, path::Path, sync::Arc};
 
+mod circle;
 mod prescribed;
 mod prn_format;
 pub(crate) use prescribed::Prescribed;
@@ -1155,6 +1156,7 @@ pub enum Expr {
 pub enum OdeInterpolation {
     Linear,
     Hermite,
+    Circle(Arc<circle::Circle>),
     Algebraic(Arc<OdeBlock>),
 }
 
@@ -1279,6 +1281,7 @@ pub enum ConstraintKind {
 #[derive(Debug, PartialEq)]
 pub struct SolveBlockExpr {
     pub mode: SolveMode,
+    pub conjugate: bool,
     pub constraint_tolerance: Option<Expr>,
     pub vars: Vec<(String, usize)>,
     pub objective: Option<Expr>,
@@ -5276,6 +5279,11 @@ impl OdeBlock {
             }
             Ok(tol)
         };
+        let circle = if let OdeMethod::Radau(tol) = &self.method {
+            circle::Circle::detect(self, &initial_values, tolerance(tol)?, ctx)?.map(Arc::new)
+        } else {
+            None
+        };
         let method = match &self.method {
             OdeMethod::Fixed => OdeMethod::Fixed,
             OdeMethod::Auto(tol) => OdeMethod::Auto(tolerance(tol)?),
@@ -5284,7 +5292,11 @@ impl OdeBlock {
                 tolerance: tolerance(tol)?,
                 jacobian: None,
                 shooting: boundary.is_some(),
-                mass: self.dae_mass(x0, &mut initial_values, ctx)?,
+                mass: if circle.is_some() {
+                    None
+                } else {
+                    self.dae_mass(x0, &mut initial_values, ctx)?
+                },
                 constraints: (!self.algebraic_slots.is_empty()).then(|| self.clone()),
             }),
         };
@@ -5325,7 +5337,9 @@ impl OdeBlock {
             };
             Ok(table)
         };
-        let table = if self.prescribed.is_some() {
+        let table = if let Some(model) = &circle {
+            model.table(x0, end, &initial_values, steps, ctx)?
+        } else if self.prescribed.is_some() {
             self.prescribed_table(x0, end, initial_values, steps, ctx)?
         } else if let Some(problem) = &boundary {
             let tol = match &method {
@@ -5346,7 +5360,9 @@ impl OdeBlock {
                     body: Expr::OdeSample(
                         table.clone(),
                         slot + 1,
-                        if boundary.is_some() {
+                        if let Some(model) = &circle {
+                            OdeInterpolation::Circle(model.clone())
+                        } else if boundary.is_some() {
                             OdeInterpolation::Hermite
                         } else if self.prescribed.is_some() || self.algebraic_slots.contains(&slot)
                         {
@@ -5534,6 +5550,10 @@ fn interpolate_ode(
                 .binary("plus", b.multiply_number(u * u * (1. + 2. * v))?)?
                 .binary("plus", left.multiply_number(u * v * v)?)?
                 .binary("minus", right.multiply_number(u * u * v)?);
+        }
+        OdeInterpolation::Circle(model) => {
+            let from = &table.values[lo * table.cols + 1..(lo + 1) * table.cols];
+            return Ok(model.advance(from, at.number - x0, ctx)?[column - 1]);
         }
         OdeInterpolation::Algebraic(block) => block,
     };
@@ -5795,10 +5815,21 @@ enum GradientStencil {
 
 /// Damped BFGS optimizer with backtracking Armijo line search and optional box constraints.
 fn solve_bfgs(
+    eval_obj: impl FnMut(&[f64]) -> Calc<f64>,
+    x0: &[f64],
+    bounds: Option<(&[f64], &[f64])>,
+    stencil: GradientStencil,
+    ctx: &Context<'_>,
+) -> Calc<Vec<f64>> {
+    solve_projected(eval_obj, x0, bounds, stencil, false, ctx)
+}
+
+fn solve_projected(
     mut eval_obj: impl FnMut(&[f64]) -> Calc<f64>,
     x0: &[f64],
     bounds: Option<(&[f64], &[f64])>,
     stencil: GradientStencil,
+    conjugate: bool,
     ctx: &Context<'_>,
 ) -> Calc<Vec<f64>> {
     let n = x0.len();
@@ -5881,7 +5912,8 @@ fn solve_bfgs(
     let mut active = Vec::new();
     let mut gradient_scale = 1.;
 
-    for _ in 0..160 {
+    let mut previous: Option<(Vec<f64>, Vec<f64>)> = None;
+    for iteration in 0..160 {
         ctx.spend(n * 4 + 4)?;
         // A steep outward slope at an active bound must not mask descent
         // along a free axis, either in H*g or in the line search.
@@ -5907,6 +5939,7 @@ fn solve_bfgs(
         // the inverse Hessian built in its units.
         if active != blocked {
             gradient_scale = norm;
+            previous = None;
             active.clone_from(&blocked);
             for (i, row) in h_inv.iter_mut().enumerate() {
                 row.fill(0.);
@@ -5921,10 +5954,33 @@ fn solve_bfgs(
         }
 
         let mut d = vec![0.; n];
-        for i in 0..n {
-            if !blocked[i] {
-                for j in 0..n {
-                    d[i] -= h_inv[i][j] * projected[j];
+        if conjugate {
+            // Polak–Ribière+ with periodic restart and reset on active face changes.
+            for i in 0..n {
+                d[i] = -projected[i];
+            }
+            if iteration % n != 0 {
+                if let Some((old, dir)) = &previous {
+                    let beta = (projected
+                        .iter()
+                        .zip(old)
+                        .map(|(g, p)| g * (g - p))
+                        .sum::<f64>()
+                        / old.iter().map(|p| p * p).sum::<f64>())
+                    .max(0.);
+                    if beta.is_finite() {
+                        for i in 0..n {
+                            d[i] += beta * dir[i];
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if !blocked[i] {
+                    for j in 0..n {
+                        d[i] -= h_inv[i][j] * projected[j];
+                    }
                 }
             }
         }
@@ -5953,6 +6009,24 @@ fn solve_bfgs(
                 if slope < 0. && slope.is_finite() {
                     if let Ok(val) = eval_obj(&x_next) {
                         if val.is_finite() && val <= fx + 1e-4 * slope {
+                            // Refine a conjugate step along the feasible segment.
+                            // The slope at zero and the trial value define a parabola.
+                            if conjugate {
+                                let fraction = -0.5 * slope / (val - fx - slope);
+                                if (0.0..1.0).contains(&fraction) {
+                                    let mut refined: Vec<_> = (0..n)
+                                        .map(|i| x[i] + fraction * (x_next[i] - x[i]))
+                                        .collect();
+                                    clamp_box(&mut refined, bounds);
+                                    if let Ok(best) = eval_obj(&refined) {
+                                        if best.is_finite() && best < val {
+                                            x_next = refined;
+                                            accepted = Some(best);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             accepted = Some(val);
                             break;
                         }
@@ -5981,6 +6055,11 @@ fn solve_bfgs(
             return Ok(x);
         }
         let g_next = grad(&x, fx, &mut eval_obj)?;
+        if conjugate {
+            previous = Some((projected, d));
+            g = g_next;
+            continue;
+        }
         let y: Vec<f64> = (0..n)
             .map(|i| {
                 if blocked[i] {
@@ -6110,6 +6189,17 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
         .real_scalar()
     };
 
+    let tolerance = sb
+        .constraint_tolerance
+        .as_ref()
+        .map(|expr| -> Calc<f64> {
+            let value = expr.evaluate(ctx)?.scalar()?.real_scalar()?;
+            if value < 0. {
+                return Err("CTOL должен быть неотрицательным".into());
+            }
+            Ok(value)
+        })
+        .transpose()?;
     match sb.mode {
         SolveMode::Find | SolveMode::Minerr => {
             if sb.constraints.is_empty() {
@@ -6117,17 +6207,6 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
                     "блок Given … Find требует хотя бы одно уравнение или ограничение".into(),
                 );
             }
-            let tolerance = sb
-                .constraint_tolerance
-                .as_ref()
-                .map(|expr| -> Calc<f64> {
-                    let value = expr.evaluate(ctx)?.scalar()?.real_scalar()?;
-                    if value < 0. {
-                        return Err("CTOL должен быть неотрицательным".into());
-                    }
-                    Ok(value)
-                })
-                .transpose()?;
             let mut residuals = |x: &[f64]| -> Calc<Vec<f64>> {
                 sb.constraints
                     .iter()
@@ -6168,12 +6247,58 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
             } else {
                 1.0
             };
-            if sb.constraints.is_empty() {
-                let sol = solve_bfgs(
+            // Recognise only a single variable against a constant. Coupled
+            // equations must still be evaluated at every trial point.
+            let mut lower = vec![f64::NEG_INFINITY; x0.len()];
+            let mut upper = vec![f64::INFINITY; x0.len()];
+            let mut simple = true;
+            for (kind, expr) in &sb.constraints {
+                let Expr::Builtin(op, args) = expr else {
+                    unreachable!()
+                };
+                debug_assert_eq!(op, "minus");
+                let (name, limit, reverse) = match args.as_slice() {
+                    [Expr::Local(name), limit] => (name, limit, false),
+                    [limit, Expr::Local(name)] => (name, limit, true),
+                    _ => {
+                        simple = false;
+                        break;
+                    }
+                };
+                if !matches!(limit, Expr::Ref(_) | Expr::Literal(_))
+                    && !matches!(limit,Expr::Builtin(op, v) if op=="neg" && matches!(v.as_slice(), [Expr::Ref(_) | Expr::Literal(_)]))
+                {
+                    simple = false;
+                    break;
+                }
+                let Some(i) = sb.vars.iter().position(|(key, _)| key == name) else {
+                    simple = false;
+                    break;
+                };
+                let bound = eval_with_vars(limit, &x0)?;
+                match (kind, reverse) {
+                    (ConstraintKind::Ge, false) | (ConstraintKind::Le, true) => {
+                        lower[i] = lower[i].max(bound)
+                    }
+                    (ConstraintKind::Le, false) | (ConstraintKind::Ge, true) => {
+                        upper[i] = upper[i].min(bound)
+                    }
+                    (ConstraintKind::Eq, _) => {
+                        lower[i] = lower[i].max(bound);
+                        upper[i] = upper[i].min(bound);
+                    }
+                }
+                if lower[i] > upper[i] {
+                    return Err("Оптимизация не нашла точку, удовлетворяющую ограничениям".into());
+                }
+            }
+            if simple {
+                let sol = solve_projected(
                     |x| Ok(sign * eval_with_vars(obj, x)?),
                     &x0,
-                    None,
+                    Some((&lower, &upper)),
                     GradientStencil::Smooth,
+                    sb.conjugate,
                     ctx,
                 )?;
                 return f64_vec_to_datum(&sol, scalar_out).map(CachedValue::from);
@@ -6186,10 +6311,10 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
                     ConstraintKind::Ge => (-value).max(0.0),
                 })
             };
-            const FEASIBILITY_TOLERANCE: f64 = 1e-6;
+            let feasibility = tolerance.unwrap_or(1e-6).min(1e-6);
             let mut x = x0;
             for mu in [10.0, 1e3, 1e5, 1e7] {
-                x = solve_bfgs(
+                x = solve_projected(
                     |pt| {
                         let mut val = sign * eval_with_vars(obj, pt)?;
                         let mut pen = 0.0;
@@ -6204,13 +6329,14 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
                     // The squared inequality penalty changes curvature abruptly
                     // at the boundary. Keep the stencil below the feasibility scale.
                     GradientStencil::Penalty,
+                    sb.conjugate,
                     ctx,
                 )?;
                 let mut max_violation = 0.0_f64;
                 for (kind, expr) in &sb.constraints {
                     max_violation = max_violation.max(violation(kind, expr, &x)?);
                 }
-                if max_violation <= FEASIBILITY_TOLERANCE {
+                if max_violation <= feasibility {
                     return f64_vec_to_datum(&x, scalar_out).map(CachedValue::from);
                 }
             }

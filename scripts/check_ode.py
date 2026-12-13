@@ -246,12 +246,90 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
         source = base / "Calculus_DEs/pendulum.xmcd"
         original = hashlib.sha256(source.read_bytes()).digest()
         tool("open_sheet", path=str(source))
-        region = tool("get_region", region_id="1499")
-        assert "системы индекса 1" in str(region), region
+        first, second = table("1499"), table("1531")
+        assert len(first) == len(second) == 1001
+        for i, (row, other) in enumerate(zip(first, second)):
+            t, x, y, force = row
+            assert len(other) == 4 and max(abs(a-b) for a,b in zip(row,other)) < 1e-8
+            assert abs(t-i/10) < 1e-10
+            assert abs(x*x+y*y-1) < 1e-10
+            # Energy conservation gives v² = 1 - 2g(y+1), F = v² - gy.
+            assert abs(force-(1-9.81*(3*y+2))) < 1e-6, (i,row)
+        tool("set_precision", precision=15)
+        for region, ref in [("1583",.3151656584704),("1593",-.315042873283476),
+                            ("1595",.32063120333174128)]:
+            actual = float(tool("get_region",region_id=region)["value"])
+            print("Mathcad 15 pendulum",region,actual,"delta",actual-ref)
+            assert abs(actual-ref) < 2e-6
+        # The differentiated equation in 1531 drifts in Mathcad at default TOL.
+        # Compare short runs directly and check the long run independently.
+        tight = {
+            .1: (.0982152252412712,-.99516522341154,10.6677116470401),
+            .55: (.31217662666514,-.950033172677796,9.33947537878099),
+            1: (.00951541738706531,-.999954773664385,10.8086673612605),
+            10: (-.0936298715745036,-.995607046010012,10.6807159361053),
+            100: (-.0574881190211778,-.998345268007463,10.7613384083745),
+        }
+        # Fixed-grid RK4, independent of both native interpolation and List's
+        # adaptive step doubling. Check the grid refinement at every probe.
+        def reference_circle(steps):
+            q, w, h = 0., 1., 1/steps
+            values = {}
+            wanted = {round(t*steps):t for t in tight}
+            def acceleration(angle):
+                return -9.81*math.sin(angle)
+            for i in range(1,100*steps+1):
+                a = acceleration(q)
+                b = acceleration(q+h*w/2)
+                c = acceleration(q+h*(w+h*a/2)/2)
+                d = acceleration(q+h*(w+h*b/2))
+                q += h*(w+h*(a+b+c)/6)
+                w += h*(a+2*b+2*c+d)/6
+                if i in wanted:
+                    values[wanted[i]] = (math.sin(q),-math.cos(q),w*w+9.81*math.cos(q))
+            return values
+        coarse, fine = reference_circle(1000), reference_circle(2000)
+        for t, reference in [
+            (.1, (.0982143123240926,-.995163067323311,10.6677791469815)),
+            (.55,(.31218067581939,-.950029274356822,9.3394130142901)),
+            (1, (.00951569971731871,-.999951585875835,10.8086683731542)),
+            (10,(-.0936270761411666,-.995615339189686,10.6806071323356)),
+            (100,(-.0323884819369704,-1.0010938814208,10.7744075164531)),
+        ]:
+            actual = tuple(function_value(f,t) for f in ("x","y","F"))
+            delta = max(abs(a-b) for a,b in zip(actual,reference))
+            print("Pendulum 1531",t,actual,"max delta",delta)
+            assert delta < (.026 if t==100 else .001)
+            # t=.55 lies between output nodes. Mathcad interpolates F there
+            # with a larger error even when convergence-tolerance is 1e-8.
+            for j, value in enumerate(actual):
+                assert abs(value-tight[t][j]) < (.0004 if t==.55 and j==2 else 2e-5)
+                assert abs(coarse[t][j]-fine[t][j]) < 1e-8
+                assert abs(value-fine[t][j]) < 1e-6, (t,j,value,fine[t][j])
         assert hashlib.sha256(source.read_bytes()).digest() == original
-        print("Unmodified Mathcad 15 pendulum: region 1499 correctly reports the index-one limitation.")
+        fixture = Path(__file__).resolve().parents[1] / "fixtures/dae-pendulum-unsupported.xmcd"
+        tool("open_sheet", path=str(fixture), discard_unsaved=True)
+        tool("export_xmcd", path="circle-copy.xmcd")
+        tool("open_sheet", path="circle-copy.xmcd")
+        from decimal import Decimal, localcontext
+        from pendulum_reference import solution as pendulum
+        rows = table("10")
+        assert len(rows) == 11
+        tool("set_precision", precision=15)
+        with localcontext() as context:
+            context.prec = 60
+            for i,(t,x,y,z) in enumerate(rows):
+                assert abs(t-i/10)<1e-12
+                ref = pendulum(Decimal(i)/10,192)
+                assert max(abs(a-float(b)) for a,b in zip((x,y,z),ref)) < 1e-8
+            ref = pendulum(Decimal("0.55"),192)
+            for name,v in zip(("f","g","h"),ref):
+                assert abs(function_value(name,.55)-float(v)) < 1e-8
+            event = tool("eval_expr", expression=f"ode_event(g, {float(ref[1])}) =", use_current_sheet=True)
+            assert abs(float(event["value"])-.55) < 1e-8, event
+        print("Both Mathcad pendulum blocks, Taylor reference, interpolation and event passed.")
         fixture = Path(__file__).resolve().parents[1] / "fixtures/ode-event.xmcd"
-        tool("open_sheet", path=str(fixture))
+        tool("open_sheet", path=str(fixture), discard_unsaved=True)
         tool("export_xmcd", path="events-copy.xmcd")
         tool("open_sheet", path="events-copy.xmcd")
         for region, expected in [(5, 0.375), (6, 0.375), (8, 1.), (10, 1.75)]:

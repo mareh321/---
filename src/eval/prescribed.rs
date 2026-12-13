@@ -13,7 +13,7 @@ pub(crate) struct Prescribed {
     coefficient: Option<f64>,
 }
 
-fn state_slot(expr: &Expr) -> Option<usize> {
+pub(super) fn state_slot(expr: &Expr) -> Option<usize> {
     let Expr::Index(array, indices, origin) = expr else {
         return None;
     };

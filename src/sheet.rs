@@ -772,7 +772,11 @@ fn compile_solve_block<'a, 'input>(
     deps: &mut Vec<usize>,
     defaults: &WorksheetDefaults,
 ) -> Calc<Expr> {
-    if matches!(operator.attribute("auto-method"), Some("false" | "0")) {
+    let conjugate = matches!(operator.attribute("auto-method"), Some("false" | "0"));
+    if conjugate
+        && !(matches!(mode, SolveMode::Minimize | SolveMode::Maximize)
+            && operator.attribute("method") == Some("conjugate"))
+    {
         let method = operator.attribute("method").unwrap_or("?");
         return Err(format!(
             "не поддерживается явно выбранный метод решателя Mathcad: {method}"
@@ -849,9 +853,12 @@ fn compile_solve_block<'a, 'input>(
         let r = compiler.expression_with_locals(rhs, &var_names)?;
         constraints.push((ckind, Expr::Builtin("minus".into(), vec![l, r])));
     }
-    let constraint_tolerance = (mode == SolveMode::Find).then(|| compiler.constraint_tolerance());
+    let constraint_tolerance = (mode == SolveMode::Find
+        || (matches!(mode, SolveMode::Minimize | SolveMode::Maximize) && !constraints.is_empty()))
+    .then(|| compiler.constraint_tolerance());
     Ok(Expr::SolveBlock(Box::new(SolveBlockExpr {
         mode,
+        conjugate,
         constraint_tolerance,
         vars,
         objective,
@@ -5603,10 +5610,34 @@ mod tests {
         }
 
         #[test]
-        fn coupled_pendulum_needs_an_independent_reduction() {
+        fn coupled_pendulum_matches_independent_reference() {
             let sheet = calculate(include_str!("../fixtures/dae-pendulum-unsupported.xmcd"));
-            assert!(sheet.display(9).unwrap_err().contains("высокий индекс"));
-            assert!(sheet.display(10).is_err());
+            check(&sheet, 10, &[0.992205775639182]);
+            let table = sheet.export_csv(9, ',', None).unwrap();
+            assert_eq!(table.lines().count(), 11);
+            let last: Vec<f64> = table
+                .lines()
+                .last()
+                .unwrap()
+                .split(',')
+                .map(|s| s.parse().unwrap())
+                .collect();
+            for (v, w) in
+                last.iter()
+                    .zip([1., 0.879548132411889, -0.475809922942721, 1.427429768828162])
+            {
+                assert!((v - w).abs() < 1e-8, "{last:?}");
+            }
+            let xml = include_str!("../fixtures/dae-pendulum-unsupported.xmcd");
+            for (var, old, reason) in [("x", 1, "точка"), ("x'", 0, "скорость"), ("z", 0, "сила")]
+            {
+                let marker = format!("<m:id>{var}</m:id><m:real>0</m:real></m:apply><m:real>");
+                let bad =
+                    calculate(&xml.replace(&format!("{marker}{old}<"), &format!("{marker}2<")));
+                let error = bad.display(9).unwrap_err();
+                assert!(error.contains(reason), "{error}");
+                check(&bad, 11, &[42.]);
+            }
             check(&sheet, 11, &[42.]);
         }
 
@@ -6804,6 +6835,14 @@ mod tests {
         opt_sheet.full();
         let ox: f64 = opt_sheet.display(6).unwrap().parse().unwrap();
         assert!((ox - 2.0).abs() < 1e-3);
+        let forced = opt_xml.replace(
+            "<m:id>Minimize</m:id>",
+            r#"<m:Minimize auto-method="false" method="conjugate"/>"#,
+        );
+        let mut sheet = Sheet::import(&forced).unwrap();
+        sheet.full();
+        sheet.display(5).unwrap();
+        assert!((sheet.display(6).unwrap().parse::<f64>().unwrap() - 2.).abs() < 1e-3);
     }
 
     #[test]
@@ -6823,6 +6862,21 @@ mod tests {
         }
         assert!(sheet.display(3).unwrap_err().contains("итераций"));
         assert_eq!(sheet.display(4).unwrap(), "3");
+    }
+
+    #[test]
+    fn given_conjugate_bounds() {
+        let xml = include_str!("../fixtures/mathcad15-ode-reference/box.xmcd");
+        for doc in [
+            xml.to_string(),
+            xml.replace(r#"auto-method="true""#, r#"auto-method="false""#),
+        ] {
+            let mut sheet = Sheet::import(&doc).unwrap();
+            sheet.full();
+            for i in [6, 11] {
+                assert_eq!(sheet.display(i).unwrap(), "2");
+            }
+        }
     }
 
     #[test]
