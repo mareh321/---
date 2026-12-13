@@ -5169,6 +5169,131 @@ mod tests {
             .contains("нет начального условия для x"));
     }
 
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn native_dae_branches_dense_coupled_grid_preserves_formula_budget() {
+        let doc = include_str!("../fixtures/dae-coupled-branches.xmcd").replace(
+            "<m:real>1</m:real></m:sequence>",
+            "<m:real>1000</m:real></m:sequence>",
+        );
+        let mut sheet = Sheet::import(&doc).unwrap();
+        sheet.full();
+        // Read the full numeric matrix, bypassing the 64-row preview limit.
+        let (rows, cols, table) = sheet
+            .datum_for_export(7)
+            .unwrap()
+            .as_surface_matrix()
+            .unwrap();
+        assert_eq!((rows, cols), (1001, 4));
+        for row in table.chunks_exact(4) {
+            let time = row[0];
+            let z = 6. * time * time - 1.;
+            assert!((row[1] - time).abs() < 1e-8);
+            assert!((row[2] - z).abs() < 1e-7);
+            assert!((row[3] - 3. * z - time).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn native_dae_branches_project_coupled_algebraic_coordinates_together() {
+        let doc = include_str!("../fixtures/dae-coupled-branches.xmcd");
+        let mut sheet = Sheet::import(doc).unwrap();
+        sheet.full();
+        for branch in [-1., 1., -1.] {
+            sheet.set(0, Some(branch), None).unwrap();
+            sheet.incremental();
+            let z = 1.5 + branch;
+            for (index, expected) in [
+                (8, z),
+                (9, 3. * z + 0.5),
+                (10, 3. * branch),
+                (11, 19. + 3. * branch),
+                (12, ((2. - branch) / 6.).sqrt()),
+            ] {
+                let actual = sheet
+                    .datum_for_export(index)
+                    .unwrap()
+                    .scalar()
+                    .unwrap()
+                    .number;
+                assert!(
+                    (actual - expected).abs() < 1e-7,
+                    "{branch}: {index} {actual} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_dae_branches_reject_singular_initial_jacobian() {
+        let doc = include_str!("../fixtures/dae-branches.xmcd")
+            .replace(">-1</m:real>", ">0</m:real>")
+            .replace(
+                "<m:real>2</m:real></m:apply><m:real>1</m:real></m:apply>",
+                "<m:real>2</m:real></m:apply><m:real>0</m:real></m:apply>",
+            );
+        let mut sheet = Sheet::import(&doc).unwrap();
+        sheet.full();
+        assert!(sheet.display(6).unwrap_err().contains("индекса 1"));
+        assert_eq!(sheet.display(10).unwrap(), "42");
+    }
+
+    #[test]
+    fn native_dae_branches_keep_initial_root_during_projection_and_event_search() {
+        let doc = include_str!("../fixtures/dae-branches.xmcd");
+        let mut sheet = Sheet::import(doc).unwrap();
+        sheet.full();
+        let value = |sheet: &Sheet, i| sheet.datum_for_export(i).unwrap().scalar().unwrap().number;
+        for branch in [-1., 1., -1.] {
+            sheet.set(0, Some(branch), None).unwrap();
+            sheet.incremental();
+            assert!(
+                (value(&sheet, 7) - (1.5 + branch)).abs() < 1e-9,
+                "branch={branch}: {:?}",
+                sheet.display(7)
+            );
+            assert!((value(&sheet, 8) - (6. + branch)).abs() < 1e-7);
+            assert!((value(&sheet, 9) - ((2. - branch) / 6.).sqrt()).abs() < 1e-9);
+        }
+        sheet.set(0, Some(0.), None).unwrap();
+        sheet.incremental();
+        assert!(sheet.display(6).is_err());
+        assert!(sheet.display(7).is_err());
+        assert!(sheet.display(9).is_err());
+        assert_eq!(sheet.display(10).unwrap(), "42");
+        sheet.set(0, Some(-1.), None).unwrap();
+        sheet.incremental();
+        assert!((value(&sheet, 7) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn native_dae_branches_handle_coarse_grid_and_flat_newton_seed() {
+        for k in [4., 6., 8., 20., 40.] {
+            let xml = include_str!("../fixtures/dae-branches.xmcd")
+                .replace(">6</m:real>", &format!(">{k}</m:real>"));
+            let mut sheet = Sheet::import(&xml).unwrap();
+            sheet.full();
+            for (index, expected) in [(7, k / 4. - 1.), (9, (3_f64 / k).sqrt())] {
+                assert!(
+                    sheet.display(index).is_ok(),
+                    "k={k}: {:?}",
+                    sheet.display(index)
+                );
+                let actual = sheet
+                    .datum_for_export(index)
+                    .unwrap()
+                    .scalar()
+                    .unwrap()
+                    .number;
+                assert!(
+                    (actual - expected).abs() < 1e-8,
+                    "k={k}, region {}: {actual} vs {expected}",
+                    index + 1
+                );
+            }
+        }
+    }
+
     #[test]
     fn native_ode_nonlinear_initial_root_and_inconsistent_constraints() {
         let xml = include_str!("../fixtures/dae-initial.xmcd");

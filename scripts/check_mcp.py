@@ -164,6 +164,43 @@ def check_numerics(tool, directory):
     assert abs(float(estimate["value"].splitlines()[0]) - 2 * (0.61 ** 0.5 + 0.39 ** 0.5)) < 1e-8
 
 
+def check_dae_branches(tool, directory):
+    """NUM-06: explicit roots survive edits, failed solves and file round trips."""
+    from math import sqrt
+
+    for filename, coupled in (("dae-branches.xmcd", False),
+                              ("dae-coupled-branches.xmcd", True)):
+        source = Path(__file__).resolve().parents[1] / "fixtures" / filename
+        shutil.copyfile(source, directory / filename)
+        tool("open_sheet", path=filename, discard_unsaved=True)
+
+        def verify(branch):
+            z = 1.5 + branch
+            crossing = sqrt((2 - branch) / 6)
+            values = ({9: z, 10: 3 * z + 0.5, 11: 3 * branch,
+                       12: 19 + 3 * branch, 13: crossing} if coupled else
+                      {8: z, 9: 6 + branch, 10: crossing, 11: 42})
+            for index, expected in values.items():
+                actual = float(tool("get_region", region_id=str(index))["value"])
+                assert abs(actual - expected) < 1e-7, (filename, branch, index, actual)
+            for t in (0.125, 0.375, 0.625, 0.875):
+                result = tool("eval_expr", expression=f"g({t}) =", use_current_sheet=True)
+                assert abs(float(result["value"]) - (6 * t * t + branch)) < 1e-8
+
+        verify(-1)
+        tool("set_input", region_id="1", value=1)
+        verify(1)
+        copy = "copy-" + filename
+        tool("export_xmcd", path=copy)
+        tool("open_sheet", path=copy, discard_unsaved=True)
+        verify(1)
+        tool("set_input", region_id="1", value=0)
+        failed = tool("get_region", region_id="9" if coupled else "8")
+        assert failed.get("error") and not failed.get("value"), failed
+        tool("set_input", region_id="1", value=-1)
+        verify(-1)
+
+
 def check_ode_refinement_and_stop(tool, directory):
     """NUM-06: resolve the initial layer and stop before a later singularity."""
     import math
@@ -466,6 +503,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
                     check_numerical_parameters(tool)
                     check_ode_auto(tool, directory)
                     check_ode_refinement_and_stop(tool, directory)
+                    check_dae_branches(tool, directory)
                 process.stdin.close()
                 assert process.wait(timeout=10) == 0
                 assert not process.stderr.read()

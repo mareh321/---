@@ -3547,6 +3547,7 @@ struct RadauOptions {
     tolerance: f64,
     jacobian: Option<Arc<Function>>,
     mass: Option<RadauMass>,
+    constraints: Option<Arc<OdeBlock>>,
 }
 
 impl RadauMass {
@@ -3818,6 +3819,13 @@ fn radau_step(
             } else {
                 norm(&defect)
             };
+            if error <= tolerance {
+                if let Some(block) = &options.constraints {
+                    if !block.consistent_stages(x, base, times, &stages, &scale, ctx)? {
+                        return Ok(None);
+                    }
+                }
+            }
             return Ok(Some((ode_scaled_column(base, &scale, &stages[2])?, error)));
         }
         if jacobian.is_none() {
@@ -4552,55 +4560,117 @@ impl OdeBlock {
             .map(|&row| (0..n).map(|col| if row == col { 1. } else { 0. }).collect())
             .collect();
         let mass = RadauMass { rows, null_rows };
-        self.constrain(x, state, true, ctx)?;
+        self.constrain(x, state, None, ctx)?;
         Ok(Some(mass))
     }
 
-    // Only missing coordinates may move at t0. Inside an integration step all
-    // algebraic coordinates must be solved together, even those fixed at t0.
+    fn constraint_values(&self, x: Value, state: &[Value], ctx: &Context<'_>) -> Calc<Vec<f64>> {
+        let input = Datum::Matrix(Arc::new(Matrix::from_values(
+            state.len(),
+            1,
+            state.to_vec(),
+        )?));
+        // The compiled RHS is a column of differential and algebraic
+        // expressions. Only the latter are needed for branch checks.
+        let Expr::Matrix(_, 1, rows) = &self.rhs.body else {
+            return Err("Odesolve: неверная форма системы ограничений".into());
+        };
+        if ctx.call_depth >= 32 {
+            return Err("Odesolve: слишком много вложенных вызовов".into());
+        }
+        let scope = Context {
+            params: &[x.into(), input],
+            locals: &[],
+            call_depth: ctx.call_depth + 1,
+            ..*ctx
+        };
+        self.algebraic_slots
+            .iter()
+            .map(|&slot| rows[slot].evaluate(&scope)?.scalar()?.real_scalar())
+            .collect()
+    }
+
+    fn constraint_jacobian(
+        &self,
+        x: Value,
+        state: &[Value],
+        ctx: &Context<'_>,
+    ) -> Calc<Vec<Vec<f64>>> {
+        let m = self.algebraic_slots.len();
+        let mut jacobian = vec![vec![0.; m]; m];
+        let mut perturbed = state.to_vec();
+        for (col, &slot) in self.algebraic_slots.iter().enumerate() {
+            let value = state[slot].number;
+            let step = f64::EPSILON.sqrt() * value.abs().max(1.);
+            perturbed[slot] = state[slot].with_number(value + step)?;
+            // A one-sided difference invents a nonzero slope at a double
+            // root, e.g. z² = x² at the origin.
+            let plus = self.constraint_values(x, &perturbed, ctx)?;
+            perturbed[slot] = state[slot].with_number(value - step)?;
+            let minus = self.constraint_values(x, &perturbed, ctx)?;
+            perturbed[slot] = state[slot];
+            for row in 0..m {
+                jacobian[row][col] = (plus[row] - minus[row]) / (2. * step);
+            }
+        }
+        Ok(jacobian)
+    }
+
+    // Reject a Newton iterate if its algebraic Jacobian changes too much
+    // relative to the last accepted point. A sign test on z itself would
+    // reject perfectly regular branches that pass through zero.
+    fn local_jacobian(
+        reference: &[Vec<f64>],
+        current: &[Vec<f64>],
+        ctx: &Context<'_>,
+    ) -> Calc<bool> {
+        let m = reference.len();
+        let mut row_norms = vec![0.; m];
+        ctx.spend(m.pow(4) / 128)?;
+        for j in 0..m {
+            let change = (0..m).map(|i| current[i][j] - reference[i][j]).collect();
+            let relative = solve_linear_f64(reference.to_vec(), change)
+                .ok_or("Odesolve: вырожденная матрица ограничений на выбранной ветви")?;
+            for (norm, entry) in row_norms.iter_mut().zip(relative) {
+                *norm += entry.abs();
+                if *norm >= 0.9 {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    // With no reference we are solving the initial conditions. Explicit
+    // coordinates stay fixed there. Later all algebraic coordinates may move.
     fn constrain(
         &self,
         x: Value,
         state: &mut [Value],
-        initial: bool,
+        reference: Option<&[Vec<f64>]>,
         ctx: &Context<'_>,
-    ) -> Calc<()> {
-        let n = state.len();
-        let eval = |state: Datum| -> Calc<Vec<f64>> {
-            let result = call_binary(&self.rhs, x.into(), state, ctx)?;
-            self.algebraic_slots
-                .iter()
-                .map(|&slot| ode_components(&result)?[slot].real_scalar())
-                .collect()
-        };
-        let residual = |values: &[Value]| {
-            eval(Datum::Matrix(Arc::new(Matrix::from_values(
-                n,
-                1,
-                values.to_vec(),
-            )?)))
-        };
+    ) -> Calc<Option<Vec<Vec<f64>>>> {
+        let initial = reference.is_none();
+        let residual = |values: &[Value]| self.constraint_values(x, values, ctx);
         let norm = |r: &[f64]| r.iter().map(|v| v.abs()).fold(0., f64::max);
         let missing = !initial || self.initials.iter().any(Option::is_none);
-        let m = self.algebraic_slots.len();
         let mut r = residual(state)?;
-        // Keep the full index-one rank check even for consistent initial data.
+        if !missing && norm(&r) > 1e-10 {
+            return Err(
+                "Odesolve: начальные данные не удовлетворяют алгебраическим ограничениям".into(),
+            );
+        }
         for _ in 0..32 {
-            let mut jacobian = vec![vec![0.; m]; m];
-            for (col, &slot) in self.algebraic_slots.iter().enumerate() {
-                let mut perturbed = state.to_vec();
-                let value = state[slot].number;
-                let step = f64::EPSILON.sqrt() * value.abs().max(1.);
-                perturbed[slot] = state[slot].with_number(value + step)?;
-                let changed = residual(&perturbed)?;
-                for row in 0..m {
-                    jacobian[row][col] = (changed[row] - r[row]) / step;
+            let jacobian = self.constraint_jacobian(x, state, ctx)?;
+            if let Some(previous) = reference {
+                if !Self::local_jacobian(previous, &jacobian, ctx)? {
+                    return Ok(None);
                 }
             }
-            let delta = solve_linear_f64(jacobian, r.iter().map(|v| -v).collect())
+            let delta = solve_linear_f64(jacobian.clone(), r.iter().map(|v| -v).collect())
                 .ok_or("Odesolve: ограничения не определяют алгебраические переменные в расчётной точке. Поддерживаются системы индекса 1")?;
             if !missing || norm(&r) <= 1e-11 {
-                return Ok(());
+                return Ok(Some(jacobian));
             }
             // Damped Newton step on omitted coordinates only. Explicit values
             // are fixed, including in trial evaluations.
@@ -4627,9 +4697,163 @@ impl OdeBlock {
             }
         }
         if !initial {
-            return Err("Odesolve: не удалось согласовать ограничения между узлами".into());
+            return Ok(None);
         }
         Err("Odesolve: не удалось согласовать начальные данные. Задайте начальные значения алгебраических переменных явно".into())
+    }
+
+    // Two distinct roots of a cubic can have the same derivative. Check
+    // the chord as well as the endpoint to detect a skipped middle root.
+    fn local_chord(
+        &self,
+        x: Value,
+        state: &[Value],
+        next_time: Value,
+        next: &[Value],
+        reference: &[Vec<f64>],
+        ctx: &Context<'_>,
+    ) -> Calc<bool> {
+        let mid = x.with_number(0.5 * x.number + 0.5 * next_time.number)?;
+        let center = state
+            .iter()
+            .zip(next)
+            .map(|(&a, b)| a.with_number(0.5 * a.number + 0.5 * b.number))
+            .collect::<Calc<Vec<_>>>()?;
+        let jac = self.constraint_jacobian(mid, &center, ctx)?;
+        Self::local_jacobian(reference, &jac, ctx)
+    }
+
+    fn consistent_stages(
+        &self,
+        x: Value,
+        base: &[Value],
+        times: [Value; 3],
+        stages: &[Vec<f64>; 3],
+        scale: &[f64],
+        ctx: &Context<'_>,
+    ) -> Calc<bool> {
+        let mut state = base.to_vec();
+        let mut time = x;
+        for (next_time, delta) in times.into_iter().zip(stages) {
+            let next = ode_scaled_column(base, scale, delta)?;
+            let next = ode_components(&next)?;
+            // A short chord close to the constraint needs only a residual
+            // probe. Use one third: the midpoint can itself be a cubic root.
+            let small = state
+                .iter()
+                .zip(next)
+                .zip(scale)
+                .all(|((a, b), s)| (a.number - b.number).abs() <= 0.05 * s);
+            let near = if small {
+                let t = time.with_number(time.number + (next_time.number - time.number) / 3.)?;
+                let probe = state
+                    .iter()
+                    .zip(next)
+                    .map(|(&a, b)| a.with_number(a.number + (b.number - a.number) / 3.))
+                    .collect::<Calc<Vec<_>>>()?;
+                self.constraint_values(t, &probe, ctx)?
+                    .iter()
+                    .all(|v| v.abs() <= 1e-5)
+            } else {
+                false
+            };
+            if !near {
+                let jac = self.constraint_jacobian(time, &state, ctx)?;
+                if !self.local_chord(time, &state, next_time, next, &jac, ctx)? {
+                    return Ok(false);
+                }
+                let next_jac = self.constraint_jacobian(next_time, next, ctx)?;
+                if !Self::local_jacobian(&jac, &next_jac, ctx)? {
+                    return Ok(false);
+                }
+            }
+            time = next_time;
+            state.copy_from_slice(next);
+        }
+        Ok(true)
+    }
+
+    // Continue a regular algebraic root along the same linear differential
+    // interpolation that is visible to the other solution functions.
+    fn project_branch(
+        &self,
+        start: Value,
+        initial: &[Value],
+        at: Value,
+        target: &mut [Value],
+        ctx: &Context<'_>,
+    ) -> Calc<()> {
+        let mut state = initial.to_vec();
+        let mut time = start;
+        let mut residual = self.constraint_values(time, &state, ctx)?;
+        let mut jac = self.constraint_jacobian(time, &state, ctx)?;
+        let mut step = 1_f64;
+        let mut position = 0_f64;
+        while position < 1. {
+            let remaining = 1. - position;
+            let along = |fraction: f64| -> Calc<(Value, Vec<Value>)> {
+                let t = if fraction == 1. {
+                    at
+                } else {
+                    time.with_number(time.number + (at.number - time.number) * fraction)?
+                };
+                let mut next = state.clone();
+                for (i, value) in next.iter_mut().enumerate() {
+                    if !self.algebraic_slots.contains(&i) {
+                        *value = if fraction == 1. {
+                            target[i]
+                        } else {
+                            value.with_number(
+                                value.number + (target[i].number - value.number) * fraction,
+                            )?
+                        };
+                    }
+                }
+                Ok((t, next))
+            };
+            // Differentiate the constraint along the prescribed path with
+            // algebraic coordinates held fixed: J_z * dz/ds = -dF/ds.
+            let eps = f64::EPSILON.sqrt();
+            let (probe_time, probe) = along(eps)?;
+            let changed = self.constraint_values(probe_time, &probe, ctx)?;
+            let rhs = residual
+                .iter()
+                .zip(changed)
+                .map(|(r, p)| (r - p) / eps)
+                .collect();
+            let tangent = solve_linear_f64(jac.clone(), rhs)
+                .ok_or("Odesolve: вырожденная матрица ограничений на выбранной ветви")?;
+            loop {
+                step = step.min(remaining);
+                let fraction = step / remaining;
+                let (next_time, mut next) = along(fraction)?;
+                if next_time.number == time.number || position + step == position {
+                    return Err("Odesolve: не удалось продолжить ветвь между узлами. Уточните сетку и проверьте ограничения".into());
+                }
+                for (&slot, slope) in self.algebraic_slots.iter().zip(&tangent) {
+                    next[slot] = state[slot].with_number(state[slot].number + fraction * slope)?;
+                }
+                if !self.local_chord(time, &state, next_time, &next, &jac, ctx)? {
+                    step *= 0.5;
+                    continue;
+                }
+                if let Some(new_jac) = self.constrain(next_time, &mut next, Some(&jac), ctx)? {
+                    if step == remaining {
+                        target.copy_from_slice(&next);
+                        return Ok(());
+                    }
+                    time = next_time;
+                    state = next;
+                    jac = new_jac;
+                    residual = self.constraint_values(time, &state, ctx)?;
+                    position += step;
+                    step *= 2.;
+                    break;
+                }
+                step *= 0.5;
+            }
+        }
+        Err("Odesolve: не удалось согласовать ограничения между узлами".into())
     }
 
     fn evaluate(self: &Arc<Self>, ctx: &Context<'_>) -> Calc<CachedValue> {
@@ -4671,6 +4895,7 @@ impl OdeBlock {
                 tolerance: tolerance(tol)?,
                 jacobian: None,
                 mass: self.dae_mass(x0, &mut initial_values, ctx)?,
+                constraints: (!self.algebraic_slots.is_empty()).then(|| self.clone()),
             }),
         };
         let init = Datum::Matrix(Arc::new(Matrix::from_values(count, 1, initial_values)?));
@@ -4862,7 +5087,8 @@ fn interpolate_ode(
         return linear(column);
     };
     let mut state = (1..table.cols).map(linear).collect::<Calc<Vec<_>>>()?;
-    block.constrain(at, &mut state, false, ctx)?;
+    let initial = &table.values[lo * table.cols + 1..(lo + 1) * table.cols];
+    block.project_branch(table.get(lo, 0)?, initial, at, &mut state, ctx)?;
     Ok(state[column - 1])
 }
 
@@ -5908,6 +6134,7 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
                     tolerance,
                     jacobian,
                     mass,
+                    constraints: None,
                 })),
                 ctx,
             )
