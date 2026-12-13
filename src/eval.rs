@@ -4,6 +4,8 @@ use num_complex::Complex64;
 use std::{cell::Cell, fmt, path::Path, sync::Arc};
 
 mod circle;
+mod pde;
+pub(crate) use pde::{PdeBlock, PdeSolution};
 mod prescribed;
 mod prn_format;
 pub(crate) use prescribed::Prescribed;
@@ -1148,6 +1150,8 @@ pub enum Expr {
     Symbolic(Box<crate::symbolic::SymbolicProgram>, Vec<(String, usize)>),
     SolveBlock(Box<SolveBlockExpr>),
     Unpack(Box<Expr>, usize),
+    PdeBlock(Arc<PdeBlock>),
+    PdeSample(Arc<PdeSolution>, usize),
     OdeBlock(Arc<OdeBlock>),
     OdeSample(Arc<Matrix>, usize, OdeInterpolation),
 }
@@ -1542,7 +1546,12 @@ impl Expr {
                 }
                 root.tolerance.shift_refs(offset);
             }
-            Self::OdeSample(..) => {}
+            Self::PdeBlock(block) => {
+                if let Some(block) = Arc::get_mut(block) {
+                    block.shift_refs(offset);
+                }
+            }
+            Self::PdeSample(..) | Self::OdeSample(..) => {}
             Self::Projected(index, _) => *index += offset,
             Self::Unpack(value, _) => value.shift_refs(offset),
             Self::OdeBlock(block) => {
@@ -1616,6 +1625,9 @@ impl Expr {
             context.spend(1)?;
             return eval_solve_block(block, &context);
         }
+        if let Self::PdeBlock(block) = self {
+            return block.evaluate(&context);
+        }
         if let Self::OdeBlock(block) = self {
             return block.evaluate(&context);
         }
@@ -1654,6 +1666,8 @@ impl Expr {
                 }
                 Ok(value)
             }
+            Self::PdeBlock(block) => Ok(block.evaluate(ctx)?.datum),
+            Self::PdeSample(solution, slot) => solution.sample(*slot, ctx),
             Self::OdeBlock(block) => Ok(block.evaluate(ctx)?.datum),
             Self::OdeSample(table, slot, interpolation) => {
                 let at = ctx

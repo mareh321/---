@@ -83,7 +83,68 @@ def check_exchange(tool, directory):
     assert tool("get_region", region_id="3")["value"] == "30"
 
 
+def check_pdesolve(tool, directory):
+    import math
+    folder = Path(__file__).resolve().parents[1] / "fixtures/mathcad15-pde"
+    points = [(0,.5),(1,.5),(.5,0),(.25,.125),(.5,.25),(.5,.5),(.5,1),(.375,.3125)]
+    # Separate Mathcad 15 COM observations from analytic tolerances.
+    native = {
+        "heat":[0,0,1,.519557918275888,.539848402118755,.291358968271373,.084805518984567,.427442052222886],
+        "drift":[0,0,1.64872127070013,.646631777681993,.83619725272621,.423970198627914,.108891826922651,.57522428099539],
+        "wave":[0,0,1,.49926253397539,-.0000636668221134576,-.996755617043386,.999999467141279,-.352797182703447],
+    }
+    for name, refs in native.items():
+        tool("open_sheet",path=str(folder / f"{name}.xmcd"),discard_unsaved=True)
+        for reload in (False,True):
+            if reload:
+                tool("export_xmcd",path=f"{name}-pde-copy.xmcd")
+                tool("open_sheet",path=f"{name}-pde-copy.xmcd",discard_unsaved=True)
+            tool("set_precision",precision=15)
+            first = 10 if name=="wave" else 8
+            error = 0.
+            for i, (x,t) in enumerate(points):
+                expected = math.sin(math.pi*x)
+                if name=="wave":
+                    expected *= math.cos(2*math.pi*t)
+                else:
+                    expected *= math.exp(-math.pi**2*t/4 + (x-t/4 if name=="drift" else 0))
+                row = tool("get_region",region_id=str(first+i))
+                actual = float(row["value"])
+                assert abs(actual-expected)<1e-10, (name,i,actual,expected)
+                error = max(error,abs(actual-refs[i]))
+            assert error < .005, (name,error)
+            print("Pdesolve",name,"reload",reload,"max Mathcad difference",error)
+            if name=="wave":
+                speed=float(tool("get_region",region_id="18")["value"])
+                assert abs(speed+2*math.pi)<1e-10 and abs(speed+6.26790132909469)<.016
+                rows=tool("export_csv",region_id="9",format="prn")["csv"].splitlines()
+                assert len(rows)==41*41
+                for index,line in enumerate(rows):
+                    x,t,u,v=map(float,line.split())
+                    i,j=divmod(index,41)
+                    assert abs(x-j/40)<1e-12 and abs(t-i/40)<1e-12
+                    assert abs(u-math.sin(math.pi*x)*math.cos(2*math.pi*t))<1e-10
+                    assert abs(v+2*math.pi*math.sin(math.pi*x)*math.sin(2*math.pi*t))<1e-10
+
+
+    # A nonzero edge or invalid domain must be reported locally, without
+    # poisoning an unrelated definition. Mutate only the scratch copy.
+    import xml.etree.ElementTree as ET
+    for case in ("boundary", "outside"):
+        root = ET.parse(folder / "heat.xmcd")
+        region = "5" if case == "boundary" else "8"
+        numbers = root.find(f".//{{*}}region[@region-id='{region}']").findall(".//{*}real")
+        numbers[-1].text = "2"
+        copy = directory / f"pde-{case}.xmcd"
+        root.write(copy,encoding="utf-8",xml_declaration=True)
+        tool("open_sheet",path=copy.name,discard_unsaved=True)
+        error = tool("get_region",region_id="7" if case=="boundary" else "8")
+        assert "Pdesolve:" in str(error), error
+        assert float(tool("get_region",region_id="1")["value"])==.25
+
+
 def check_native_calculus(tool, directory):
+    check_pdesolve(tool, directory)
     import math
     refs = Path(__file__).resolve().parents[1] / "fixtures/mathcad15-ode-reference"
     # Errors for orders above five and the sinc tail in Mathcad 15 are

@@ -38,6 +38,20 @@ def audit(baseline, plan, status):
     require(len(mapped) == 38, "В карте должно быть 38 позиций аудита 0.6.40")
     require(not opened - mapped, f"В карте отсутствуют открытые пункты {sorted(opened - mapped)}")
 
+    # Closed groups must disappear from both entry points. The priority
+    # list may be shorter, while navigation covers every open group once.
+    active = {name for name, ids in groups.items() if ids & opened}
+    def group_links(heading):
+        section = plan.partition("## " + heading + "\n")[2].partition("\n## ")[0]
+        links = re.findall(r"^\| \[(A\d\d) ·", section, re.M)
+        require(len(links) == len(set(links)), f"Повтор группы в разделе {heading}")
+        return links
+    navigation = group_links("Навигация по открытым группам")
+    require(set(navigation) == active, f"Проверьте навигацию {sorted(active ^ set(navigation))}")
+    queue = group_links("Следующая группа")
+    require(not active or bool(queue), "Нет следующей группы")
+    require(set(queue) <= active, f"В очереди закрытые или неизвестные группы {sorted(set(queue)-active)}")
+
     def check_id(number, code):
         if 1 <= number <= len(rows):
             require(rows[number - 1][1].startswith("**" + code + " "),
@@ -70,6 +84,12 @@ def audit(baseline, plan, status):
 
     done = sorted(name for name, ids in groups.items() if not ids & opened)
     n = len(done)
+    version = re.search(r"Текущая опубликованная сборка — (\d+\.\d+\.\d+)",status)
+    if version:
+        line = next((s for s in plan.splitlines() if s.startswith("Текущая проверенная сборка")), "")
+        require(f"list-rs-{version[1]}-windows-x64.zip" in line, "Версии STATUS.md и BACKLOG.md расходятся")
+    else:
+        errors.append("В STATUS.md нет текущей версии")
     def percent(a, b):
         return f"{100 * a / b:.1f}".replace(".", ",") + "%"
 

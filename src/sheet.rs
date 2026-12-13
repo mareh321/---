@@ -495,13 +495,17 @@ fn ode_equation<'a, 'i>(
     }))
 }
 
-fn native_ode_call<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(Xml<'a, 'i>, Vec<Xml<'a, 'i>>)> {
+mod pde;
+
+fn native_differential_call<'a, 'i>(expr: Xml<'a, 'i>) -> Option<(Xml<'a, 'i>, Vec<Xml<'a, 'i>>)> {
     let body = parse::eval_operand(expr);
     if !named(body, ML, "apply") {
         return None;
     }
     let mut items = elements(body);
-    let op = items.next().filter(|&node| named(node, ML, "Odesolve"))?;
+    let op = items
+        .next()
+        .filter(|&node| named(node, ML, "Odesolve") || named(node, ML, "Pdesolve"))?;
     Some((op, parse::expand_sequence(items)))
 }
 
@@ -1600,7 +1604,7 @@ impl Sheet {
                         let target = match parse::target(*left) {
                             Ok(target) => target,
                             Err(error) => {
-                                if native_ode_call(*expr).is_some() {
+                                if native_differential_call(*expr).is_some() {
                                     pending_solve.take();
                                 }
                                 region.label = "Определение".into();
@@ -1627,13 +1631,18 @@ impl Sheet {
                                 .collect();
                         }
                         region.snapshot = parse::snapshot(*expr);
-                        let ode = native_ode_call(*expr)
+                        let ode = native_differential_call(*expr)
                             .map(|(op, args)| (op, args, pending_solve.take()));
                         region.formula = Some(if disabled {
                             Err(DISABLED_CALCULATION.into())
                         } else if let Some((op, args, constraints)) = ode {
                             if let Some(constraints) = constraints {
-                                compile_ode_block(
+                                let compile = if named(op, ML, "Pdesolve") {
+                                    pde::compile
+                                } else {
+                                    compile_ode_block
+                                };
+                                compile(
                                     op,
                                     &args,
                                     &constraints,
@@ -1645,7 +1654,7 @@ impl Sheet {
                                     },
                                 )
                             } else {
-                                Err("Odesolve требует блок Given".into())
+                                Err(format!("{} требует блок Given", kind(op)))
                             }
                         } else {
                             if matches!(target, parse::Target::Variable(_)) {
@@ -6959,6 +6968,37 @@ mod tests {
                     assert!((actual - target).abs() < 1e-8, "{i}: {actual}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pdesolve_native_validation_and_recalc() {
+        let xml = include_str!("../fixtures/mathcad15-pde/heat.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        let probe = |s: &Sheet| {
+            s.display_with_precision(11, Some(15))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let before = probe(&sheet);
+        assert!((before - (-std::f64::consts::PI.powi(2) / 16.).exp()).abs() < 1e-10);
+        sheet.set(0, Some(0.5), None).unwrap();
+        sheet.full();
+        assert!((probe(&sheet) - before * before).abs() < 1e-10);
+        for bad in [
+            xml.replace("5-pt-diff", "other"),
+            xml.replace(">41</ml:real>", ">1</ml:real>"),
+            xml.replace(r#"subscript="xx""#, r#"subscript="xxx""#),
+            xml.replace(">0.25</ml:real>", ">-0.25</ml:real>"),
+        ] {
+            let mut s = Sheet::import(&bad).unwrap();
+            s.full();
+            let error = s.display(6).unwrap_err();
+            assert!(error.contains("Pdesolve"), "{error}");
+            assert!(s.display(11).is_err());
+            assert!(s.display(0).is_ok());
         }
     }
 

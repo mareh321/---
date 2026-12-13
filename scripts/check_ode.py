@@ -15,6 +15,56 @@ bin_dir = args.bin_directory.resolve(strict=True)
 base = args.quicksheets.resolve(strict=True)
 source = base / "Calculus_DEs/odeqs3.xmcd"
 
+def exact_pde(x,t):
+    # Fourier coefficients after u=exp(x-t/4)*y, y_t=y_xx/4.
+    def integral(k):
+        return (1-(-1)**k*math.exp(-6))/(1+(k*math.pi/6)**2)
+    if t==0:
+        return math.sin(math.pi*x/6)+.5*math.sin(math.pi*x/2)
+    return math.exp(x-t/4)*sum(
+        (integral(n-1)-integral(n+1)+.5*(integral(n-3)-integral(n+3)))/6
+        *math.sin(n*math.pi*x/6)*math.exp(-t*(n*math.pi/12)**2)
+        for n in range(1,151))
+
+
+def check_native_pde(tool, base, work):
+    import hashlib
+    for name, field, refs in [
+        ("PDE","u",[.0802808893081991,.505429018035282,.619686128612914,0,.998571515573197]),
+        ("wave","w",[.0477454649917341,.0339035267572032,.729740355308658,0,.479295943568385]),
+    ]:
+        path = base / "Calculus_DEs" / (name+".xmcd")
+        original = hashlib.sha256(path.read_bytes()).digest()
+        tool("open_sheet",path=str(path),discard_unsaved=True)
+        tool("set_precision",precision=15)
+        def sample(x,t):
+            result = tool("eval_expr", expression=f"{field}({x},{t}) =",use_current_sheet=True)
+            return float(result["value"])
+        points = [(.1,.2),(1,1),(3,.5),(0,.2),(1,0)]
+        values = [sample(x,t) for x,t in points]
+        expected = [exact_pde(x,t) if name=="PDE" else math.sin(x/2)*math.cos(1.5*t)
+                    for x,t in points]
+        native_error = max(abs(a-b) for a,b in zip(values,refs))
+        error = max(abs(a-b) for a,b in zip(values,expected))
+        print(name,values,"Mathcad delta",native_error,"analytic delta",error)
+        assert native_error < .002 and error < (1e-4 if name=="PDE" else 1e-10)
+        if name=="PDE":
+            xml = path.read_text(encoding="utf-8-sig")
+            root = ET.fromstring(xml)
+            region = root.find(".//{*}region[@region-id='1396']")
+            count = region.find(".//{*}real")
+            assert float(count.text)==50
+            count.text = "100"
+            copy = Path(work)/"pde-fine.xmcd"
+            ET.ElementTree(root).write(copy, encoding="utf-8",xml_declaration=True)
+            tool("open_sheet",path=copy.name,discard_unsaved=True)
+            tool("set_precision",precision=15)
+            fine = abs(sample(.1,.2)-expected[0])
+            print("PDE at (.1,.2), refined error",fine)
+            assert fine < abs(values[0]-expected[0])/10
+        assert hashlib.sha256(path.read_bytes()).digest()==original
+
+
 def reference_lorenz(samples):
     # Independent fixed-grid reference for the first second of the
     # installed worksheet's three-component system.
@@ -389,5 +439,6 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
         assert samples == [number(1000+i) for i in range(24)]
         assert hashlib.sha256(source.read_bytes()).digest() == original
         print(f"Native Odesolve: 24 samples, nested calls and reload passed, max error {error:.3g}")
+        check_native_pde(tool,base,work)
         server.stdin.close()
         assert server.wait(timeout=10) == 0
