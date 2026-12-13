@@ -541,7 +541,13 @@ fn compile_ode_block<'a, 'i>(
             return Err("Odesolve: ожидаются уравнения и начальные условия".into());
         }
         if let Some(term) = parse::ode_term(left) {
-            if identifier(term.point).as_deref() != Ok(independent.as_str()) {
+            // In a vector block only declared states can carry initial
+            // data. A constraint such as sin(2*t) = x(t) is a trajectory.
+            if output_states
+                .as_ref()
+                .is_none_or(|names| names.contains(&term.name))
+                && identifier(term.point).as_deref() != Ok(independent.as_str())
+            {
                 let key = (term.name, term.order);
                 if let Some(first) = initial_conditions.insert(key.clone(), (term.point, right)) {
                     // Resolve the actual endpoints at evaluation time. Both
@@ -650,6 +656,7 @@ fn compile_ode_block<'a, 'i>(
     let mut initials = Vec::with_capacity(count);
     let mut result_slots = Vec::with_capacity(output_count);
     let mut algebraic_slots = Vec::new();
+    let mut missing_initial = None;
     for (name, count) in &states {
         result_slots.push(rhs.len());
         let equation = equations.remove(name);
@@ -661,9 +668,10 @@ fn compile_ode_block<'a, 'i>(
                 )),
                 None if equation.is_none() || (order == 1 && boundary_value.is_some()) => None,
                 None => {
-                    return Err(format!(
-                        "Odesolve: нет начального условия для {name} порядка {order}"
-                    ))
+                    // A prescribed path may determine this coordinate.
+                    // Decide after the complete constraint has been compiled.
+                    missing_initial.get_or_insert((name, order));
+                    None
                 }
             });
             if order + 1 < *count {
@@ -717,7 +725,16 @@ fn compile_ode_block<'a, 'i>(
         .map(|&steps| compiler.expression_with_params(steps, &params))
         .transpose()?
         .unwrap_or(Expr::Literal(Value::scalar(1000.)?));
+    let prescribed = crate::eval::Prescribed::detect(&rhs, &algebraic_slots, &result_slots);
+    if let Some((name, order)) = missing_initial {
+        if prescribed.is_none() {
+            return Err(format!(
+                "Odesolve: нет начального условия для {name} порядка {order}"
+            ));
+        }
+    }
     let body = Expr::OdeBlock(std::sync::Arc::new(OdeBlock {
+        prescribed,
         variable: independent,
         rhs: Function {
             params: rhs_params,
@@ -5366,6 +5383,240 @@ mod tests {
             .display(3)
             .unwrap_err()
             .contains("нет начального условия для x"));
+    }
+
+    mod native_dae_prescribed {
+        use super::*;
+
+        const INDEX2: &str = include_str!("../fixtures/dae-index2.xmcd");
+        const INDEX3: &str = include_str!("../fixtures/dae-index3.xmcd");
+        const CHAIN: &str = include_str!("../fixtures/dae-chain.xmcd");
+        const ROOTS: &str = include_str!("../fixtures/dae-path-roots.xmcd");
+
+        fn calculate(doc: &str) -> Sheet {
+            let mut sheet = Sheet::import(doc).unwrap();
+            sheet.full();
+            sheet
+        }
+
+        fn check(sheet: &Sheet, first: usize, expected: &[f64]) {
+            for (i, &target) in expected.iter().enumerate() {
+                let actual = sheet
+                    .datum_for_export(first + i)
+                    .unwrap()
+                    .scalar()
+                    .unwrap()
+                    .number;
+                assert!(
+                    (actual - target).abs() < 1e-9,
+                    "region {}: {actual} vs {target}",
+                    first + i + 1
+                );
+            }
+        }
+
+        fn without(doc: &str, id: usize) -> String {
+            let marker = format!("region-id=\"{id}\"");
+            doc.lines()
+                .filter(|line| !line.contains(&marker))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        #[test]
+        fn first_derivative_and_event_follow_sheet_input() {
+            let mut sheet = calculate(INDEX2);
+            for a in [2., 4., 1., 2.] {
+                sheet.set(0, Some(a), None).unwrap();
+                sheet.incremental();
+                check(
+                    &sheet,
+                    6,
+                    &[
+                        a / 16.,
+                        9. * a / 16.,
+                        3. * a,
+                        (1. + 2.5 / a).sqrt() - 1.,
+                        42.,
+                    ],
+                );
+            }
+        }
+
+        #[test]
+        fn second_derivative_preserves_output_order_and_hidden_velocity() {
+            let sheet = calculate(INDEX3);
+            let x = 2. * 0.375_f64.sin();
+            check(
+                &sheet,
+                7,
+                &[x, -x, -2. * 1_f64.sin(), std::f64::consts::FRAC_PI_6, 42.],
+            );
+            let chain = calculate(CHAIN);
+            check(&chain, 8, &[0.03125, 0.375, 3.375, 0.5, 42.]);
+        }
+
+        #[test]
+        fn composed_function_on_left_is_not_an_initial_condition() {
+            let doc = INDEX3.replace(
+                "<m:mult/><m:id>amplitude</m:id><m:apply><m:id>sin</m:id>",
+                "<m:id>sin</m:id><m:apply><m:mult/><m:id>amplitude</m:id>",
+            );
+            let sheet = calculate(&doc);
+            let x = 0.75_f64.sin();
+            check(
+                &sheet,
+                7,
+                &[x, -4. * x, -4. * 2_f64.sin(), 0.25_f64.asin() / 2., 42.],
+            );
+        }
+
+        #[test]
+        fn infer_missing_coordinates_but_require_a_start_time() {
+            for id in [5, 6] {
+                let sheet = calculate(&without(INDEX3, id));
+                check(&sheet, 6, &[2. * 0.375_f64.sin(), -2. * 0.375_f64.sin()]);
+            }
+            let missing = calculate(&without(&without(INDEX3, 5), 6));
+            assert!(missing
+                .display(4)
+                .unwrap_err()
+                .contains("нет начальной точки"));
+            let only_z = INDEX2.replace(
+                "<m:id>x</m:id><m:real>0</m:real>",
+                "<m:id>z</m:id><m:real>0</m:real>",
+            );
+            check(&calculate(&only_z), 6, &[0.125, 1.125, 6., 0.5, 42.]);
+        }
+
+        #[test]
+        fn reject_inconsistent_position_velocity_and_force_locally() {
+            for (name, reason) in [
+                ("x", "начальное значение"),
+                ("x'", "производной"),
+                ("z", "алгебраической переменной"),
+            ] {
+                let doc = INDEX2.replace(
+                    "<m:id>x</m:id><m:real>0</m:real></m:apply><m:real>0</m:real>",
+                    &format!("<m:id>{name}</m:id><m:real>0</m:real></m:apply><m:real>1</m:real>"),
+                );
+                let (doc, index) = if name == "x'" {
+                    (
+                        INDEX3.replace(
+                            "</m:apply><m:id>amplitude</m:id></m:apply>",
+                            "</m:apply><m:real>1</m:real></m:apply>",
+                        ),
+                        6,
+                    )
+                } else {
+                    (doc, 5)
+                };
+                let sheet = calculate(&doc);
+                assert!(sheet.display(index).unwrap_err().contains(reason));
+                assert!(sheet.display(index + 1).is_err());
+                check(&sheet, index + 5, &[42.]);
+            }
+        }
+
+        #[test]
+        fn nonlinear_branch_selection_failure_and_recovery() {
+            let mut sheet = calculate(ROOTS);
+            for sign in [-1., 1., 0., -1.] {
+                sheet.set(0, Some(sign), None).unwrap();
+                sheet.incremental();
+                if sign == 0. {
+                    assert!(sheet.display(6).is_err());
+                    assert!(sheet.display(8).is_err());
+                    check(&sheet, 11, &[42.]);
+                } else {
+                    check(
+                        &sheet,
+                        7,
+                        &[0.625, sign * 1.5_f64.sqrt(), sign * 2_f64.sqrt()],
+                    );
+                    if sign < 0. {
+                        check(&sheet, 10, &[0.5625, 42.]);
+                    } else {
+                        assert!(sheet.display(10).is_err());
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "mcp")]
+        #[test]
+        fn dense_nonlinear_grid_preserves_both_regular_roots() {
+            let doc = ROOTS.replace(">3</m:real></m:sequence>", ">5000</m:real></m:sequence>");
+            let mut sheet = calculate(&doc);
+            for sign in [-1., 1.] {
+                sheet.set(0, Some(sign), None).unwrap();
+                sheet.incremental();
+                let (rows, cols, table) = sheet
+                    .datum_for_export(6)
+                    .unwrap()
+                    .as_surface_matrix()
+                    .unwrap();
+                assert_eq!((rows, cols), (5001, 3));
+                for row in table.chunks_exact(3) {
+                    let t = row[0];
+                    assert!((row[1] - t - 0.5 * t * t).abs() < 1e-10);
+                    assert!((row[2] - sign * (1. + t).sqrt()).abs() < 1e-9);
+                }
+            }
+        }
+
+        #[test]
+        fn coalescing_roots_must_not_return_an_inaccurate_force() {
+            let sheet = calculate(&ROOTS.replace("<m:plus/>", "<m:minus/>"));
+            let error = sheet.display(6).unwrap_err();
+            assert!(error.contains("разделение корней"), "{error}");
+            assert!(sheet.display(9).is_err());
+            check(&sheet, 11, &[42.]);
+        }
+
+        #[test]
+        fn coupled_pendulum_needs_an_independent_reduction() {
+            let sheet = calculate(include_str!("../fixtures/dae-pendulum-unsupported.xmcd"));
+            assert!(sheet.display(9).unwrap_err().contains("высокий индекс"));
+            assert!(sheet.display(10).is_err());
+            check(&sheet, 11, &[42.]);
+        }
+
+        #[test]
+        fn backward_path_and_event() {
+            let doc = INDEX2
+                .replace(
+                    "<m:real>1</m:real><m:real>3</m:real>",
+                    "<m:real>-1</m:real><m:real>3</m:real>",
+                )
+                .replace(">0.25<", ">-0.25<")
+                .replace(
+                    "<m:id>g</m:id><m:real>1</m:real>",
+                    "<m:id>g</m:id><m:real>-1</m:real>",
+                )
+                .replace(">2.5</m:real><m:real>1<", ">-1.5</m:real><m:real>-1<");
+            check(&calculate(&doc), 6, &[0.125, -0.875, -2., -0.5, 42.]);
+        }
+
+        #[cfg(feature = "mcp")]
+        #[test]
+        fn dense_chain_has_no_drift_and_stays_within_budget() {
+            let sheet = calculate(
+                &CHAIN.replace(">3</m:real></m:sequence>", ">20000</m:real></m:sequence>"),
+            );
+            let (rows, cols, table) = sheet
+                .datum_for_export(7)
+                .unwrap()
+                .as_surface_matrix()
+                .unwrap();
+            assert_eq!((rows, cols), (20001, 4));
+            for row in table.chunks_exact(4) {
+                let t = row[0];
+                assert!((row[1] - 6. * t * t).abs() < 1e-10);
+                assert!((row[2] - 2. * t * t * t).abs() < 1e-10);
+                assert!((row[3] - 12. * t - row[1]).abs() < 1e-10);
+            }
+        }
     }
 
     #[cfg(feature = "mcp")]

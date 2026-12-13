@@ -1,0 +1,15 @@
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+  <regions>
+    <region region-id="1" top="45" left="30"><math><m:define><m:id>amplitude</m:id><m:real>2</m:real></m:define></math></region>
+    <region region-id="2" top="90" left="30"><math><m:id>Given</m:id></math></region>
+    <region region-id="3" top="135" left="30"><math><m:apply><m:equal/><m:apply><m:id>x'</m:id><m:id>t</m:id></m:apply><m:apply><m:minus/><m:apply><m:id>z</m:id><m:id>t</m:id></m:apply><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply></m:apply></m:apply></math></region>
+    <region region-id="4" top="180" left="30"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:id>t</m:id></m:apply><m:apply><m:mult/><m:id>amplitude</m:id><m:apply><m:pow/><m:id>t</m:id><m:real>2</m:real></m:apply></m:apply></m:apply></math></region>
+    <region region-id="5" top="225" left="30"><math><m:apply><m:equal/><m:apply><m:id>x</m:id><m:real>0</m:real></m:apply><m:real>0</m:real></m:apply></math></region>
+    <region region-id="6" top="270" left="30"><math><m:define><m:matrix rows="2" cols="1"><m:id>f</m:id><m:id>g</m:id></m:matrix><m:apply><m:Odesolve method="radau"/><m:sequence><m:matrix rows="2" cols="1"><m:id>x</m:id><m:id>z</m:id></m:matrix><m:id>t</m:id><m:real>1</m:real><m:real>3</m:real></m:sequence></m:apply></m:define></math></region>
+    <region region-id="7" top="315" left="30"><math><m:eval><m:apply><m:id>f</m:id><m:real>0.25</m:real></m:apply></m:eval></math></region>
+    <region region-id="8" top="360" left="30"><math><m:eval><m:apply><m:id>g</m:id><m:real>0.25</m:real></m:apply></m:eval></math></region>
+    <region region-id="9" top="405" left="30"><math><m:eval><m:apply><m:id>g</m:id><m:real>1</m:real></m:apply></m:eval></math></region>
+    <region region-id="10" top="450" left="30"><math><m:eval><m:apply><m:id>ode_event</m:id><m:id>g</m:id><m:real>2.5</m:real><m:real>1</m:real></m:apply></m:eval></math></region>
+    <region region-id="11" top="495" left="30"><math><m:eval><m:real>42</m:real></m:eval></math></region>
+  </regions>
+</worksheet>

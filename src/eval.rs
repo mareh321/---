@@ -3,7 +3,9 @@ use crate::value::{display_number, Calc, NumberDisplay, Value};
 use num_complex::Complex64;
 use std::{cell::Cell, fmt, path::Path, sync::Arc};
 
+mod prescribed;
 mod prn_format;
+pub(crate) use prescribed::Prescribed;
 
 pub const MAX_CELLS: usize = 100_000;
 pub type Cache = [Option<Calc<CachedValue>>];
@@ -1157,6 +1159,7 @@ pub enum OdeInterpolation {
 
 #[derive(Debug, PartialEq)]
 pub struct OdeBlock {
+    pub(crate) prescribed: Option<Prescribed>,
     pub variable: String,
     pub rhs: Function,
     pub initials: Vec<Option<(Expr, Expr)>>,
@@ -4798,6 +4801,21 @@ impl OdeBlock {
         if !x.dimensionless() || state.iter().any(|value| value.real_scalar().is_err()) {
             return Err("Odesolve: для алгебраических ограничений требуется действительная безразмерная задача".into());
         }
+        if let Some(path) = &self.prescribed {
+            path.set_state(self, x, state, true, ctx)?;
+            let z = self.algebraic_slots[0];
+            let specified = state[z].number;
+            if path.solve_affine(self, x, state, ctx)? {
+                if self.initials[z].is_some()
+                    && (specified - state[z].number).abs() > 1e-10 * state[z].number.abs().max(1.)
+                {
+                    return Err(format!("Odesolve: начальное значение алгебраической переменной не согласовано с производной траектории. Ожидалось {}, задано {specified}", state[z].number));
+                }
+            } else {
+                self.constrain(x, state, None, ctx)?;
+            }
+            return Ok(None);
+        }
         let n = state.len();
         let algebraic = |slot: usize| self.algebraic_slots.contains(&slot);
         let rows = (0..n)
@@ -4843,6 +4861,9 @@ impl OdeBlock {
             call_depth: ctx.call_depth + 1,
             ..*ctx
         };
+        if let Some(path) = &self.prescribed {
+            return path.residual(self, x, rows, &scope);
+        }
         self.algebraic_slots
             .iter()
             .map(|&slot| rows[slot].evaluate(&scope)?.scalar()?.real_scalar())
@@ -4912,7 +4933,11 @@ impl OdeBlock {
         let initial = reference.is_none();
         let residual = |values: &[Value]| self.constraint_values(x, values, ctx);
         let norm = |r: &[f64]| r.iter().map(|v| v.abs()).fold(0., f64::max);
-        let missing = !initial || self.initials.iter().any(Option::is_none);
+        let missing = !initial
+            || self
+                .algebraic_slots
+                .iter()
+                .any(|&slot| self.initials[slot].is_none());
         let mut r = residual(state)?;
         if !missing && norm(&r) > 1e-10 {
             return Err(
@@ -4927,8 +4952,31 @@ impl OdeBlock {
                 }
             }
             let delta = solve_linear_f64(jacobian.clone(), r.iter().map(|v| -v).collect())
-                .ok_or("Odesolve: ограничения не определяют алгебраические переменные в расчётной точке. Поддерживаются системы индекса 1")?;
-            if !missing || norm(&r) <= 1e-11 {
+                .ok_or_else(|| if self.prescribed.is_some() {
+                    "Odesolve: после дифференцирования траектории не удалось однозначно определить алгебраическую переменную. Проверьте уравнение и начальное значение"
+                } else if self.hidden_constraint() {
+                    "Odesolve: ограничение не содержит независимой алгебраической переменной. Возможен высокий индекс ДАУ. Поддерживаются системы индекса 1 или одна заданная траектория x(t) = h(t) с одной алгебраической переменной"
+                } else {
+                    "Odesolve: вырожденная матрица ограничений. Для системы индекса 1 проверьте начальное приближение и разделение корней"
+                })?;
+            // A small residual alone can hide a large coordinate error
+            // near a multiple root of a differentiated constraint.
+            let accurate = self.prescribed.is_none()
+                || delta[0].abs() <= 1e-11 * state[self.algebraic_slots[0]].number.abs().max(1.);
+            if (!missing || norm(&r) <= 1e-11) && accurate {
+                if self.prescribed.is_some() && jacobian[0][0].abs() < 1e-6 {
+                    let slot = self.algebraic_slots[0];
+                    let mut probe = state.to_vec();
+                    let value = state[slot].number;
+                    let h = f64::EPSILON.sqrt() * value.abs().max(1.);
+                    probe[slot] = Value::scalar(value + h)?;
+                    let right = residual(&probe)?[0] - r[0];
+                    probe[slot] = Value::scalar(value - h)?;
+                    let left = r[0] - residual(&probe)?[0];
+                    if right.signum() != left.signum() || right == 0. || left == 0. {
+                        return Err("Odesolve: вырожденная производная ограничения на заданной траектории. Проверьте разделение корней".into());
+                    }
+                }
                 return Ok(Some(jacobian));
             }
             // Damped Newton step on omitted coordinates only. Explicit values
@@ -4973,11 +5021,14 @@ impl OdeBlock {
         ctx: &Context<'_>,
     ) -> Calc<bool> {
         let mid = x.with_number(0.5 * x.number + 0.5 * next_time.number)?;
-        let center = state
+        let mut center = state
             .iter()
             .zip(next)
             .map(|(&a, b)| a.with_number(0.5 * a.number + 0.5 * b.number))
             .collect::<Calc<Vec<_>>>()?;
+        if let Some(path) = &self.prescribed {
+            path.set_state(self, mid, &mut center, false, ctx)?;
+        }
         let jac = self.constraint_jacobian(mid, &center, ctx)?;
         Self::local_jacobian(reference, &jac, ctx)
     }
@@ -5042,6 +5093,11 @@ impl OdeBlock {
         target: &mut [Value],
         ctx: &Context<'_>,
     ) -> Calc<()> {
+        if let Some(path) = &self.prescribed {
+            if path.solve_affine(self, at, target, ctx)? {
+                return Ok(());
+            }
+        }
         let mut state = initial.to_vec();
         let mut time = start;
         let mut residual = self.constraint_values(time, &state, ctx)?;
@@ -5057,6 +5113,10 @@ impl OdeBlock {
                     time.with_number(time.number + (at.number - time.number) * fraction)?
                 };
                 let mut next = state.clone();
+                if let Some(path) = &self.prescribed {
+                    path.set_state(self, t, &mut next, false, ctx)?;
+                    return Ok((t, next));
+                }
                 for (i, value) in next.iter_mut().enumerate() {
                     if !self.algebraic_slots.contains(&i) {
                         *value = if fraction == 1. {
@@ -5087,6 +5147,9 @@ impl OdeBlock {
                 let fraction = step / remaining;
                 let (next_time, mut next) = along(fraction)?;
                 if next_time.number == time.number || position + step == position {
+                    if self.prescribed.is_some() {
+                        return Err(format!("Odesolve: не удалось продолжить ветвь заданной траектории около t = {}. Проверьте разделение корней и ограничения", time.number));
+                    }
                     return Err("Odesolve: не удалось продолжить ветвь между узлами. Уточните сетку и проверьте ограничения".into());
                 }
                 for (&slot, slope) in self.algebraic_slots.iter().zip(&tangent) {
@@ -5252,7 +5315,9 @@ impl OdeBlock {
             };
             Ok(table)
         };
-        let table = if let Some(problem) = &boundary {
+        let table = if self.prescribed.is_some() {
+            self.prescribed_table(x0, end, initial_values, steps, ctx)?
+        } else if let Some(problem) = &boundary {
             let tol = match &method {
                 OdeMethod::Fixed => None,
                 OdeMethod::Auto(tol) | OdeMethod::Adaptive(tol) => Some(*tol),
@@ -5273,7 +5338,8 @@ impl OdeBlock {
                         slot + 1,
                         if boundary.is_some() {
                             OdeInterpolation::Hermite
-                        } else if self.algebraic_slots.contains(&slot) {
+                        } else if self.prescribed.is_some() || self.algebraic_slots.contains(&slot)
+                        {
                             OdeInterpolation::Algebraic(self.clone())
                         } else {
                             OdeInterpolation::Linear

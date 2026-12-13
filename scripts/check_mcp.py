@@ -164,6 +164,50 @@ def check_numerics(tool, directory):
     assert abs(float(estimate["value"].splitlines()[0]) - 2 * (0.61 ** 0.5 + 0.39 ** 0.5)) < 1e-8
 
 
+def check_prescribed_dae(tool, directory):
+    """NUM-06: explicit paths, implied derivatives and a nonlinear branch."""
+    from math import asin, sin, sqrt
+
+    def load(name):
+        filename = f"dae-{name}.xmcd"
+        source = Path(__file__).resolve().parents[1] / "fixtures" / filename
+        shutil.copyfile(source, directory / filename)
+        tool("open_sheet", path=filename, discard_unsaved=True)
+
+    def verify(first, expected):
+        for i, target in enumerate(expected, first):
+            actual = tool("get_region", region_id=str(i))
+            assert abs(float(actual["value"]) - target) < 1e-8, (i, target, actual)
+
+    load("index2")
+    verify(7, [.125, 1.125, 6, .5, 42])
+    tool("set_input", region_id="1", value=4)
+    verify(7, [.25, 2.25, 12, sqrt(1.625) - 1, 42])
+    load("index3")
+    tool("set_input", region_id="1", value=3)
+    for reopen in (False, True):
+        if reopen:
+            tool("export_xmcd", path="index3-copy.xmcd")
+            tool("open_sheet", path="index3-copy.xmcd", discard_unsaved=True)
+        x = 3 * sin(.375)
+        verify(8, [x, -x, -3 * sin(1), asin(1 / 3), 42])
+        result = tool("eval_expr", expression="g(0.625) =", use_current_sheet=True)
+        assert abs(float(result["value"]) + 3 * sin(.625)) < 1e-8
+    load("chain")
+    verify(9, [.03125, .375, 3.375, .5, 42])
+    load("path-roots")
+    for sign in (-1, 1, 0, -1):
+        tool("set_input", region_id="1", value=sign)
+        if sign == 0:
+            failed = tool("get_region", region_id="9")
+            assert failed.get("error") and not failed.get("value"), failed
+            verify(12, [42])
+        else:
+            verify(8, [.625, sign * sqrt(1.5), sign * sqrt(2)])
+            if sign < 0:
+                verify(11, [.5625, 42])
+
+
 def check_bvp(tool, directory):
     """Check edits, export, units and recovery in real solver blocks."""
     from math import sinh, sqrt
@@ -544,6 +588,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
                     check_ode_refinement_and_stop(tool, directory)
                     check_dae_branches(tool, directory)
                     check_bvp(tool, directory)
+                    check_prescribed_dae(tool, directory)
                 process.stdin.close()
                 assert process.wait(timeout=10) == 0
                 assert not process.stderr.read()
