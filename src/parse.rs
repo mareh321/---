@@ -634,10 +634,25 @@ impl Compiler<'_> {
                 return Err("ожидаются две границы оператора".into());
             }
             if operator == "integral" {
-                let method = match operator_node.attribute("algorithm") {
-                    Some("limit-end-points") => IntegralMethod::Singular,
-                    Some("romberg") => IntegralMethod::Romberg,
-                    _ => IntegralMethod::Adaptive,
+                // In automatic mode the saved algorithm describes a previous
+                // choice of Mathcad, not a request to force it after edits.
+                let method = if matches!(
+                    operator_node.attribute("auto-algorithm"),
+                    Some("true" | "1")
+                ) {
+                    IntegralMethod::Adaptive
+                } else {
+                    match operator_node.attribute("algorithm") {
+                        Some("limit-end-points") => IntegralMethod::Singular,
+                        Some("romberg") => IntegralMethod::Romberg,
+                        Some("equal-interval") => IntegralMethod::EqualInterval,
+                        Some("oscillating") => IntegralMethod::Oscillating,
+                        Some("infinite") => IntegralMethod::Infinite,
+                        Some("adaptive") | None => IntegralMethod::Adaptive,
+                        Some(name) => {
+                            return Err(format!("integ: неизвестный метод интегрирования {name}"))
+                        }
+                    }
                 };
                 CalculusDomain::Integral(self.integral(
                     [first, second],
@@ -739,9 +754,10 @@ impl Compiler<'_> {
         &mut self,
         node: Xml<'_, '_>,
         initial_locals: &[String],
+        params: &[String],
     ) -> Calc<Expr> {
         let mut locals = initial_locals.to_vec();
-        self.compile(node, &[], &mut locals, 0)
+        self.compile(node, params, &mut locals, 0)
     }
 
     fn compile_block(

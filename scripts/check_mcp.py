@@ -83,7 +83,7 @@ def check_exchange(tool, directory):
     assert tool("get_region", region_id="3")["value"] == "30"
 
 
-def check_native_calculus(tool):
+def check_native_calculus(tool, directory):
     import math
     refs = Path(__file__).resolve().parents[1] / "fixtures/mathcad15-ode-reference"
     # Errors for orders above five and the sinc tail in Mathcad 15 are
@@ -105,6 +105,60 @@ def check_native_calculus(tool):
             assert abs(actual-expected) < tolerance, (name, region, actual, expected)
             if name == "box":
                 assert actual == 2, actual
+    solve_refs = refs.parent / "mathcad15-solve-reference"
+    # Mathcad 15 COM, TOL=1e-3 and 1e-9, CTOL=1e-3. Use a scalar
+    # diagnostic as well as both vector components to check output shape.
+    for name, checks in {
+        "params": [(5, 3), (6, 5), (12, 6)],
+        "seed": [(5, 3), (6, -3)],
+        "local": [(5, 10), (6, 16)],
+        "complex": [(5, 2)],
+        "vector": [(11, 8)],
+        "units": [(11, 2.5)],
+    }.items():
+        for tol in ("0.001", "0.000000001"):
+            xml = (solve_refs / f"{name}.xmcd").read_text(encoding="utf-8")
+            case = directory / f"solve-{name}-{tol}.xmcd"
+            case.write_text(xml.replace('convergence-tolerance="0.001"',
+                                        f'convergence-tolerance="{tol}"'), encoding="utf-8")
+            tool("open_sheet", path=case.name, discard_unsaved=True)
+            for copy in (False, True):
+                if copy:
+                    path = f"solve-{name}-{tol}-copy.xmcd"
+                    tool("export_xmcd", path=path)
+                    tool("open_sheet", path=path, discard_unsaved=True)
+                tool("set_precision", precision=15)
+                for region, expected in checks:
+                    result = tool("get_region", region_id=str(region))
+                    assert abs(float(result["value"])-expected) < 1e-8, (name,result)
+                if name == "vector":
+                    csv = tool("export_csv", region_id="4", format="prn")["csv"]
+                    values = list(map(float,csv.splitlines()))
+                    assert len(values)==2 and max(abs(a-b) for a,b in zip(values,[3,5])) < 1e-8
+    print("Six extended Given/Find cases passed before and after reload.")
+    # The differential component uses linear interpolation. On this
+    # exponential trajectory the crossing time error scales as h²/8.
+    errors = {}
+    for n, tol, refs in [(100, "0.001", (.693149686100514,.692650400098363)),
+                         (100, "0.000000001", (.693147174211741,.693147315598592)),
+                         (1000,"0.000000001", (.693147176023302,.693147342936013))]:
+        xml = (solve_refs / "event.xmcd").read_text(encoding="utf-8")
+        xml = xml.replace('convergence-tolerance="0.001"',f'convergence-tolerance="{tol}"')
+        xml = xml.replace("<ml:real>100</ml:real>",f"<ml:real>{n}</ml:real>")
+        case = directory / f"event-{n}-{tol}.xmcd"
+        case.write_text(xml, encoding="utf-8")
+        tool("open_sheet", path=case.name, discard_unsaved=True)
+        tool("set_precision", precision=15)
+        for symbol, native in zip(("f","g"),refs):
+            result = tool("eval_expr", expression=f"ode_event({symbol}, 1) =", use_current_sheet=True)
+            hit = float(result["value"])
+            delta = abs(hit-math.log(2))
+            print(symbol, n, tol, "event",hit, "error",delta)
+            assert abs(hit-native)<max(float(tol), 1/(8*n*n)+2e-7)
+            assert delta < 1/(8*n*n)+1e-8
+            if n==1000:
+                assert delta < errors[symbol]/50
+            errors[symbol] = delta
     tool("new_sheet", discard_unsaved=True)
     print("Four Mathcad 15 worksheets: calculus, box constraints, BVP and DAE passed.")
 
@@ -576,7 +630,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
             send({"method": "notifications/initialized"})
             assert request("ping") == {}
             if not (exchange_only or numerics_only):
-                check_native_calculus(tool)
+                check_native_calculus(tool, directory)
                 check_native_lists(tool, directory)
                 check_native_inline(tool, directory)
                 tool("new_sheet")
@@ -609,7 +663,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
             if exchange_only or numerics_only:
                 scenario = check_exchange if exchange_only else check_numerics
                 if numerics_only:
-                    check_native_calculus(tool)
+                    check_native_calculus(tool, directory)
                 scenario(tool, directory)
                 if numerics_only:
                     check_numerical_parameters(tool)

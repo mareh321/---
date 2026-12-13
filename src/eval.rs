@@ -1200,6 +1200,9 @@ pub struct IntegralCall {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntegralMethod {
     Adaptive,
+    EqualInterval,
+    Infinite,
+    Oscillating,
     Romberg,
     Singular,
 }
@@ -1283,7 +1286,7 @@ pub struct SolveBlockExpr {
     pub mode: SolveMode,
     pub conjugate: bool,
     pub constraint_tolerance: Option<Expr>,
-    pub vars: Vec<(String, usize)>,
+    pub vars: Vec<(String, Expr)>,
     pub objective: Option<Expr>,
     pub constraints: Vec<(ConstraintKind, Expr)>,
 }
@@ -1571,8 +1574,8 @@ impl Expr {
                 }
             }
             Self::SolveBlock(sb) => {
-                for (_, idx) in &mut sb.vars {
-                    *idx += offset;
+                for (_, guess) in &mut sb.vars {
+                    guess.shift_refs(offset);
                 }
                 if let Some(obj) = &mut sb.objective {
                     obj.shift_refs(offset);
@@ -2140,7 +2143,13 @@ fn evaluate_integral(
     match (start, end) {
         (Finite(a), Finite(b)) => {
             check_finite_bounds(a, b)?;
-            if integral.method != IntegralMethod::Romberg {
+            if integral.method == IntegralMethod::Infinite {
+                return Err("integ: метод infinite требует бесконечного предела".into());
+            }
+            if matches!(
+                integral.method,
+                IntegralMethod::Adaptive | IntegralMethod::Singular
+            ) {
                 let points = integration_cuts(sample, a, b, integral.breakpoints.as_ref(), ctx)?;
                 if !points.is_empty() {
                     return split_integral(sample, a, b, points, tolerance, ctx);
@@ -2154,12 +2163,21 @@ fn evaluate_integral(
             }
             match integral.method {
                 IntegralMethod::Adaptive => numeric_integ(sample, a, b, tolerance, ctx),
+                IntegralMethod::EqualInterval | IntegralMethod::Oscillating => uniform_integral(
+                    sample,
+                    a,
+                    b,
+                    tolerance,
+                    integral.method == IntegralMethod::Oscillating,
+                    ctx,
+                ),
+                IntegralMethod::Infinite => unreachable!(),
                 IntegralMethod::Singular => singular_endpoints(sample, a, b, tolerance, ctx),
                 IntegralMethod::Romberg => romberg_integral(sample, a, b, tolerance, ctx),
             }
         }
         (Finite(a), Infinite { negative }) | (Infinite { negative }, Finite(a)) => {
-            let value = infinite_half(sample, a, negative, tolerance, ctx)?;
+            let value = infinite_half(sample, a, negative, tolerance, integral.method, ctx)?;
             if from_finite == negative {
                 value.reversed()
             } else {
@@ -2168,8 +2186,8 @@ fn evaluate_integral(
         }
         (Infinite { negative: left }, Infinite { negative: right }) if left != right => {
             let zero = Value::scalar(0.)?;
-            let negative = infinite_half(sample, zero, true, tolerance, ctx)?;
-            let positive = infinite_half(sample, zero, false, tolerance, ctx)?;
+            let negative = infinite_half(sample, zero, true, tolerance, integral.method, ctx)?;
+            let positive = infinite_half(sample, zero, false, tolerance, integral.method, ctx)?;
             let value = negative.plus(positive)?;
             if left {
                 Ok(value)
@@ -2294,12 +2312,16 @@ fn infinite_half(
     lower: Value,
     negative: bool,
     tolerance: f64,
+    method: IntegralMethod,
     ctx: &Context<'_>,
 ) -> Calc<Quadrature> {
     if lower.imaginary != 0. {
         return Err("integ: конечная граница должна быть действительной".into());
     }
     let direction = if negative { -1. } else { 1. };
+    if method == IntegralMethod::Oscillating {
+        return oscillating_tail(sample, lower, direction, tolerance, ctx);
+    }
     // Rational map from (0, 1) to a half-line. The Jacobian uses the
     // dimensions of the integration variable even when the anchor is zero.
     let result = transformed_integral(
@@ -2318,7 +2340,7 @@ fn infinite_half(
         ctx,
     );
     match result {
-        Err(err) if err == IMPROPER_DIVERGENCE => {
+        Err(err) if err == IMPROPER_DIVERGENCE && method == IntegralMethod::Adaptive => {
             oscillating_tail(sample, lower, direction, tolerance, ctx)
         }
         other => other,
@@ -2490,6 +2512,37 @@ fn integral_converges(answer: Value, prior: Value, scale: f64, tolerance: f64) -
     }
     let delta = answer.binary("minus", prior)?;
     Ok(delta.number.hypot(delta.imaginary) <= tolerance * scale)
+}
+
+// Explicit equal intervals use global mesh refinement. For oscillating
+// functions confirm the result on a non-nested grid to detect aliasing.
+fn uniform_integral(
+    sample: &mut impl FnMut(Value) -> Calc<Value>,
+    a: Value,
+    b: Value,
+    tolerance: f64,
+    oscillating: bool,
+    ctx: &Context<'_>,
+) -> Calc<Quadrature> {
+    let (mut previous, _) = gauss_integral(sample, a, b, 4, ctx)?;
+    let mut stable = false;
+    for level in 0..=9 {
+        let panels = 8 << level;
+        let (estimate, scale) = gauss_integral(sample, a, b, panels, ctx)?;
+        let converged = integral_converges(estimate, previous, scale, tolerance)?;
+        if stable && converged {
+            if !oscillating {
+                return Quadrature::refined(estimate, previous, scale);
+            }
+            let (check, weight) = gauss_integral(sample, a, b, panels + 1, ctx)?;
+            if integral_converges(check, estimate, weight, tolerance)? {
+                return Quadrature::refined(check, estimate, weight);
+            }
+        }
+        stable = converged;
+        previous = estimate;
+    }
+    Err("integ: на равномерной сетке интеграл не сошёлся".into())
 }
 
 fn numeric_integ(
@@ -6165,30 +6218,18 @@ fn optimize_builtin(
     f64_vec_to_datum(&sol, scalar_out)
 }
 
+impl SolveBlockExpr {
+    fn guess(&self, index: usize, ctx: &Context<'_>) -> Calc<Datum> {
+        self.vars[index].1.evaluate(ctx)
+    }
+}
+
+mod solve_unknowns;
+
 fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue> {
     if sb.vars.is_empty() {
         return Err("блок решения требует хотя бы одну искомую переменную".into());
     }
-    let mut x0 = Vec::with_capacity(sb.vars.len());
-    for (_, guess_idx) in &sb.vars {
-        let v = ctx.get(*guess_idx)?.scalar()?.real_scalar()?;
-        x0.push(v);
-    }
-    let scalar_out = x0.len() == 1;
-
-    let eval_with_vars = |expr: &Expr, x: &[f64]| -> Calc<f64> {
-        let mut locals = ctx.locals.to_vec();
-        for ((name, _), &val) in sb.vars.iter().zip(x) {
-            set_local(&mut locals, name, Value::scalar(val)?.into());
-        }
-        expr.evaluate(&Context {
-            locals: &locals,
-            ..*ctx
-        })?
-        .scalar()?
-        .real_scalar()
-    };
-
     let tolerance = sb
         .constraint_tolerance
         .as_ref()
@@ -6201,43 +6242,28 @@ fn eval_solve_block(sb: &SolveBlockExpr, ctx: &Context<'_>) -> Calc<CachedValue>
         })
         .transpose()?;
     match sb.mode {
-        SolveMode::Find | SolveMode::Minerr => {
-            if sb.constraints.is_empty() {
-                return Err(
-                    "блок Given … Find требует хотя бы одно уравнение или ограничение".into(),
-                );
-            }
-            let mut residuals = |x: &[f64]| -> Calc<Vec<f64>> {
-                sb.constraints
-                    .iter()
-                    .map(|(kind, expr)| {
-                        let error = eval_with_vars(expr, x)?;
-                        Ok(match kind {
-                            ConstraintKind::Eq => error,
-                            ConstraintKind::Le => error.max(0.0),
-                            ConstraintKind::Ge => (-error).max(0.0),
-                        })
-                    })
-                    .collect()
-            };
-            let sol = solve_lm(&mut residuals, &x0, false, ctx)?;
-            let errors = residuals(&sol)?;
-            if let Some(tolerance) = tolerance {
-                let max_error = errors.iter().copied().map(f64::abs).fold(0., f64::max);
-                if max_error > tolerance {
-                    return Err(format!(
-                        "решатель не сошёлся (макс. невязка {max_error:.2e} выше CTOL={tolerance:.2e}); уточните начальное приближение или используйте minerr"
-                    ));
-                }
-            }
-            let norm = errors.into_iter().fold(0., f64::hypot);
-            Ok(CachedValue {
-                datum: f64_vec_to_datum(&sol, scalar_out)?,
-                solver_error: Some(Value::scalar(norm)?),
-                outputs: Vec::new(),
-            })
-        }
+        SolveMode::Find | SolveMode::Minerr => solve_unknowns::solve(sb, ctx, tolerance),
         SolveMode::Minimize | SolveMode::Maximize => {
+            let mut x0 = Vec::with_capacity(sb.vars.len());
+            for i in 0..sb.vars.len() {
+                let v = sb.guess(i, ctx)?.scalar()?.real_scalar()?;
+                x0.push(v);
+            }
+            let scalar_out = x0.len() == 1;
+
+            let eval_with_vars = |expr: &Expr, x: &[f64]| -> Calc<f64> {
+                let mut locals = ctx.locals.to_vec();
+                for ((name, _), &val) in sb.vars.iter().zip(x) {
+                    set_local(&mut locals, name, Value::scalar(val)?.into());
+                }
+                expr.evaluate(&Context {
+                    locals: &locals,
+                    ..*ctx
+                })?
+                .scalar()?
+                .real_scalar()
+            };
+
             let obj = sb
                 .objective
                 .as_ref()

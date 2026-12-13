@@ -768,6 +768,7 @@ fn compile_solve_block<'a, 'input>(
     operator: Xml<'a, 'input>,
     args: &[Xml<'a, 'input>],
     raw_constraints: &[PendingConstraint<'a, 'input>],
+    params: &[String],
     names: &HashMap<String, NameRef>,
     deps: &mut Vec<usize>,
     defaults: &WorksheetDefaults,
@@ -818,13 +819,20 @@ fn compile_solve_block<'a, 'input>(
     let mut var_names = Vec::with_capacity(var_nodes.len());
     for &vn in var_nodes {
         let name = identifier(vn)?;
-        let Some(&NameRef::Value(guess_idx)) = names.get(&name) else {
+        if var_names.contains(&name) {
+            return Err(format!("повторяющаяся неизвестная {name}"));
+        }
+        let guess = if let Some(i) = params.iter().position(|p| p == &name) {
+            Expr::Param(i)
+        } else if let Some(&NameRef::Value(index)) = names.get(&name) {
+            deps.push(index);
+            Expr::Ref(index)
+        } else {
             return Err(format!(
                 "задайте начальное приближение {name} выше блока Given"
             ));
         };
-        deps.push(guess_idx);
-        vars.push((name.clone(), guess_idx));
+        vars.push((name.clone(), guess));
         var_names.push(name);
     }
     let mut compiler = Compiler {
@@ -839,18 +847,18 @@ fn compile_solve_block<'a, 'input>(
                 let call_args = var_names.iter().map(|v| Expr::Local(v.clone())).collect();
                 Some(Expr::Call(NameRef::Value(fn_idx), call_args))
             } else {
-                Some(compiler.expression_with_locals(node, &var_names)?)
+                Some(compiler.expression_with_locals(node, &var_names, params)?)
             }
         } else {
-            Some(compiler.expression_with_locals(node, &var_names)?)
+            Some(compiler.expression_with_locals(node, &var_names, params)?)
         }
     } else {
         None
     };
     let mut constraints = Vec::with_capacity(raw_constraints.len());
     for &(ckind, lhs, rhs) in raw_constraints {
-        let l = compiler.expression_with_locals(lhs, &var_names)?;
-        let r = compiler.expression_with_locals(rhs, &var_names)?;
+        let l = compiler.expression_with_locals(lhs, &var_names, params)?;
+        let r = compiler.expression_with_locals(rhs, &var_names, params)?;
         constraints.push((ckind, Expr::Builtin("minus".into(), vec![l, r])));
     }
     let constraint_tolerance = (mode == SolveMode::Find
@@ -1656,19 +1664,30 @@ impl Sheet {
                                 if let Some((mode, op, args)) = extract_solve_call(*expr) {
                                     let raw_c = pending_solve.take().unwrap_or_default();
                                     sets_solver_error =
-                                        matches!(mode, SolveMode::Find | SolveMode::Minerr);
-                                    if matches!(target, parse::Target::Variable(_)) {
+                                        matches!(target, parse::Target::Variable(_))
+                                            && matches!(mode, SolveMode::Find | SolveMode::Minerr);
+                                    let mut compile = |params: &[String]| {
                                         compile_solve_block(
                                             mode,
                                             op,
                                             &args,
                                             &raw_c,
+                                            params,
                                             names,
                                             &mut deps,
                                             &self.defaults,
                                         )
-                                    } else {
-                                        Err("не поддерживается параметризованный или индексированный результат блока Given".into())
+                                    };
+                                    match target {
+                                        parse::Target::Variable(_)=>compile(&[]),
+                                        parse::Target::Function(_,params)=>params.and_then(|params|{
+                                            if params.len()>32 || params.iter().enumerate().any(|(i,p)|params[..i].contains(p)) {
+                                                return Err("слишком много или повторяющиеся аргументы функции".into());
+                                            }
+                                            let body=compile(&params)?;
+                                            Ok(Expr::Function(std::sync::Arc::new(Function{params,body})))
+                                        }),
+                                        _=>Err("не поддерживается индексированный результат блока Given".into())
                                     }
                                 } else {
                                     let mut compiler = Compiler {
@@ -1728,6 +1747,7 @@ impl Sheet {
                                         op,
                                         &args,
                                         &raw_c,
+                                        &[],
                                         names,
                                         &mut deps,
                                         &self.defaults,
@@ -3886,6 +3906,53 @@ mod tests {
         let pair = sheet.datum_for_export(7).unwrap().vector_values().unwrap();
         assert!((pair[0].number - std::f64::consts::FRAC_PI_2).abs() < 1e-8);
         assert!(pair[1].number >= 0. && pair[1].number < 1e-8);
+    }
+
+    #[test]
+    fn native_calculus_explicit_quadrature_methods() {
+        // Mathcad 15, TOL=0.001. Check the forced method separately from
+        // the cached algorithm hint that accompanies automatic selection.
+        let evaluate = |method: &str, body: &str, end: &str, auto: bool| {
+            let xml = format!(
+                r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30"
+              xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+              <region region-id="1" top="1"><math><m:eval><m:apply>
+                <m:integral auto-algorithm="{auto}" algorithm="{method}"/>
+                <m:lambda><m:boundVars><m:id>x</m:id></m:boundVars>{body}</m:lambda>
+                <m:bounds><m:real>0</m:real>{end}</m:bounds>
+              </m:apply></m:eval></math></region></regions></worksheet>"#
+            );
+            let mut sheet = Sheet::import(&xml).unwrap();
+            sheet.full();
+            sheet
+                .datum_for_export(0)?
+                .scalar()
+                .map(|value| value.number)
+        };
+        let one = "<m:real>1</m:real>";
+        let square = "<m:apply><m:pow/><m:id>x</m:id><m:real>2</m:real></m:apply>";
+        let sine = "<m:apply><m:id>sin</m:id><m:id>x</m:id></m:apply>";
+        let sinc = format!("<m:apply><m:div/>{sine}<m:id>x</m:id></m:apply>");
+        let decay = "<m:apply><m:id>exp</m:id><m:apply><m:neg/><m:id>x</m:id></m:apply></m:apply>";
+        for (method, body, end, expected) in [
+            ("equal-interval", square, one, 1. / 3.),
+            ("oscillating", sine, "<m:real>2</m:real>", 1.41614683654715),
+            (
+                "oscillating",
+                sinc.as_str(),
+                "<m:real>100</m:real>",
+                1.56222546501198,
+            ),
+            ("infinite", decay, "<m:id>∞</m:id>", 0.999999999701826),
+        ] {
+            let got = evaluate(method, body, end, false).unwrap();
+            assert!((got - expected).abs() < 1e-5, "{method} {got}");
+        }
+        assert!(evaluate("infinite", square, one, false)
+            .unwrap_err()
+            .contains("бесконечного"));
+        assert!(evaluate("unsupported", square, one, false).is_err());
+        assert!((evaluate("infinite", square, one, true).unwrap() - 1. / 3.).abs() < 1e-10);
     }
 
     #[test]
@@ -6862,6 +6929,37 @@ mod tests {
         }
         assert!(sheet.display(3).unwrap_err().contains("итераций"));
         assert_eq!(sheet.display(4).unwrap(), "3");
+    }
+
+    #[test]
+    fn given_parametric_solvers_preserve_scope_and_branch() {
+        for (xml, expected) in [
+            (
+                include_str!("../fixtures/mathcad15-solve-reference/params.xmcd"),
+                &[(4, 3.), (5, 5.), (11, 6.)][..],
+            ),
+            (
+                include_str!("../fixtures/mathcad15-solve-reference/local.xmcd"),
+                &[(4, 10.), (5, 16.)][..],
+            ),
+            (
+                include_str!("../fixtures/mathcad15-solve-reference/seed.xmcd"),
+                &[(4, 3.), (5, -3.)][..],
+            ),
+        ] {
+            for tol in ["0.001", "0.000000001"] {
+                let doc = xml.replace(
+                    r#"convergence-tolerance="0.001""#,
+                    &format!(r#"convergence-tolerance="{tol}""#),
+                );
+                let mut sheet = Sheet::import(&doc).unwrap();
+                sheet.full();
+                for &(i, target) in expected {
+                    let actual = sheet.display(i).unwrap().parse::<f64>().unwrap();
+                    assert!((actual - target).abs() < 1e-8, "{i}: {actual}");
+                }
+            }
+        }
     }
 
     #[test]
