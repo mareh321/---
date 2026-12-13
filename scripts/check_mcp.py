@@ -108,6 +108,12 @@ def check_numerics(tool, directory):
         "wave(x) := sin(x)/x",
         "integ(wave, 0, inf) =",
         "integ_estimate(wave, 0, inf) =",
+        "TOL := 0.000000001",
+        "D(t,Y) := [Y[1]; -Y[0]]",
+        "trajectory := Adams([0;1], 0, 1, 10, D)",
+        "trajectory[5,0] =",
+        "trajectory[10,1] =",
+        "trajectory[10,2] =",
     ):
         region = tool("insert_region", kind="formula", formula=formula)["region"]
         ids[formula] = region["region_id"]
@@ -129,6 +135,18 @@ def check_numerics(tool, directory):
         pair = value("integ_estimate(peak, 0, 1, split) =")
         integral, delta = map(float, pair.splitlines())
         assert abs(integral - expected) < 1e-8 and 0 <= delta < 1e-6, pair
+        import math
+        table = value("trajectory := Adams([0;1], 0, 1, 10, D)")
+        rows = table.splitlines()
+        assert len(rows) == 11, table
+        for index, row in enumerate(rows):
+            t, position, speed = map(float, row.split())
+            assert abs(t - index / 10) < 1e-12
+            assert abs(position - math.sin(t)) < 1e-8, row
+            assert abs(speed - math.cos(t)) < 1e-8, row
+        assert float(value("trajectory[5,0] =")) == 0.5
+        assert abs(float(value("trajectory[10,1] =")) - 0.8414709848078965) < 1e-8
+        assert abs(float(value("trajectory[10,2] =")) - 0.5403023058681398) < 1e-8
         wave = float(value("integ(wave, 0, inf) ="))
         oscillatory = value("integ_estimate(wave, 0, inf) =")
         integral, delta = map(float, oscillatory.splitlines())

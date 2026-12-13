@@ -4119,6 +4119,58 @@ mod tests {
 
     #[cfg(feature = "mcp")]
     #[test]
+    fn adams_table_preserves_grid_and_refines_with_tol() {
+        let mut sheet = integral_test_sheet(&[
+            "TOL := 0.1",
+            "D(t,Y) := Y[0]",
+            "A := Adams(1, 0, 1, 4, D)",
+            "B := Adams(1, 1, 0, 1, D)",
+            "endval := A[4,1]",
+            "back := B[1,1]",
+            "mid := A[2,0]",
+            "outside := A[5,0]",
+        ]);
+        let number = |s: &Sheet, i| s.datum_for_export(i).unwrap().scalar().unwrap().number;
+        let loose = (number(&sheet, 4) - std::f64::consts::E).abs();
+        assert!(loose < 0.001);
+        assert_eq!(number(&sheet, 6), 0.5);
+        assert!(sheet.display(7).is_err());
+        sheet.set(0, Some(1e-10), None).unwrap();
+        sheet.incremental();
+        let strict = (number(&sheet, 4) - std::f64::consts::E).abs();
+        assert!(strict < loose && strict < 1e-9);
+        assert!((number(&sheet, 5) - (-1_f64).exp()).abs() < 1e-9);
+        sheet.set(0, Some(0.), None).unwrap();
+        sheet.incremental();
+        assert!(sheet.display(2).unwrap_err().contains("TOL"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn adams_table_coupled_system_and_dimensional_state() {
+        let sheet = integral_test_sheet(&[
+            "TOL := 0.000000001",
+            "D(t,Y) := [Y[1]; -Y[0]]",
+            "A := Adams([0;1], 0, 1, 10, D)",
+            "position := A[10,1]",
+            "speed := A[10,2]",
+            "V(t,Y) := 2*m/s",
+            "B := Adams(3*m, 1*s, 4*s, 5, V)",
+            "distance := B[5,1]",
+            "time := B[5,0]",
+            "bad := Adams(1,0,1,0,V)",
+        ]);
+        for (index, expected) in [(3, 1_f64.sin()), (4, 1_f64.cos())] {
+            let got = sheet.datum_for_export(index).unwrap().scalar().unwrap();
+            assert!((got.number - expected).abs() < 1e-8, "{got}");
+        }
+        assert_eq!(sheet.display(7).unwrap(), "9 m");
+        assert_eq!(sheet.display(8).unwrap(), "4 s");
+        assert!(sheet.display(9).is_err());
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
     fn mathcad_ode_tables_follow_tol_and_accept_scalar_initial_value() {
         let formulas = [
             "TOL := 0.1",

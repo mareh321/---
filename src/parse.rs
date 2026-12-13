@@ -1135,7 +1135,7 @@ impl Compiler<'_> {
                             self.defaults.directory.clone(),
                         ));
                     }
-                    if matches!(name.as_str(), "Rkadapt" | "rkadapt") && args.len() == 5 {
+                    if matches!(name.as_str(), "Rkadapt" | "rkadapt" | "Adams") && args.len() == 5 {
                         args.push(self.resolve_name("TOL".into(), params, locals)?);
                     }
                 } else if matches!(name.as_str(), "matcol" | "matrow") && args.len() == 2 {

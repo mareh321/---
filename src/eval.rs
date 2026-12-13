@@ -3832,6 +3832,98 @@ fn advance_radau(
     Ok(y)
 }
 
+/// Fourth-order Adams–Bashforth predictor / Adams–Moulton corrector.
+/// Refine internal steps in pairs of runs, keeping the requested output grid.
+fn adams_table(
+    function: &Function,
+    start: Value,
+    initial: &Datum,
+    end: Value,
+    steps: usize,
+    tolerance: f64,
+    ctx: &Context<'_>,
+) -> Calc<Datum> {
+    if start.imaginary != 0. || end.imaginary != 0. || !start.compatible(end) {
+        return Err("Adams: пределы должны быть действительными и одной размерности".into());
+    }
+    if !(1..=20_000).contains(&steps) {
+        return Err("Adams: число интервалов должно быть от 1 до 20000".into());
+    }
+    if tolerance <= 0. {
+        return Err("Adams: TOL должен быть положительным числом".into());
+    }
+    let initial = ode_column(initial.clone())?;
+    let cols = 1 + ode_components(&initial)?.len();
+    let rows = steps + 1;
+    if rows * cols > MAX_CELLS {
+        return Err("Adams: слишком большая результирующая таблица".into());
+    }
+    let mut sample = |t: Value, y: &Datum| {
+        ctx.spend(cols)?;
+        ode_column(call_binary(function, t.into(), y.clone(), ctx)?)
+    };
+    let mut previous: Vec<Value> = Vec::new();
+    let mut subdivisions = 4_usize.div_ceil(steps);
+    while subdivisions * steps <= 200_000 {
+        let count = steps * subdivisions;
+        let h = start.with_number((end.number - start.number) / count as f64)?;
+        let mut y = initial.clone();
+        let mut t = start;
+        let mut table = Vec::with_capacity(rows * cols);
+        table.push(start);
+        table.extend_from_slice(ode_components(&y)?);
+        let mut history = std::collections::VecDeque::with_capacity(4);
+        for i in 1..=count {
+            let next = if i == count {
+                end
+            } else {
+                start.with_number(start.number + i as f64 * h.number)?
+            };
+            if start.number != end.number && next.number == t.number {
+                return Err("Adams: шаг неразличим при заданной точности".into());
+            }
+            history.push_front(sample(t, &y)?);
+            if history.len() < 4 {
+                y = ode_rk4_step(&mut sample, t, &y, h)?;
+            } else {
+                let mut predicted = y.clone();
+                for (slope, weight) in history.iter().zip([55., -59., 37., -9.]) {
+                    predicted =
+                        ode_add_scaled(&predicted, slope, h.multiply_number(weight / 24.)?)?;
+                }
+                let future = sample(next, &predicted)?;
+                y = ode_add_scaled(&y, &future, h.multiply_number(9. / 24.)?)?;
+                for (slope, weight) in history.iter().zip([19., -5., 1.]) {
+                    y = ode_add_scaled(&y, slope, h.multiply_number(weight / 24.)?)?;
+                }
+                history.pop_back();
+            }
+            t = next;
+            if i % subdivisions == 0 {
+                table.push(t);
+                table.extend_from_slice(ode_components(&y)?);
+            }
+        }
+        if !previous.is_empty() {
+            let mut max_error = 0_f64;
+            for (i, (&fine, &coarse)) in table.iter().zip(&previous).enumerate() {
+                if i % cols != 0 {
+                    let delta = fine.binary("minus", coarse)?.magnitude();
+                    max_error = max_error.max(delta / fine.magnitude().max(1.) / 15.);
+                }
+            }
+            if max_error <= tolerance {
+                return Ok(Datum::Matrix(Arc::new(Matrix::from_values(
+                    rows, cols, table,
+                )?)));
+            }
+        }
+        previous = table;
+        subdivisions *= 2;
+    }
+    Err("Adams: не удалось достичь TOL на внутренней сетке".into())
+}
+
 fn solve_ode(
     function: &Function,
     x0: Value,
@@ -5248,6 +5340,10 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             OdeOutput::MathcadTable(OdeMethod::Fixed),
             ctx,
         ),
+        (
+            "Adams",
+            [y0, Datum::Scalar(x0), Datum::Scalar(x1), Datum::Scalar(n), Datum::Function(f), Datum::Scalar(tol)],
+        ) => adams_table(f, *x0, y0, *x1, index(*n, 0.)?, tol.real_scalar()?, ctx),
         (
             "Rkadapt" | "rkadapt",
             [y0, Datum::Scalar(x0), Datum::Scalar(x1), Datum::Scalar(n), Datum::Function(f), Datum::Scalar(tol)],
