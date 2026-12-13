@@ -1133,6 +1133,7 @@ pub enum Expr {
     Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
     Function(Arc<Function>),
     Call(NameRef, Vec<Expr>),
+    Invoke(Box<Expr>, Vec<Expr>),
     ReadTable(TableRead, Box<Expr>, Option<Arc<Path>>),
     WriteTable(Box<(TableWrite, Expr, Expr)>, Option<Arc<Path>>),
     Matrix(usize, usize, Vec<Expr>),
@@ -1472,6 +1473,12 @@ impl Expr {
                     inner.body.shift_refs(offset);
                 }
             }
+            Self::Invoke(callee, args) => {
+                callee.shift_refs(offset);
+                for arg in args {
+                    arg.shift_refs(offset);
+                }
+            }
             Self::Call(reference, args) => {
                 *reference = reference.shifted(offset);
                 for arg in args {
@@ -1669,25 +1676,9 @@ impl Expr {
                     NameRef::Value(index) => ctx.get(*index)?,
                     other => other.read(ctx.entry(other.index())?)?,
                 };
-                let Datum::Function(function) = value else {
-                    return Err("имя не является функцией".into());
-                };
-                if args.len() != function.params.len() || ctx.call_depth >= 32 {
-                    return Err(
-                        "неверное число аргументов или слишком много вложенных вызовов".into(),
-                    );
-                }
-                let params = args
-                    .iter()
-                    .map(|arg| arg.evaluate(ctx))
-                    .collect::<Calc<Vec<_>>>()?;
-                function.body.evaluate(&Context {
-                    params: &params,
-                    locals: &[],
-                    call_depth: ctx.call_depth + 1,
-                    ..*ctx
-                })
+                invoke_function(value, args, ctx)
             }
+            Self::Invoke(callee, args) => invoke_function(callee.evaluate(ctx)?, args, ctx),
             Self::Builtin(op, args) if args.len() == 1 => {
                 builtin(op, &[args[0].evaluate(ctx)?], ctx)
             }
@@ -1859,6 +1850,25 @@ impl CalculusExpr {
     }
 }
 
+fn invoke_function(value: Datum, args: &[Expr], ctx: &Context<'_>) -> Calc<Datum> {
+    let Datum::Function(function) = value else {
+        return Err("имя не является функцией".into());
+    };
+    if args.len() != function.params.len() || ctx.call_depth >= 32 {
+        return Err("неверное число аргументов или слишком много вложенных вызовов".into());
+    }
+    let params = args
+        .iter()
+        .map(|arg| arg.evaluate(ctx))
+        .collect::<Calc<Vec<_>>>()?;
+    function.body.evaluate(&Context {
+        params: &params,
+        locals: &[],
+        call_depth: ctx.call_depth + 1,
+        ..*ctx
+    })
+}
+
 fn call_unary(function: &Function, x: Value, ctx: &Context<'_>) -> Calc<Value> {
     if function.params.len() != 1 || ctx.call_depth >= 32 {
         return Err("требуется функция одного аргумента".into());
@@ -2004,7 +2014,7 @@ fn numeric_diff(
         _ => return Err("diff: порядок производной должен быть целым числом от 1 до 8".into()),
     };
 
-    if order > 5. {
+    if order >= 5. {
         return high_derivative(sample, x0, coefficients, ctx);
     }
 
@@ -6830,6 +6840,7 @@ mod tests {
         let power = |n| Expr::Builtin("pow".into(), vec![Expr::Param(0), v(n)]);
         let metre = Value::constant("m").unwrap();
         for (n, factorial, sine) in [
+            (5., 120., 1_f64.cos()),
             (6., 720., -1_f64.sin()),
             (7., 5040., -1_f64.cos()),
             (8., 40320., 1_f64.sin()),
@@ -6850,7 +6861,7 @@ mod tests {
         assert!((length.number - 5040.).abs() < 1e-4);
         let logarithm = diff(unary("ln"), v(5.), 6.).unwrap().number;
         assert!((logarithm + 120. / 5_f64.powi(6)).abs() < 1e-6);
-        for n in [6., 7., 8.] {
+        for n in [5., 6., 7., 8.] {
             assert!(diff(unary("abs"), v(0.), n)
                 .unwrap_err()
                 .contains("точность"));

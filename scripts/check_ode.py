@@ -261,5 +261,55 @@ with tempfile.TemporaryDirectory(prefix="list-calculus-") as work:
             actual = tool("get_region", region_id=region)
             assert "не достигнут" in str(actual), actual
         print("Saved event expressions: direction, endpoint, missed levels, and independent result passed.")
+        # Mathcad 15, COM 14.1.5.594. See docs/HANDOFF.md, release 0.6.79.
+        refs = Path(__file__).resolve().parents[1] / "fixtures/mathcad15-ode-reference"
+        source = base / "Calculus_DEs/odeqs1.xmcd"
+        original = hashlib.sha256(source.read_bytes()).digest()
+        tool("open_sheet", path=str(source))
+        tool("set_precision", precision=15)
+
+        def number(region):
+            data = tool("get_region", region_id=str(region))
+            return float(data["value"])
+
+        expected = [tuple(map(float, line.split())) for line in
+                    (refs / "adams.tsv").read_text(encoding="ascii").splitlines()]
+        actual = table("197")
+        assert len(actual) == len(expected) == 1001 and all(len(row) == 2 for row in actual)
+        dt, dy = [max(abs(a[j]-b[j]) for a,b in zip(actual, expected)) for j in (0,1)]
+        assert dt < 1e-10 and dy < 1e-5, (dt, dy)
+        assert abs(number(325) - 1.79779423003536) < 5e-5 and number(330) == number(325)
+        print(f"Native Adams 1001 rows: max time error {dt:.3g}, state error {dy:.3g}")
+
+        # Inject probes only into a temporary copy. Keep the original solution blocks.
+        raw = source.read_text(encoding="utf-8-sig")
+        points = ("0", "0.125", "1.234", "5", "15", "25")
+        probes = []
+        for fn in ("y", "yk05", "yk10", "fy"):
+            op = f"<ml:id>{fn}</ml:id>"
+            if fn == "fy":
+                op = f"<ml:apply>{op}<ml:real>0.5</ml:real></ml:apply>"
+            for t in points:
+                i = len(probes)
+                probes.append(f'<region region-id="{1000+i}" left="36" top="{4000+45*i}">'
+                              f'<math><ml:eval><ml:apply fixity="prefix">{op}<ml:parens>'
+                              f'<ml:real>{t}</ml:real></ml:parens></ml:apply></ml:eval></math></region>')
+        assert raw.count("</regions>") == 1
+        path = Path(work) / "probe-odeqs1.xmcd"
+        path.write_text(raw.replace("</regions>", "".join(probes)+"</regions>"), encoding="utf-8")
+        tool("open_sheet", path=path.name, discard_unsaved=True)
+        tool("set_precision", precision=15)
+        expected = [float(line.split()[1]) for line in
+                    (refs / "samples.tsv").read_text(encoding="ascii").splitlines()]
+        assert len(expected) == len(probes) == 24
+        samples = [number(1000+i) for i in range(24)]
+        assert samples[:6] == samples[12:18] and samples[6:12] == samples[18:]
+        error = max(abs(a-b) for a,b in zip(samples, expected))
+        assert error < 5e-5, error
+        tool("export_xmcd", path="prefix-copy.xmcd")
+        tool("open_sheet", path="prefix-copy.xmcd")
+        assert samples == [number(1000+i) for i in range(24)]
+        assert hashlib.sha256(source.read_bytes()).digest() == original
+        print(f"Native Odesolve: 24 samples, nested calls and reload passed, max error {error:.3g}")
         server.stdin.close()
         assert server.wait(timeout=10) == 0

@@ -1006,6 +1006,15 @@ impl Compiler<'_> {
                         Box::new(self.origin()),
                     ));
                 }
+                // Mathcad stores fy(k)(t) as an apply whose operator is itself an apply.
+                if named(operator, ML, "apply") {
+                    let callee = self.compile(operator, params, locals, depth + 1)?;
+                    let arguments = args
+                        .into_iter()
+                        .map(|arg| self.compile(arg, params, locals, depth + 1))
+                        .collect::<Calc<Vec<_>>>()?;
+                    return Ok(Expr::Invoke(Box::new(callee), arguments));
+                }
                 let is_call = named(operator, ML, "id");
                 let name = if is_call {
                     identifier(operator)?

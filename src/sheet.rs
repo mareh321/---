@@ -717,9 +717,6 @@ fn compile_ode_block<'a, 'i>(
     if !equations.is_empty() || algebraic.next().is_some() {
         return Err("Odesolve: уравнения должны соответствовать указанным именам функций".into());
     }
-    if !initial_conditions.is_empty() {
-        return Err("Odesolve: лишнее начальное условие".into());
-    }
     let intervals = optional_steps
         .first()
         .map(|&steps| compiler.expression_with_params(steps, &params))
@@ -728,10 +725,18 @@ fn compile_ode_block<'a, 'i>(
     let prescribed = crate::eval::Prescribed::detect(&rhs, &algebraic_slots, &result_slots);
     if let Some((name, order)) = missing_initial {
         if prescribed.is_none() {
+            let extra = if initial_conditions.is_empty() {
+                ""
+            } else {
+                ", также есть лишнее начальное условие"
+            };
             return Err(format!(
-                "Odesolve: нет начального условия для {name} порядка {order}"
+                "Odesolve: нет начального условия для {name} порядка {order}{extra}"
             ));
         }
+    }
+    if !initial_conditions.is_empty() {
+        return Err("Odesolve: лишнее начальное условие".into());
     }
     let body = Expr::OdeBlock(std::sync::Arc::new(OdeBlock {
         prescribed,
@@ -4543,6 +4548,29 @@ mod tests {
         assert!(sheet.display(6).unwrap_err().contains("монотонным"));
         assert_eq!(sheet.display(7).unwrap(), "0.5");
         assert_eq!(sheet.display(8).unwrap(), "0");
+    }
+
+    #[test]
+    fn native_ode_prefix_call_matches_named_solution_and_tracks_dependencies() {
+        let xml=include_str!("../fixtures/ode-parameters.xmcd").replace("</regions>",r#"
+            <region region-id="11" top="495"><math><m:eval><m:apply fixity="prefix">
+                <m:apply><m:id>fy</m:id><m:id>k</m:id></m:apply><m:parens><m:real>1</m:real></m:parens>
+            </m:apply></m:eval></math></region>
+            <region region-id="12" top="540"><math><m:eval><m:apply fixity="prefix">
+                <m:apply><m:id>g</m:id><m:real>1</m:real></m:apply><m:parens><m:real>0</m:real></m:parens>
+            </m:apply></m:eval></math></region></regions>"#);
+        let mut sheet = Sheet::import(&xml).unwrap();
+        sheet.full();
+        let value = |s: &Sheet, i| s.datum_for_export(i).unwrap().scalar().unwrap().number;
+        assert_eq!(value(&sheet, 8), value(&sheet, 10));
+        assert!(sheet
+            .display(11)
+            .unwrap_err()
+            .contains("не является функцией"));
+        sheet.set(0, Some(2.), None).unwrap();
+        sheet.incremental();
+        assert_eq!(value(&sheet, 8), value(&sheet, 10));
+        assert!((value(&sheet, 10) - (1. - (-2_f64).exp())).abs() < 1e-5);
     }
 
     #[test]

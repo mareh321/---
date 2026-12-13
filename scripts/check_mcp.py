@@ -83,6 +83,30 @@ def check_exchange(tool, directory):
     assert tool("get_region", region_id="3")["value"] == "30"
 
 
+def check_native_calculus(tool):
+    import math
+    refs = Path(__file__).resolve().parents[1] / "fixtures/mathcad15-ode-reference"
+    # Errors for orders above five and the sinc tail in Mathcad 15 are
+    # intentional. Use analytic values for these List extensions.
+    cases = {
+        "analysis": [(2, 119.999999964829, 1e-5), (3, 720, 1e-4), (4, 5040, 1e-3),
+                     (5, 40320, 1e-2), (6, 4, 1e-6), (7, math.pi/2, 1e-4),
+                     (8, 0.499999999986754, 1e-5)],
+        "box": [(7, 2.000003, 1e-5), (12, 2.000003, 1e-5)],
+        "bvp-endpoints": [(8, 0, 1e-9), (9, .75, 1e-9), (10, 1., 1e-9)],
+        "dae-explicit": [(6, .73575911437723274, 1e-6), (7, .54134147438973845, 1e-6)],
+    }
+    for name, checks in cases.items():
+        tool("open_sheet", path=str(refs / f"{name}.xmcd"), discard_unsaved=True)
+        tool("set_precision", precision=15)
+        for region, expected, tolerance in checks:
+            data = tool("get_region", region_id=str(region))
+            actual = float(data["value"])
+            assert abs(actual-expected) < tolerance, (name, region, actual, expected)
+    tool("new_sheet", discard_unsaved=True)
+    print("Four Mathcad 15 worksheets: calculus, box constraints, BVP and DAE passed.")
+
+
 def check_numerics(tool, directory):
     tool("new_sheet")
     ids = {}
@@ -550,6 +574,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
             send({"method": "notifications/initialized"})
             assert request("ping") == {}
             if not (exchange_only or numerics_only):
+                check_native_calculus(tool)
                 check_native_lists(tool, directory)
                 check_native_inline(tool, directory)
                 tool("new_sheet")
@@ -581,6 +606,8 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
 
             if exchange_only or numerics_only:
                 scenario = check_exchange if exchange_only else check_numerics
+                if numerics_only:
+                    check_native_calculus(tool)
                 scenario(tool, directory)
                 if numerics_only:
                     check_numerical_parameters(tool)
