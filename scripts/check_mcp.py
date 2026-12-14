@@ -640,7 +640,24 @@ def check_native_lists(tool, directory):
     print("Mathcad lists: bullets and numbering survived XMCD reload and HTML export.")
 
 
-def check(binary, directory, include_pdf, exchange_only=False, numerics_only=False):
+def check_symbolic(tool, directory):
+    """SYM-01: an XMCD round trip must keep rational coefficients and exclusions."""
+    filename = "symbolic-exact.xmcd"
+    source = Path(__file__).resolve().parents[1] / "fixtures" / filename
+    shutil.copyfile(source, directory / filename)
+    expected = ["1/2", "2·x / 3 + x^2 + 1/9", "1  [y ≠ 0]", "x^(-1/2)  [x > 0]",
+                "0  [y ≠ 0]", "5/2", "1/10000000000000", "1", "1  [x − 1 ≠ 0]"]
+    for path in (filename, "symbolic-copy.xmcd"):
+        if path != filename:
+            tool("export_xmcd", path=path)
+        tool("open_sheet", path=path, discard_unsaved=True)
+        for i, value in enumerate(expected, 1):
+            actual = tool("get_region", region_id=str(i))
+            assert actual.get("value") == value, (path, i, actual)
+    assert source.read_bytes() == (directory / filename).read_bytes()
+
+
+def check(binary, directory, include_pdf, exchange_only=False, numerics_only=False, symbolic_only=False):
     with subprocess.Popen(
         [str(binary)],
         cwd=directory,
@@ -690,7 +707,7 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
             assert init["protocolVersion"] == "2025-11-25"
             send({"method": "notifications/initialized"})
             assert request("ping") == {}
-            if not (exchange_only or numerics_only):
+            if not (exchange_only or numerics_only or symbolic_only):
                 check_native_calculus(tool, directory)
                 check_native_lists(tool, directory)
                 check_native_inline(tool, directory)
@@ -721,8 +738,10 @@ def check(binary, directory, include_pdf, exchange_only=False, numerics_only=Fal
             assert required <= tools, f"Missing MCP tools: {sorted(required - tools)}"
             assert len(request("resources/list")["resources"]) == 3
 
-            if exchange_only or numerics_only:
+            if exchange_only or numerics_only or symbolic_only:
                 scenario = check_exchange if exchange_only else check_numerics
+                if symbolic_only:
+                    scenario = check_symbolic
                 if numerics_only:
                     check_native_calculus(tool, directory)
                 scenario(tool, directory)
@@ -871,12 +890,15 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--exchange-only", action="store_true", help="only run IO-02 and QA-04")
     mode.add_argument("--numerics-only", action="store_true", help="only run the A02 worksheet round trip")
+    mode.add_argument("--symbolic-only", action="store_true", help="only run the A03 symbolic round trip")
     mode.add_argument("--pdf", action="store_true", help="also test real browser PDF export")
     args = parser.parse_args()
     executable = args.executable.resolve(strict=True)
     with TemporaryDirectory(prefix="list-mcp-check-") as scratch:
-        check(executable, Path(scratch), args.pdf, args.exchange_only, args.numerics_only)
-    if args.numerics_only:
+        check(executable, Path(scratch), args.pdf, args.exchange_only, args.numerics_only, args.symbolic_only)
+    if args.symbolic_only:
+        print("A03: exact symbolic results and domains survived XMCD reload.")
+    elif args.numerics_only:
         print("A02: products, differentiation, integrals, box optimization and ODEs passed.")
     elif args.exchange_only:
         print("IO-02 and QA-04 passed.")

@@ -2,10 +2,12 @@ use crate::parse::{elements, identifier, kind, named, Xml, ML};
 use crate::value::{display_number, Calc};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+mod fraction;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SymExpr {
     Num(f64),
+    Exact(fraction::Fraction),
     Var(String),
     Add(Vec<SymExpr>),
     Mul(Vec<SymExpr>),
@@ -44,21 +46,11 @@ impl fmt::Display for SymResult {
 }
 
 fn is_zero(v: f64) -> bool {
-    v.abs() < 1e-12
+    v == 0.
 }
 
 fn is_one(v: f64) -> bool {
-    (v - 1.0).abs() < 1e-12
-}
-
-fn clean_num(v: f64) -> f64 {
-    if is_zero(v) {
-        0.0
-    } else if (v - v.round()).abs() < 1e-12 {
-        v.round()
-    } else {
-        v
-    }
+    v == 1.
 }
 
 impl SymExpr {
@@ -66,7 +58,7 @@ impl SymExpr {
         if !v.is_finite() {
             return Err("символьное выражение содержит неконечное число".into());
         }
-        Ok(Self::Num(clean_num(v)))
+        Ok(Self::Num(v))
     }
 
     pub fn var(name: impl Into<String>) -> Self {
@@ -99,7 +91,7 @@ impl SymExpr {
 
     pub fn contains_var(&self, name: &str) -> bool {
         match self {
-            Self::Num(_) => false,
+            Self::Exact(_) | Self::Num(_) => false,
             Self::Var(v) => v == name,
             Self::Add(items) | Self::Mul(items) | Self::Func(_, items) => {
                 items.iter().any(|e| e.contains_var(name))
@@ -110,7 +102,7 @@ impl SymExpr {
 
     pub fn has_any_var(&self) -> bool {
         match self {
-            Self::Num(_) => false,
+            Self::Exact(_) | Self::Num(_) => false,
             Self::Var(_) => true,
             Self::Add(items) | Self::Mul(items) | Self::Func(_, items) => {
                 items.iter().any(Self::has_any_var)
@@ -121,7 +113,7 @@ impl SymExpr {
 
     pub fn collect_vars(&self, out: &mut HashSet<String>) {
         match self {
-            Self::Num(_) => {}
+            Self::Exact(_) | Self::Num(_) => {}
             Self::Var(v) => {
                 out.insert(v.clone());
             }
@@ -147,7 +139,7 @@ impl SymExpr {
 
     fn gather_domain(&self, out: &mut Vec<String>) {
         match self {
-            Self::Num(_) | Self::Var(_) => {}
+            Self::Exact(_) | Self::Num(_) | Self::Var(_) => {}
             Self::Add(items) | Self::Mul(items) => {
                 for item in items {
                     item.gather_domain(out);
@@ -156,10 +148,12 @@ impl SymExpr {
             Self::Pow(base, exp) => {
                 base.gather_domain(out);
                 exp.gather_domain(out);
-                if let Self::Num(e) = exp.as_ref() {
-                    if *e < 0.0 && base.has_any_var() {
+                if let Some(e) = exp.simplify().ok().and_then(|v| v.number()) {
+                    if e < 0. && e.fract() != 0. && base.has_any_var() {
+                        out.push(format!("{base} > 0"));
+                    } else if e < 0.0 && base.has_any_var() {
                         out.push(format!("{base} ≠ 0"));
-                    } else if e.fract() != 0.0 && *e > 0.0 && base.has_any_var() {
+                    } else if e.fract() != 0.0 && e > 0.0 && base.has_any_var() {
                         out.push(format!("{base} ≥ 0"));
                     }
                 }
@@ -183,7 +177,7 @@ impl SymExpr {
 
     pub fn substitute(&self, var: &str, replacement: &Self) -> Self {
         match self {
-            Self::Num(n) => Self::Num(*n),
+            Self::Num(_) | Self::Exact(_) => self.clone(),
             Self::Var(v) if v == var => replacement.clone(),
             Self::Var(v) => Self::Var(v.clone()),
             Self::Add(items) => Self::Add(
@@ -216,7 +210,7 @@ impl SymExpr {
             return self.clone();
         }
         match self {
-            Self::Num(n) => Self::Num(*n),
+            Self::Num(_) | Self::Exact(_) => self.clone(),
             Self::Var(v) => env.get(v).cloned().unwrap_or_else(|| Self::Var(v.clone())),
             Self::Add(items) => Self::Add(items.iter().map(|e| e.substitute_map(env)).collect()),
             Self::Mul(items) => Self::Mul(items.iter().map(|e| e.substitute_map(env)).collect()),
@@ -240,6 +234,7 @@ impl SymExpr {
             return Err("слишком большая глубина символьного упрощения".into());
         }
         match self {
+            Self::Exact(_) => Ok(self.clone()),
             Self::Num(n) => Self::num(*n),
             Self::Var(v) => Ok(Self::Var(v.clone())),
             Self::Func(name, args) => {
@@ -254,9 +249,25 @@ impl SymExpr {
                     ("subst", [e, Self::Var(v), val]) => {
                         e.substitute(v, val).simplify_depth(depth + 1)
                     }
+                    ("sqrt", [value]) if value.exact().is_some() => {
+                        let v = value.exact().unwrap();
+                        if v.n < 0 {
+                            return Err("корень в действительной области требует неотрицательного аргумента".into());
+                        }
+                        let n = v.n.isqrt();
+                        let d = v.d.isqrt();
+                        if n * n == v.n && d * d == v.d {
+                            Ok(fraction::Fraction { n, d }.expr())
+                        } else {
+                            Ok(Self::Func(name.clone(), s_args))
+                        }
+                    }
+                    ("sqrt", [Self::Num(n)]) if *n < 0. => Err(
+                        "корень в действительной области требует неотрицательного аргумента".into(),
+                    ),
                     ("sqrt", [Self::Num(n)]) if *n >= 0.0 => {
                         let r = n.sqrt();
-                        if (r - r.round()).abs() < 1e-12 {
+                        if r.fract() == 0. && r * r == *n {
                             Self::num(r.round())
                         } else {
                             Ok(Self::Func("sqrt".into(), s_args))
@@ -270,8 +281,11 @@ impl SymExpr {
                     ("tan", [Self::Num(n)]) if is_zero(*n) => Self::num(0.0),
                     ("exp", [Self::Num(n)]) if is_zero(*n) => Self::num(1.0),
                     ("ln", [Self::Num(n)]) if is_one(*n) => Self::num(0.0),
-                    ("ln", [Self::Num(n)]) if *n <= 0.0 => {
-                        Err("ln определён только для положительных аргументов".into())
+                    ("ln" | "log", [a]) if a.number().is_some_and(|n| n <= 0.) => Err(format!(
+                        "{name} определён только для положительных аргументов"
+                    )),
+                    ("abs", [Self::Exact(v)]) => {
+                        Ok(fraction::Fraction { n: v.n.abs(), ..*v }.expr())
                     }
                     ("abs", [Self::Num(n)]) => Self::num(n.abs()),
                     _ => Ok(Self::Func(name.clone(), s_args)),
@@ -280,21 +294,26 @@ impl SymExpr {
             Self::Pow(base, exp) => {
                 let b = base.simplify_depth(depth + 1)?;
                 let e = exp.simplify_depth(depth + 1)?;
+                if let (Some(value), Some(power)) = (b.number(), e.number()) {
+                    if value == 0. && power < 0. {
+                        return Err("деление на ноль".into());
+                    }
+                    if value < 0. && e.exact().map_or(power.fract() != 0., |r| r.d != 1) {
+                        return Err("дробная степень в действительной области требует неотрицательного основания".into());
+                    }
+                }
+                if let (Some(base), Self::Num(n)) = (b.exact(), &e) {
+                    if n.fract() == 0. {
+                        return base.pow(
+                            i32::try_from(*n as i128)
+                                .map_err(|_| "слишком большой показатель степени")?,
+                        );
+                    }
+                }
                 match (&b, &e) {
                     (Self::Num(bv), Self::Num(ev)) => {
-                        if is_zero(*bv) && *ev < 0.0 {
-                            return Err("деление на ноль".into());
-                        }
-                        if is_zero(*bv) && is_zero(*ev) {
-                            return Self::num(1.0);
-                        }
-                        if *bv < 0.0 && ev.fract() != 0.0 {
-                            return Ok(Self::Pow(Box::new(b), Box::new(e)));
-                        }
                         let val = bv.powf(*ev);
-                        if val.is_finite()
-                            && (ev.fract() == 0.0 || (val - val.round()).abs() < 1e-12)
-                        {
+                        if val.is_finite() && (ev.fract() == 0.0 || val.fract() == 0.) {
                             return Self::num(val);
                         }
                         Ok(Self::Pow(Box::new(b), Box::new(e)))
@@ -305,11 +324,8 @@ impl SymExpr {
                     (Self::Pow(inner_b, inner_e), Self::Num(ev)) => {
                         if let Self::Num(ie) = inner_e.as_ref() {
                             if ie.fract() == 0.0 && ev.fract() == 0.0 {
-                                return Self::Pow(
-                                    inner_b.clone(),
-                                    Box::new(Self::Num(clean_num(ie * ev))),
-                                )
-                                .simplify_depth(depth + 1);
+                                return Self::Pow(inner_b.clone(), Box::new(Self::Num(ie * ev)))
+                                    .simplify_depth(depth + 1);
                             }
                         }
                         Ok(Self::Pow(Box::new(b), Box::new(e)))
@@ -318,7 +334,7 @@ impl SymExpr {
                 }
             }
             Self::Mul(items) => {
-                let mut coeff = 1.0f64;
+                let mut coeff = Self::Num(1.);
                 let mut factors: Vec<(Self, Self)> = Vec::new();
                 for item in items {
                     let s = item.simplify_depth(depth + 1)?;
@@ -328,11 +344,9 @@ impl SymExpr {
                     };
                     for f in flat {
                         match f {
-                            Self::Num(n) => {
-                                if is_zero(n) {
-                                    return Self::num(0.0);
-                                }
-                                coeff *= n;
+                            Self::Num(_) | Self::Exact(_) => {
+                                // Validate every factor even after a zero coefficient.
+                                coeff = coeff.combine(&f, true)?;
                             }
                             Self::Pow(base, exp) => {
                                 if let Some((_, existing_exp)) =
@@ -357,13 +371,12 @@ impl SymExpr {
                         }
                     }
                 }
-                coeff = clean_num(coeff);
-                if is_zero(coeff) {
-                    return Self::num(0.0);
+                if coeff == Self::Num(0.) {
+                    return Ok(coeff);
                 }
                 let mut out = Vec::new();
-                if !is_one(coeff) {
-                    out.push(Self::Num(coeff));
+                if coeff != Self::Num(1.) {
+                    out.push(coeff);
                 }
                 factors.sort_by(|a, b| a.0.sort_key().cmp(&b.0.sort_key()));
                 for (base, exp) in factors {
@@ -380,8 +393,8 @@ impl SymExpr {
                 }
             }
             Self::Add(items) => {
-                let mut constant = 0.0f64;
-                let mut terms: Vec<(f64, Self)> = Vec::new();
+                let mut constant = Self::Num(0.);
+                let mut terms: Vec<(Self, Self)> = Vec::new();
                 for item in items {
                     let s = item.simplify_depth(depth + 1)?;
                     let flat = match s {
@@ -389,34 +402,32 @@ impl SymExpr {
                         other => vec![other],
                     };
                     for t in flat {
-                        if let Self::Num(n) = t {
-                            constant += n;
+                        if t.number().is_some() {
+                            constant = constant.combine(&t, false)?;
                         } else {
                             let (c, base) = split_coeff(t);
                             if let Some((existing_c, _)) =
                                 terms.iter_mut().find(|(_, b)| *b == base)
                             {
-                                *existing_c += c;
+                                *existing_c = existing_c.combine(&c, false)?;
                             } else {
                                 terms.push((c, base));
                             }
                         }
                     }
                 }
-                terms.retain(|(c, _)| !is_zero(*c));
+                terms.retain(|(c, _)| *c != Self::Num(0.));
                 terms.sort_by(|a, b| a.1.sort_key().cmp(&b.1.sort_key()));
                 let mut out = Vec::new();
                 for (c, base) in terms {
-                    let c = clean_num(c);
-                    if is_one(c) {
+                    if c == Self::Num(1.) {
                         out.push(base);
                     } else {
-                        out.push(Self::mul(Self::Num(c), base).simplify_depth(depth + 1)?);
+                        out.push(Self::mul(c, base).simplify_depth(depth + 1)?);
                     }
                 }
-                constant = clean_num(constant);
-                if !is_zero(constant) {
-                    out.push(Self::Num(constant));
+                if constant != Self::Num(0.) {
+                    out.push(constant);
                 }
                 match out.len() {
                     0 => Self::num(0.0),
@@ -436,7 +447,7 @@ impl SymExpr {
             return Err("слишком большая глубина раскрытия скобок".into());
         }
         match self {
-            Self::Num(_) | Self::Var(_) => Ok(self.clone()),
+            Self::Exact(_) | Self::Num(_) | Self::Var(_) => Ok(self.clone()),
             Self::Func(name, args) => Ok(Self::Func(
                 name.clone(),
                 args.iter()
@@ -488,7 +499,7 @@ impl SymExpr {
             return Err("слишком большая глубина дифференцирования".into());
         }
         match self {
-            Self::Num(_) => Self::num(0.0),
+            Self::Exact(_) | Self::Num(_) => Self::num(0.0),
             Self::Var(v) => Self::num(if v == var { 1.0 } else { 0.0 }),
             Self::Add(items) => Ok(Self::Add(
                 items
@@ -647,7 +658,7 @@ impl SymExpr {
             Self::Func(n, _) => (2, format!("{n}({self})")),
             Self::Mul(_) => (3, self.to_string()),
             Self::Add(_) => (4, self.to_string()),
-            Self::Num(_) => (5, self.to_string()),
+            Self::Exact(_) | Self::Num(_) => (5, self.to_string()),
         }
     }
 
@@ -657,41 +668,24 @@ impl SymExpr {
             Self::Mul(_) => 2,
             Self::Pow(_, _) => 3,
             Self::Num(n) if *n < 0.0 => 2,
-            Self::Num(_) | Self::Var(_) | Self::Func(_, _) => 4,
+            Self::Exact(v) if v.n < 0 || v.d != 1 => 2,
+            Self::Exact(_) | Self::Num(_) | Self::Var(_) | Self::Func(_, _) => 4,
         }
     }
 }
 
-fn split_coeff(expr: SymExpr) -> (f64, SymExpr) {
+fn split_coeff(expr: SymExpr) -> (SymExpr, SymExpr) {
     match expr {
-        SymExpr::Num(n) => (n, SymExpr::Num(1.0)),
-        SymExpr::Mul(mut items) => {
-            if let Some(SymExpr::Num(n)) = items.first().copied_num() {
-                items.remove(0);
-                let rest = match items.len() {
-                    0 => SymExpr::Num(1.0),
-                    1 => items.into_iter().next().unwrap(),
-                    _ => SymExpr::Mul(items),
-                };
-                (n, rest)
-            } else {
-                (1.0, SymExpr::Mul(items))
-            }
+        SymExpr::Mul(mut items) if items.first().is_some_and(|v| v.number().is_some()) => {
+            let coefficient = items.remove(0);
+            let rest = match items.len() {
+                0 => SymExpr::Num(1.0),
+                1 => items.remove(0),
+                _ => SymExpr::Mul(items),
+            };
+            (coefficient, rest)
         }
-        other => (1.0, other),
-    }
-}
-
-trait OptNum {
-    fn copied_num(&self) -> Option<SymExpr>;
-}
-
-impl OptNum for Option<&SymExpr> {
-    fn copied_num(&self) -> Option<SymExpr> {
-        match self {
-            Some(SymExpr::Num(n)) => Some(SymExpr::Num(*n)),
-            _ => None,
-        }
+        other => (SymExpr::Num(1.), other),
     }
 }
 
@@ -773,12 +767,28 @@ fn extract_poly_degree(term: &SymExpr, var: &str) -> Option<(usize, SymExpr)> {
 impl fmt::Display for SymExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Exact(v) if v.d == 1 => write!(f, "{}", v.n),
+            Self::Exact(v) => write!(f, "{}/{}", v.n, v.d),
+            Self::Num(n) if n.fract() == 0. && self.exact().is_some() => {
+                write!(f, "{}", *n as i128)
+            }
             Self::Num(n) => write!(f, "{}", display_number(*n)),
             Self::Var(v) => write!(f, "{v}"),
             Self::Add(items) => {
                 for (i, item) in items.iter().enumerate() {
                     let (neg, body) = match item {
                         Self::Num(n) if *n < 0.0 => (true, Self::Num(-*n)),
+                        Self::Exact(v) if v.n < 0 => {
+                            (true, Self::Exact(fraction::Fraction { n: -v.n, ..*v }))
+                        }
+                        Self::Mul(items) if matches!(items.first(),Some(Self::Exact(v)) if v.n<0) =>
+                        {
+                            let mut copy = items.clone();
+                            if let Self::Exact(v) = &mut copy[0] {
+                                v.n = -v.n;
+                            }
+                            (true, Self::Mul(copy))
+                        }
                         Self::Mul(factors) if matches!(factors.first(), Some(Self::Num(n)) if *n < 0.0) =>
                         {
                             let mut copy = factors.clone();
@@ -817,7 +827,16 @@ impl fmt::Display for SymExpr {
                 let mut sign = false;
                 for item in items {
                     match item {
-                        Self::Num(n) if (*n + 1.0).abs() < 1e-12 => sign = !sign,
+                        Self::Num(-1.) => sign = !sign,
+                        Self::Exact(v) => {
+                            sign ^= v.n < 0;
+                            if v.n.abs() != 1 {
+                                num.push(Self::Exact(fraction::Fraction { n: v.n.abs(), d: 1 }));
+                            }
+                            if v.d != 1 {
+                                den.push(Self::Exact(fraction::Fraction { n: v.d, d: 1 }));
+                            }
+                        }
                         Self::Num(n) if *n < 0.0 => {
                             sign = !sign;
                             num.push(Self::Num(-*n));
@@ -1001,7 +1020,7 @@ fn substitute_bounded(expr: &SymExpr, env: &HashMap<String, SymExpr>) -> Calc<Sy
                 count(base, env, remaining, depth + 1)?;
                 count(exponent, env, remaining, depth + 1)?;
             }
-            SymExpr::Num(_) => {}
+            SymExpr::Exact(_) | SymExpr::Num(_) => {}
         }
         Ok(())
     }
@@ -1066,8 +1085,7 @@ fn from_ml_node(node: Xml<'_, '_>, depth: usize) -> Calc<SymExpr> {
     match kind(node) {
         "real" => {
             let txt = node.text().ok_or("пустое число")?.trim();
-            let val: f64 = txt.parse().map_err(|_| format!("неверное число {txt}"))?;
-            SymExpr::num(val)
+            SymExpr::literal(txt)
         }
         "id" => Ok(SymExpr::var(identifier(node)?)),
         "parens" | "eval" => {
@@ -1150,6 +1168,98 @@ pub fn eval_symbolic(expr: &SymExpr, env: &HashMap<String, SymExpr>) -> Calc<Sym
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_commands_preserve_coefficients_and_domains() {
+        let xml =
+            roxmltree::Document::parse(include_str!("../fixtures/symbolic-exact.xmcd")).unwrap();
+        let results = xml
+            .descendants()
+            .filter(|&node| named(node, ML, "symEval"))
+            .map(|node| {
+                SymbolicProgram::from_xml(node)
+                    .unwrap()
+                    .evaluate(&HashMap::new())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            [
+                "1/2",
+                "2·x / 3 + x^2 + 1/9",
+                "1  [y ≠ 0]",
+                "x^(-1/2)  [x > 0]",
+                "0  [y ≠ 0]",
+                "5/2",
+                "1/10000000000000",
+                "1",
+                "1  [x − 1 ≠ 0]"
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelled_denominators_are_checked_after_substitution() {
+        let xml =
+            roxmltree::Document::parse(include_str!("../fixtures/symbolic-exact.xmcd")).unwrap();
+        let env = HashMap::from([("y".to_string(), SymExpr::Num(0.))]);
+        for i in [2, 4] {
+            let node = xml
+                .descendants()
+                .filter(|&node| named(node, ML, "symEval"))
+                .nth(i)
+                .unwrap();
+            let e = SymbolicProgram::from_xml(node)
+                .unwrap()
+                .evaluate(&env)
+                .unwrap_err();
+            assert!(e.contains("деление на ноль"), "{e}");
+        }
+    }
+
+    #[test]
+    fn cross_cancel_before_multiplication_and_report_overflow() {
+        let huge = SymExpr::literal(&i128::MAX.to_string()).unwrap();
+        let a = SymExpr::div(huge.clone(), SymExpr::Num(7.));
+        let b = SymExpr::div(SymExpr::Num(7.), huge.clone());
+        assert_eq!(SymExpr::mul(a, b).simplify().unwrap(), SymExpr::Num(1.));
+        assert!(SymExpr::add(huge.clone(), SymExpr::Num(1.))
+            .simplify()
+            .is_err());
+        assert!(SymExpr::pow(huge, SymExpr::Num(2.)).simplify().is_err());
+        assert!(SymExpr::literal("170141183460469231731687303715884105728").is_err());
+        assert_eq!(
+            SymExpr::literal("9007199254740991").unwrap().to_string(),
+            "9007199254740991"
+        );
+    }
+
+    #[test]
+    fn rational_roots_and_real_domain() {
+        let ratio = |n, d| SymExpr::div(SymExpr::Num(n), SymExpr::Num(d));
+        let sqrt = |x| SymExpr::Func("sqrt".into(), vec![x]);
+        assert_eq!(sqrt(ratio(4., 9.)).simplify().unwrap().to_string(), "2/3");
+        assert!(sqrt(ratio(-1., 3.)).simplify().is_err());
+        assert!(SymExpr::pow(SymExpr::Num(0.), ratio(-1., 2.))
+            .simplify()
+            .is_err());
+        assert!(SymExpr::pow(SymExpr::Num(-4.), ratio(-1., 2.))
+            .simplify()
+            .is_err());
+        assert_eq!(
+            SymExpr::pow(SymExpr::var("x"), ratio(1., 2.)).collect_domain(),
+            vec!["x ≥ 0"]
+        );
+        assert_eq!(
+            SymExpr::pow(ratio(-2., 3.), SymExpr::Num(-3.))
+                .simplify()
+                .unwrap()
+                .to_string(),
+            "-27/8"
+        );
+    }
 
     #[test]
     fn native_commands_match_mathcad_results() {
