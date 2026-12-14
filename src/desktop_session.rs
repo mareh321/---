@@ -1128,7 +1128,7 @@ mod tests {
         session.editors[1].show_format_bar = false;
         session.editors[1].palette_tab = PaletteTab::Matrix;
         let layout = desktop_panels::Layout::from_json(
-            &parse_json(r#"{"debug":"bottom","symbols":"top"}"#).unwrap(),
+            &parse_json(r#"{"debug":"bottom","symbols":"floating","modifiers":"hidden_bottom","controls":"top","resources":"hidden"}"#).unwrap(),
             desktop_panels::Layout::default(),
         );
         session.editors[1].additional_panels = layout;

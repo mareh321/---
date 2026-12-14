@@ -1,10 +1,14 @@
-use super::{formula_catalog, tool_ribbon, Open, Recalculation, SheetSearchMode, Workbench};
+use super::{formula_catalog, tool_ribbon, Open, SheetSearchMode, Workbench};
 use eframe::egui;
 use list_rs::mcp_json::Json;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
     Hidden,
+    Floating,
+    HiddenTop,
+    HiddenBottom,
+    HiddenFloating,
     Top,
     Bottom,
 }
@@ -13,6 +17,10 @@ impl Placement {
     fn id(self) -> &'static str {
         match self {
             Self::Hidden => "hidden",
+            Self::Floating => "floating",
+            Self::HiddenTop => "hidden_top",
+            Self::HiddenBottom => "hidden_bottom",
+            Self::HiddenFloating => "hidden_floating",
             Self::Top => "top",
             Self::Bottom => "bottom",
         }
@@ -29,6 +37,13 @@ enum Panel {
 }
 
 impl Panel {
+    const DOCK_ORDER: [Self; 5] = [
+        Self::Resources,
+        Self::Controls,
+        Self::Debug,
+        Self::Modifiers,
+        Self::Symbols,
+    ];
     const ALL: [Self; 5] = [
         Self::Modifiers,
         Self::Symbols,
@@ -49,7 +64,7 @@ impl Panel {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Modifiers => "Модификаторы",
+            Self::Modifiers => "Модификатор",
             Self::Symbols => "Дополнительные символы",
             Self::Controls => "Элементы управления",
             Self::Debug => "Отладка",
@@ -63,7 +78,9 @@ pub(super) struct Layout([Placement; Panel::ALL.len()]);
 
 impl Default for Layout {
     fn default() -> Self {
-        Self([Placement::Hidden; Panel::ALL.len()])
+        let mut layout = Self([Placement::Hidden; Panel::ALL.len()]);
+        layout.0[Panel::Resources as usize] = Placement::Top;
+        layout
     }
 }
 
@@ -72,6 +89,10 @@ impl Layout {
         for panel in Panel::ALL {
             if let Some(placement) = match json.get(panel.id()).and_then(Json::as_str) {
                 Some("hidden") => Some(Placement::Hidden),
+                Some("floating") => Some(Placement::Floating),
+                Some("hidden_top") => Some(Placement::HiddenTop),
+                Some("hidden_bottom") => Some(Placement::HiddenBottom),
+                Some("hidden_floating") => Some(Placement::HiddenFloating),
                 Some("top") => Some(Placement::Top),
                 Some("bottom") => Some(Placement::Bottom),
                 _ => None,
@@ -97,6 +118,7 @@ impl Layout {
                 for (placement, label) in [
                     (Placement::Top, "Вверху"),
                     (Placement::Bottom, "Внизу"),
+                    (Placement::Floating, "Плавающая"),
                     (Placement::Hidden, "Скрыть"),
                 ] {
                     if ui
@@ -108,23 +130,140 @@ impl Layout {
                 }
             });
         }
-        ui.separator();
-        if ui.button("Сбросить дополнительные панели").clicked() {
-            *self = Self::default();
-            ui.close();
+    }
+}
+
+impl Panel {
+    fn preferred(self) -> Placement {
+        match self {
+            Self::Modifiers | Self::Symbols => Placement::Floating,
+            _ => Placement::Top,
         }
     }
 }
 
 impl Workbench {
+    pub(super) fn panels_menu(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.show_toolbar, "Стандартная");
+        ui.checkbox(&mut self.show_format_bar, "Форматирование");
+        ui.checkbox(&mut self.show_palette, "Математика");
+        for panel in [Panel::Controls, Panel::Resources, Panel::Debug] {
+            self.panel_toggle(ui, panel);
+        }
+        ui.separator();
+        for group in tool_ribbon::GROUPS {
+            let active = self.show_palette && self.ribbon_expanded && self.palette_tab == group.tab;
+            let mut checked = active;
+            if ui
+                .checkbox(&mut checked, group.tab_label)
+                .on_hover_text(group.tooltip)
+                .clicked()
+            {
+                self.show_palette = true;
+                self.palette_tab = group.tab;
+                self.ribbon_expanded = !active;
+                ui.close();
+            }
+        }
+        for panel in [Panel::Modifiers, Panel::Symbols] {
+            self.panel_toggle(ui, panel);
+        }
+        ui.separator();
+        ui.menu_button("Расположение панелей", |ui| {
+            self.additional_panels.menu(ui)
+        });
+        if ui
+            .button("Сбросить панели")
+            .on_hover_text("Вернуть четыре верхние панели и исходное положение плавающих окон")
+            .clicked()
+        {
+            self.reset_panels(ui.ctx());
+            ui.close();
+        }
+    }
+
+    fn panel_toggle(&mut self, ui: &mut egui::Ui, panel: Panel) {
+        let place = &mut self.additional_panels.0[panel as usize];
+        let mut visible = matches!(
+            *place,
+            Placement::Top | Placement::Bottom | Placement::Floating
+        );
+        if ui.checkbox(&mut visible, panel.title()).clicked() {
+            *place = match *place {
+                Placement::Hidden => panel.preferred(),
+                Placement::HiddenTop => Placement::Top,
+                Placement::Top => Placement::HiddenTop,
+                Placement::HiddenBottom => Placement::Bottom,
+                Placement::Bottom => Placement::HiddenBottom,
+                Placement::HiddenFloating => Placement::Floating,
+                Placement::Floating => Placement::HiddenFloating,
+            };
+            ui.close();
+        }
+    }
+
+    fn reset_panels(&mut self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.remove::<usize>(egui::Id::new("resource_destination")));
+        self.show_toolbar = true;
+        self.show_format_bar = true;
+        self.show_palette = true;
+        self.ribbon_expanded = false;
+        self.palette_tab = super::math_view::PaletteTab::Operators;
+        self.additional_panels = Layout::default();
+        ctx.data_mut(|d| *d.get_temp_mut_or_default::<u32>(egui::Id::new("panel_reset")) += 1);
+    }
+
+    fn panel_contents(&mut self, ui: &mut egui::Ui, panel: Panel, floating: bool) {
+        match panel {
+            Panel::Modifiers | Panel::Symbols => {
+                self.additional_math_tools(ui, matches!(panel, Panel::Modifiers), floating)
+            }
+            Panel::Controls => self.additional_controls(ui),
+            Panel::Debug => self.additional_debug(ui),
+            Panel::Resources => self.additional_resources(ui),
+        }
+    }
+
     pub(super) fn show_additional_panels(&mut self, ctx: &egui::Context, session_modal: bool) {
+        let epoch = ctx.data(|d| {
+            d.get_temp::<u32>(egui::Id::new("panel_reset"))
+                .unwrap_or_default()
+        });
         for panel in Panel::ALL {
+            if self.additional_panels.0[panel as usize] != Placement::Floating {
+                continue;
+            }
+            let mut open = true;
+            let position = egui::pos2(
+                32. + (panel as usize % 2) as f32 * 285.,
+                200. + (panel as usize / 2) as f32 * 140.,
+            );
+            egui::Window::new(panel.title())
+                .id(egui::Id::new(("float_tools", panel.id(), epoch)))
+                .open(&mut open)
+                .default_pos(position)
+                .auto_sized()
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(!session_modal, |ui| {
+                        if matches!(panel, Panel::Symbols | Panel::Modifiers) {
+                            self.panel_contents(ui, panel, true);
+                        } else {
+                            ui.horizontal(|ui| self.panel_contents(ui, panel, true));
+                        }
+                    });
+                });
+            if !open {
+                self.additional_panels.0[panel as usize] = Placement::HiddenFloating;
+            }
+        }
+        for panel in Panel::DOCK_ORDER {
             if self.additional_panels.0[panel as usize] == Placement::Top {
                 self.show_additional_panel(ctx, panel, Placement::Top, session_modal);
             }
         }
         // Bottom panels are allocated upward, so draw them in reverse reading order.
-        for panel in Panel::ALL.into_iter().rev() {
+        for panel in Panel::DOCK_ORDER.into_iter().rev() {
             if self.additional_panels.0[panel as usize] == Placement::Bottom {
                 self.show_additional_panel(ctx, panel, Placement::Bottom, session_modal);
             }
@@ -142,7 +281,7 @@ impl Workbench {
         let bar = match placement {
             Placement::Top => egui::TopBottomPanel::top(id),
             Placement::Bottom => egui::TopBottomPanel::bottom(id),
-            Placement::Hidden => return,
+            _ => return,
         };
         bar.frame(
             egui::Frame::new()
@@ -153,117 +292,79 @@ impl Workbench {
             ui.horizontal_wrapped(|ui| {
                 ui.label(panel.title());
                 ui.separator();
-                ui.add_enabled_ui(!session_modal, |ui| match panel {
-                    Panel::Modifiers => self
-                        .additional_math_tools(ui, &["op.power", "op.literal_sub", "op.index_sub"]),
-                    Panel::Symbols => self.additional_math_tools(
-                        ui,
-                        &[
-                            "op.pi",
-                            "op.imag",
-                            "op.deg",
-                            "logic.neq",
-                            "logic.le",
-                            "logic.ge",
-                        ],
-                    ),
-                    Panel::Controls => self.additional_controls(ui),
-                    Panel::Debug => self.additional_debug(ui),
-                    Panel::Resources => self.additional_resources(ui),
-                });
+                ui.add_enabled_ui(!session_modal, |ui| self.panel_contents(ui, panel, false));
             });
         });
     }
 
-    fn additional_math_tools(&mut self, ui: &mut egui::Ui, ids: &[&str]) {
-        let formula_active = self
-            .insertion
-            .as_ref()
-            .is_some_and(|insert| matches!(insert.draft, super::DraftRegion::Formula { .. }));
-        let available = self.sheet_commands_available(ui.ctx())
-            || (formula_active && self.load.is_none() && !self.has_modal());
-        for item in ids
-            .iter()
-            .filter_map(|id| tool_ribbon::TOOLS.iter().find(|item| item.id == *id))
-        {
-            if ui
-                .add_enabled(available, egui::Button::new(item.name))
-                .on_hover_text(item.tooltip)
-                .clicked()
-            {
-                self.apply_tool_action(item.action);
-            }
-        }
-    }
-
-    fn additional_controls(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.show_inputs, "Панель входов");
-        let input = self
-            .selected
-            .filter(|&index| self.document.sheet.editable(index))
-            .or_else(|| self.document.input_indices.first().copied());
-        let animate = ui.add_enabled(
-            self.sheet_commands_available(ui.ctx())
-                && self.document.automatic_recalculation
-                && input.is_some(),
-            egui::Button::new("Анимация параметра…"),
-        );
-        if let Some(index) = input.filter(|_| animate.clicked()) {
-            self.open_animation(index);
-        }
-    }
-
     fn additional_debug(&mut self, ui: &mut egui::Ui) {
-        let available = self.sheet_commands_available(ui.ctx());
-        ui.add_enabled_ui(available, |ui| {
-            ui.checkbox(&mut self.trace_calculations, "Записывать ход пересчёта");
-            if ui.button("Пересчитать лист").clicked() {
-                self.recalculate(Recalculation::Full);
-            }
-            if ui
-                .add_enabled(
-                    self.current_calculation_trace().is_some(),
-                    egui::Button::new("Журнал пересчёта…"),
-                )
-                .clicked()
-            {
-                self.open_sheet_search(SheetSearchMode::CalculationTrace);
-            }
-            if ui
-                .add_enabled(
-                    self.document.errors > 0,
-                    egui::Button::new("Ошибки формул…"),
-                )
-                .clicked()
-            {
-                self.open_sheet_search(SheetSearchMode::CalculationErrors);
-            }
-        });
+        let enabled = self.sheet_commands_available(ui.ctx());
+        // Until EDIT-08 supplies a paused execution context, neither action
+        // can safely control the synchronous evaluator.
+        for (glyph, name) in [("▶", "Возобновить"), ("■", "Прервать")] {
+            ui.add_enabled(false, egui::Button::new(glyph))
+                .on_disabled_hover_text(format!("{name} — нет приостановленного вычисления"));
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                enabled,
+                egui::Button::new("Ⅱ✓").selected(self.trace_calculations),
+            )
+            .on_hover_text("Переключение режима отладки — записывать ход пересчёта (Ctrl+F9)")
+            .clicked()
+        {
+            self.trace_calculations = !self.trace_calculations;
+        }
+        ui.separator();
+        if ui
+            .add_enabled(enabled, egui::Button::new("▤"))
+            .on_hover_text("Окно трассировки")
+            .clicked()
+        {
+            self.open_sheet_search(SheetSearchMode::CalculationTrace);
+        }
     }
 
     fn additional_resources(&mut self, ui: &mut egui::Ui) {
+        let id = egui::Id::new("resource_destination");
+        let labels = [
+            "Мой веб-узел",
+            "Справка по формуле",
+            "Открыть пример с графиком",
+        ];
+        let mut dest = ui
+            .ctx()
+            .data(|d| d.get_temp::<usize>(id).unwrap_or_default());
+        egui::ComboBox::from_id_salt(id)
+            .width(190.)
+            .show_index(ui, &mut dest, labels.len(), |i| labels[i]);
+        ui.ctx().data_mut(|d| d.insert_temp(id, dest));
+        ui.separator();
+        let enabled = match dest {
+            1 => self.catalog_available(),
+            2 => self.sheet_commands_available(ui.ctx()),
+            _ => true,
+        };
+        let url = "https://github.com/mareh321/---#readme";
         if ui
-            .add_enabled(
-                self.catalog_available(),
-                egui::Button::new("Справка по формуле"),
-            )
+            .add_enabled(enabled, egui::Button::new("↪ Go"))
+            .on_hover_text(if dest == 0 {
+                "Перейти — руководство проекта на GitHub"
+            } else {
+                labels[dest]
+            })
             .clicked()
         {
-            self.formula_catalog = Some(formula_catalog::Catalog::help(&self.catalog_help_token()));
+            match dest {
+                1 => {
+                    self.formula_catalog =
+                        Some(formula_catalog::Catalog::help(&self.catalog_help_token()))
+                }
+                2 => self.request_open(Open::Demo),
+                _ => ui.ctx().open_url(egui::OpenUrl::new_tab(url)),
+            }
         }
-        if ui
-            .add_enabled(
-                self.sheet_commands_available(ui.ctx()),
-                egui::Button::new("Открыть пример с графиком"),
-            )
-            .clicked()
-        {
-            self.request_open(Open::Demo);
-        }
-        ui.hyperlink_to(
-            "Руководство проекта",
-            "https://github.com/mareh321/---#readme",
-        );
     }
 }
 
@@ -271,6 +372,85 @@ impl Workbench {
 mod tests {
     use super::*;
     use list_rs::mcp_json::parse_json;
+
+    #[test]
+    fn native_menu_toggles_remember_placement_and_reset() {
+        let ctx = egui::Context::default();
+        let mut editor = Workbench::new(&ctx, None).unwrap();
+        let frame = |editor: &mut Workbench, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| editor.panels_menu(ui));
+                },
+            )
+        };
+        let click = |editor: &mut Workbench, caption: &str| {
+            let output = frame(editor, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == caption => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{caption}"));
+            for pressed in [true, false] {
+                frame(
+                    editor,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        for p in Panel::ALL {
+            editor.additional_panels.0[p as usize] = Placement::Bottom;
+            click(&mut editor, p.title());
+            assert_eq!(editor.additional_panels.0[p as usize].id(), "hidden_bottom");
+            editor.additional_panels =
+                Layout::from_json(&editor.additional_panels.to_json(), Layout::default());
+            click(&mut editor, p.title());
+            assert_eq!(editor.additional_panels.0[p as usize].id(), "bottom");
+        }
+        editor.show_toolbar = false;
+        editor.show_format_bar = false;
+        editor.ribbon_expanded = true;
+        click(&mut editor, "Сбросить панели");
+        assert!(editor.additional_panels == Layout::default());
+        assert!(
+            editor.show_toolbar
+                && editor.show_format_bar
+                && editor.show_palette
+                && !editor.ribbon_expanded
+        );
+        for p in Panel::ALL {
+            click(&mut editor, p.title());
+            assert_eq!(
+                editor.additional_panels.0[p as usize].id(),
+                if matches!(p, Panel::Resources) {
+                    "hidden_top"
+                } else {
+                    p.preferred().id()
+                }
+            );
+        }
+    }
 
     #[test]
     fn additional_panels_load_legacy_and_partial_preferences() {
@@ -286,7 +466,7 @@ mod tests {
         );
         assert_eq!(restored.0[Panel::Symbols as usize].id(), "top");
         assert_eq!(restored.0[Panel::Debug as usize].id(), "bottom");
-        assert_eq!(restored.0[Panel::Resources as usize].id(), "hidden");
+        assert_eq!(restored.0[Panel::Resources as usize].id(), "top");
         assert!(Layout::from_json(&restored.to_json(), defaults) == restored);
     }
 
@@ -312,7 +492,8 @@ mod tests {
                 .iter()
                 .find_map(|clipped| match &clipped.shape {
                     egui::Shape::Text(text) if text.galley.text() == caption => {
-                        Some(text.visual_bounding_rect().center().y)
+                        // Compare row layout, independent of the ink bounds of individual glyphs.
+                        Some(text.pos.y + text.galley.size().y * 0.5)
                     }
                     _ => None,
                 })
@@ -328,18 +509,39 @@ mod tests {
         ]);
         let output = frame(&mut editor);
         let y = |caption| row(&output, caption).unwrap();
-        assert!(y("Модификаторы") < y("Дополнительные символы"));
+        assert!(y("Модификатор") < y("Дополнительные символы"));
         assert!(y("Дополнительные символы") < 280.);
         assert!(y("Отладка") > 280.);
         assert!(y("Элементы управления") < y("Отладка"));
-        assert!(y("Отладка") < y("Ресурсы"));
-        assert!(y("Ресурсы") < y("Лист открыт"));
-        assert!(row(&output, "Анимация параметра…").is_some());
-        assert!(row(&output, "Ошибки формул…").is_some());
-        assert!(row(&output, "Открыть пример с графиком").is_some());
-
+        assert!(y("Ресурсы") < y("Элементы управления"));
+        assert!(y("Отладка") < y("Лист открыт"));
+        assert!(row(&output, "↪ Go").is_some());
+        assert!(row(&output, "Ⅱ✓").is_some());
         editor.additional_panels = Layout::default();
-        assert!(row(&frame(&mut editor), "Ресурсы").is_none());
+        assert!(row(&frame(&mut editor), "Ресурсы").is_some());
+        editor.additional_panels.0[Panel::Modifiers as usize] = Placement::Floating;
+        editor.additional_panels.0[Panel::Symbols as usize] = Placement::Floating;
+        frame(&mut editor);
+        let windows = frame(&mut editor);
+        for caption in [
+            "Модификатор",
+            "Дополнительные символы",
+            "integer",
+            "fully",
+            "°F",
+            "∥",
+        ] {
+            assert!(row(&windows, caption).is_some(), "{caption}");
+        }
+        let y = |caption| row(&windows, caption).unwrap();
+        assert!((y("integer") - y("RealRange")).abs() <= 1.);
+        assert!(y("integer") < y("complex"));
+        assert!((y("°F") - y("°C⁻¹")).abs() <= 1.);
+        assert!(y("°F") < y("±"));
+        editor.reset_panels(&ctx);
+        let reset = frame(&mut editor);
+        assert!(row(&reset, "integer").is_none() && row(&reset, "°F").is_none());
+        assert!(row(&reset, "Мой веб-узел").is_some());
     }
 
     #[test]
@@ -396,16 +598,13 @@ mod tests {
             }
         };
 
-        click(&mut editor, "Записывать ход пересчёта");
+        click(&mut editor, "Ⅱ✓");
         assert!(editor.trace_calculations);
-        click(&mut editor, "Пересчитать лист");
+        editor.recalculate(super::super::Recalculation::Full);
         assert!(editor.current_calculation_trace().is_some());
         assert_eq!(editor.document.sheet.display(0).unwrap(), "5");
 
-        click(&mut editor, "Константа π");
-        let draft = &editor.insertion.as_ref().unwrap().draft;
-        assert!(
-            matches!(draft, super::super::DraftRegion::Formula { math, .. } if math.to_source() == "π")
-        );
+        click(&mut editor, "▤");
+        assert!(editor.region_search.is_some());
     }
 }

@@ -2,8 +2,10 @@
 
 mod chart_view;
 mod command_icons;
+mod desktop_controls;
 mod desktop_panels;
 mod desktop_session;
+mod desktop_symbols;
 mod formula_catalog;
 mod math_view;
 mod plot3d_view;
@@ -2952,7 +2954,10 @@ impl Workbench {
             if matches!(search.mode, SheetSearchMode::CalculationTrace) {
                 ui.heading("Журнал пересчёта");
                 let Some(trace) = self.current_calculation_trace() else {
-                    ui.label("Запустите пересчёт с включённой записью журнала.");
+                    ui.label("Включите режим отладки и нажмите Ctrl+F9 для записи пересчёта.");
+                    if ui.button("Закрыть").clicked() {
+                        ui.close();
+                    }
                     return None;
                 };
                 let total = self
@@ -4722,6 +4727,13 @@ impl Workbench {
                     ..
                 } => {
                     ui.heading("Текст на листе");
+                    desktop_symbols::text_symbols(
+                        ui,
+                        body,
+                        selection,
+                        &mut insert.focus,
+                        spellcheck,
+                    );
                     ui.add_space(4.);
                     let text_id = ui.make_persistent_id("worksheet_note");
                     let menu_id = text_id.with("text_selection_menu");
@@ -4767,6 +4779,7 @@ impl Workbench {
                         .hint_text("Введите текст")
                         .layouter(&mut layout)
                         .show(ui);
+                    desktop_symbols::restore_text_cursor(&mut field);
                     if field.response.changed() {
                         spellcheck.clear_result();
                     }
@@ -6731,6 +6744,8 @@ impl Workbench {
                         }
                     });
                     ui.menu_button("Вид", |ui| {
+                        ui.menu_button("Панели инструментов",|ui|self.panels_menu(ui));
+                        ui.separator();
                         ui.checkbox(&mut self.show_grid, "Сетка листа");
                         ui.checkbox(&mut self.show_regions, "Границы регионов");
                         ui.checkbox(&mut self.print_preview, "Предпросмотр печати (страницы)");
@@ -6758,11 +6773,7 @@ impl Workbench {
                             ui.close();
                         }
                         ui.separator();
-                        ui.checkbox(&mut self.show_toolbar, "Стандартная полоса");
-                        ui.checkbox(&mut self.show_format_bar, "Полоса форматирования");
-                        ui.checkbox(&mut self.show_palette, "Панель инструментов");
                         ui.checkbox(&mut self.show_inputs, "Панель входов и инспектор");
-                        ui.menu_button("Дополнительные панели", |ui| self.additional_panels.menu(ui));
                         ui.separator();
                         if ui.button("Масштаб 100 %").clicked() {
                             self.fit = false;
