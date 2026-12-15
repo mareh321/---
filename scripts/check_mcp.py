@@ -650,6 +650,43 @@ def check_symbolic(tool, directory):
                 "(x + 1)·(x − 1)·(x^2 + 1)", "−5·x + x^2 + 6", "[1; 0; -3; 2]",
                 "[-1/6; 0; 2/3]"]
     verify_symbolic_sheet(tool, directory, "symbolic-factor.xmcd", expected)
+    # Each new operator must survive an export without relying on symResult.
+    for name, checks in {
+        "calculus": {6: "1", 7: "1/2", 8: "120·x^3", 9: "2·x·cos(x^2)", 11: "8/3"},
+        "limits": {1: "3/2", 3: "−∞", 4: "sin(1)", 6: "1"},
+        "rational": {5: "x = 3, y = 2", 6: "x = 1/3, y = 1/3", 7: "x = 1, y = 2, z = 3"},
+        "forms": {3: "11 + 2·i", 4: "i", 6: "−i", 9: "x = 2  [x ≠ 0]"},
+        "laplace": {1: "6 / s^4  [Re(s) > 0]", 8: "sin(3·x)  [x ≥ 0]"},
+        "inputs": {3: "6·x^2", 4: "8/3", 7: "−ln(2)"},
+    }.items():
+        filename = f"symbolic-{name}.xmcd"
+        source = Path(__file__).resolve().parents[1] / "fixtures" / filename
+        shutil.copyfile(source, directory / filename)
+        tool("open_sheet", path=filename, discard_unsaved=True)
+        def read_values():
+            values = {}
+            for region in tool("list_regions")["regions"]:
+                key = region["region_id"]
+                result = tool("get_region", region_id=str(key))
+                assert result.get("value") and not result.get("error"), result
+                values[int(key)] = result["value"]
+            return values
+        before = read_values()
+        assert all(before[i] == v for i, v in checks.items()), (name, before)
+        tool("export_xmcd", path="copy-" + filename)
+        tool("open_sheet", path="copy-" + filename, discard_unsaved=True)
+        assert before == read_values()
+        if name == "inputs":
+            assert "x" in before[6], before
+            tool("set_input", region_id="1", value=0)
+            failed = tool("get_region", region_id="7")
+            assert failed.get("error") and not failed.get("value"), failed
+            assert tool("get_region", region_id="4")["value"] == "0"
+            tool("set_input", region_id="1", value=3)
+            assert tool("get_region", region_id="4")["value"] == "9"
+            tool("set_input", region_id="1", value=2)
+            assert read_values() == before
+
 
 
 def verify_symbolic_sheet(tool, directory, filename, expected):

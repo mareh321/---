@@ -174,3 +174,115 @@ pub(super) fn transform(expr: &E, variable: Option<&str>, factor: bool) -> Calc<
     factors.push(expression(&rest, x)?);
     E::Mul(factors).simplify()
 }
+
+// Subtract the leading multiple at each step. Degree strictly decreases.
+fn long_division(num: &[Q], den: &[Q]) -> Calc<(Vec<Q>, Vec<Q>)> {
+    if den.last().is_none_or(|v| *v == ZERO) {
+        return Err("нулевой знаменатель".into());
+    }
+    let mut rem = num.to_vec();
+    let mut whole = vec![ZERO; num.len().saturating_sub(den.len()) + 1];
+    while rem.len() >= den.len() && rem.last() != Some(&ZERO) {
+        let degree = rem.len() - den.len();
+        let k = rem.last().unwrap().div(*den.last().unwrap())?;
+        whole[degree] = k;
+        for (dst, v) in rem[degree..].iter_mut().zip(den) {
+            *dst = dst.sub(k.mul(*v)?)?;
+        }
+        trim(&mut rem);
+    }
+    Ok((whole, rem))
+}
+
+// Build every distinct denominator power. For a residual quadratic use
+// a free linear numerator. Higher irreducible degrees need another method.
+fn bases(c: &[Q]) -> Calc<Vec<Vec<Q>>> {
+    let (_, mut a) = primitive(c)?;
+    let mut result = Vec::new();
+    let mut budget = 50_000;
+    while a.len() > 2 {
+        let Some((p, q, b)) = linear_factor(&a, &mut budget)? else {
+            break;
+        };
+        result.push(vec![Q { n: -p, d: 1 }, Q { n: q, d: 1 }]);
+        a = b;
+    }
+    if a.len() > 3 {
+        return Err("parfrac: остался множитель степени выше двух".into());
+    }
+    if a.len() > 1 {
+        result.push(a.into_iter().map(|n| Q { n, d: 1 }).collect());
+    }
+    Ok(result)
+}
+
+pub(super) fn check_poles(e: &E, x: &str, a: Q, b: Q) -> Calc<()> {
+    let c = coefficients(&e.simplify()?, x)?;
+    if c == [ZERO] {
+        return Err("нулевой знаменатель".into());
+    }
+    for base in bases(&c)? {
+        if base.len() == 3 {
+            let discriminant = base[1]
+                .mul(base[1])?
+                .sub(base[0].mul(base[2])?.mul(Q { n: 4, d: 1 })?)?;
+            if discriminant.n >= 0 {
+                return Err("не удалось исключить действительные полюса на интервале".into());
+            }
+        } else {
+            let u = base[0].add(base[1].mul(a)?)?;
+            let v = base[0].add(base[1].mul(b)?)?;
+            if u.n.signum() * v.n.signum() <= 0 {
+                return Err("интервал содержит полюс подынтегральной функции".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn partial(e: &E, x: &str) -> Calc<E> {
+    let (a, b) = super::series::split(e)?;
+    let num = coefficients(&a, x)?;
+    let den = coefficients(&b, x)?;
+    let (whole, rest) = long_division(&num, &den)?;
+    let mut terms = vec![expression(&whole, x)?];
+    if rest == [ZERO] {
+        return Ok(terms.remove(0));
+    }
+    let degree = den.len() - 1;
+    let mut matrix = vec![vec![ZERO; degree + 1]; degree];
+    for (row, &value) in matrix.iter_mut().zip(&rest) {
+        row[degree] = value;
+    }
+    let mut basis = Vec::new();
+    let mut seen: Vec<Vec<Q>> = Vec::new();
+    for base in bases(&den)? {
+        let power = 1 + seen.iter().filter(|v| **v == base).count();
+        let mut divisor = vec![ONE];
+        for _ in 0..power {
+            divisor = multiply(&divisor, &base)?;
+        }
+        let (column, remainder) = long_division(&den, &divisor)?;
+        if remainder != [ZERO] {
+            return Err("parfrac: нет точного деления".into());
+        }
+        let denom = E::pow(expression(&base, x)?, E::Num(power as f64));
+        for shift in 0..base.len() - 1 {
+            for (row, value) in matrix.iter_mut().skip(shift).zip(&column) {
+                row[basis.len()] = *value;
+            }
+            basis.push(E::div(
+                E::pow(E::var(x), E::Num(shift as f64)),
+                denom.clone(),
+            ));
+        }
+        seen.push(base);
+    }
+    let values = super::linear::solve(matrix, degree)?;
+    for (q, term) in values.into_iter().zip(basis) {
+        if q != ZERO {
+            terms.push(E::mul(q.expr(), term));
+        }
+    }
+    E::Add(terms).simplify()
+}

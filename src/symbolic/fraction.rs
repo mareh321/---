@@ -19,6 +19,16 @@ pub(super) fn gcd(mut a: i128, mut b: i128) -> i128 {
 }
 
 impl Fraction {
+    pub(super) fn neg(self) -> Self {
+        Self { n: -self.n, ..self }
+    }
+    pub(super) fn sub(self, b: Self) -> Calc<Self> {
+        self.add(b.neg())
+    }
+    pub(super) fn div(self, b: Self) -> Calc<Self> {
+        self.mul(Self::new(b.d, b.n)?)
+    }
+
     pub(super) fn new(n: i128, d: i128) -> Calc<Self> {
         if d == 0 {
             return Err("деление на ноль".into());
