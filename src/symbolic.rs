@@ -3,6 +3,7 @@ use crate::value::{display_number, Calc};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 mod fraction;
+mod polynomial;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SymExpr {
@@ -32,6 +33,9 @@ pub struct SymbolicProgram {
 enum SymbolicCommand {
     Simplify,
     Expand,
+    Factor,
+    Collect(String),
+    Coeffs(String),
     Substitute(HashMap<String, SymExpr>),
 }
 
@@ -969,10 +973,27 @@ impl SymbolicProgram {
         // Keep the original expression available for domain checks even if a
         // transformation cancels a denominator before the next substitution.
         let mut domain_source = result.clone();
-        for command in &self.commands {
+        for (index, command) in self.commands.iter().enumerate() {
             result = match command {
+                SymbolicCommand::Coeffs(x) => {
+                    if index + 1 != self.commands.len() {
+                        return Err("coeffs должен завершать цепочку символьных команд".into());
+                    }
+                    domain_source.simplify()?;
+                    let entries = polynomial::coefficients(&result.simplify()?, x)?
+                        .into_iter()
+                        .map(|q| q.expr().to_string())
+                        .collect::<Vec<_>>();
+                    return Ok(SymResult {
+                        display: format!("[{}]", entries.join("; ")),
+                        expr: None,
+                        domain: domain_source.collect_domain(),
+                    });
+                }
                 SymbolicCommand::Simplify => result.simplify()?,
                 SymbolicCommand::Expand => result.expand()?,
+                SymbolicCommand::Factor => polynomial::transform(&result, None, true)?,
+                SymbolicCommand::Collect(x) => polynomial::transform(&result, Some(x), false)?,
                 SymbolicCommand::Substitute(replacements) => {
                     let replacements = replacements
                         .iter()
@@ -1046,6 +1067,9 @@ impl SymbolicCommand {
         match (keyword.as_str(), args) {
             ("simplify", []) => Ok(Self::Simplify),
             ("expand", []) => Ok(Self::Expand),
+            ("coeffs", [var]) => Ok(Self::Coeffs(identifier(*var)?)),
+            ("factor", []) => Ok(Self::Factor),
+            ("collect", [var]) => Ok(Self::Collect(identifier(*var)?)),
             ("substitute", equations) if (1..=32).contains(&equations.len()) => {
                 let mut replacements = HashMap::with_capacity(equations.len());
                 for &equation in equations {
@@ -1068,9 +1092,9 @@ impl SymbolicCommand {
                 }
                 Ok(Self::Substitute(replacements))
             }
-            ("simplify" | "expand" | "substitute", _) => Err(format!(
-                "неподдерживаемые аргументы символьной команды {keyword}"
-            )),
+            ("simplify" | "expand" | "substitute" | "factor" | "collect" | "coeffs", _) => Err(
+                format!("неподдерживаемые аргументы символьной команды {keyword}"),
+            ),
             _ => Err(format!(
                 "символьная команда {keyword} пока не поддерживается"
             )),
@@ -1262,6 +1286,58 @@ mod tests {
     }
 
     #[test]
+    fn native_polynomial_commands_and_domains() {
+        let xml =
+            roxmltree::Document::parse(include_str!("../fixtures/symbolic-factor.xmcd")).unwrap();
+        let results = xml
+            .descendants()
+            .filter(|&node| named(node, ML, "symEval"))
+            .map(|node| {
+                SymbolicProgram::from_xml(node)
+                    .unwrap()
+                    .evaluate(&HashMap::new())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            results,
+            [
+                "(x − 2)·(x − 3)",
+                "(2·x + 1)·(x − 1)^2",
+                "(2·x + 1)·(2·x − 1) / 6",
+                "−3·x^2 + 2·x^3 + 1",
+                "(x − 2)·(x − 3)  [x ≠ 0]",
+                "x^2 + 1",
+                "(x + 1)·(x − 1)·(x^2 + 1)",
+                "−5·x + x^2 + 6",
+                "[1; 0; -3; 2]",
+                "[-1/6; 0; 2/3]"
+            ]
+        );
+    }
+
+    #[test]
+    fn polynomial_limits_and_degenerate_cases() {
+        let x = SymExpr::var("x");
+        let num = SymExpr::Num;
+        let factor = |e| polynomial::transform(&e, None, true);
+        for n in [0., 1., -5.] {
+            assert_eq!(factor(num(n)).unwrap(), num(n));
+        }
+        assert!(factor(SymExpr::pow(x.clone(), num(13.))).is_err());
+        assert!(factor(SymExpr::add(x.clone(), SymExpr::var("y"))).is_err());
+        assert!(factor(SymExpr::div(num(1.), x.clone())).is_err());
+        let repeated = SymExpr::pow(x.clone(), num(12.));
+        assert_eq!(factor(repeated.clone()).unwrap(), repeated);
+        let expr = SymExpr::mul(num(-6.), SymExpr::sub(SymExpr::pow(x.clone(), num(2.)), x));
+        assert_eq!(
+            factor(expr.clone()).unwrap().expand().unwrap(),
+            expr.expand().unwrap()
+        );
+    }
+
+    #[test]
     fn native_commands_match_mathcad_results() {
         let xml = roxmltree::Document::parse(include_str!("../fixtures/mathcad15-symbolic.xmcd"))
             .unwrap();
@@ -1292,7 +1368,7 @@ mod tests {
     #[test]
     fn rejects_unknown_commands_and_modifiers_even_with_saved_results() {
         for (command, expected) in [
-            ("<id>factor</id>", "команда factor пока не поддерживается"),
+            ("<id>unknown</id>", "команда unknown пока не поддерживается"),
             (
                 "<sequence><id>simplify</id><id>trig</id></sequence>",
                 "аргументы символьной команды simplify",

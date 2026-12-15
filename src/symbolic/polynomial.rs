@@ -1,0 +1,176 @@
+//! Dense coefficients in ascending order. Keep the same power limit as expand.
+use super::{
+    fraction::{gcd, Fraction as Q, OVERFLOW},
+    Calc, SymExpr as E,
+};
+const ZERO: Q = Q { n: 0, d: 1 };
+const ONE: Q = Q { n: 1, d: 1 };
+const DEGREE: &str = "полином должен иметь степень не выше 12";
+const LIMIT: &str = "factor: превышен предел поиска рациональных корней";
+
+fn trim(v: &mut Vec<Q>) {
+    while v.len() > 1 && v.last() == Some(&ZERO) {
+        v.pop();
+    }
+}
+fn multiply(a: &[Q], b: &[Q]) -> Calc<Vec<Q>> {
+    if a.len() + b.len() > 14 {
+        return Err(DEGREE.into());
+    }
+    let mut c = vec![ZERO; a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            c[i + j] = c[i + j].add(x.mul(*y)?)?;
+        }
+    }
+    trim(&mut c);
+    Ok(c)
+}
+pub(super) fn coefficients(e: &E, x: &str) -> Calc<Vec<Q>> {
+    if let Some(q) = e.exact() {
+        return Ok(vec![q]);
+    }
+    match e {
+        E::Var(name) if name == x => Ok(vec![ZERO, ONE]),
+        E::Add(args) => {
+            let mut out = vec![ZERO];
+            for item in args {
+                let v = coefficients(item, x)?;
+                out.resize(out.len().max(v.len()), ZERO);
+                for (a, b) in out.iter_mut().zip(v) {
+                    *a = a.add(b)?;
+                }
+            }
+            trim(&mut out);
+            Ok(out)
+        }
+        E::Mul(args) => args
+            .iter()
+            .try_fold(vec![ONE], |a, b| multiply(&a, &coefficients(b, x)?)),
+        E::Pow(base, exp) => {
+            let n = exp
+                .exact()
+                .filter(|v| v.d == 1 && (0..=12).contains(&v.n))
+                .ok_or(DEGREE)?;
+            let b = coefficients(base, x)?;
+            (0..n.n).try_fold(vec![ONE], |a, _| multiply(&a, &b))
+        }
+        _ => Err(
+            "ожидается полином одной переменной с целыми или рациональными коэффициентами".into(),
+        ),
+    }
+}
+fn expression(c: &[Q], x: &str) -> Calc<E> {
+    let mut terms = Vec::new();
+    for (i, q) in c.iter().enumerate() {
+        if *q == ZERO {
+            continue;
+        }
+        terms.push(if i == 0 {
+            q.expr()
+        } else {
+            E::mul(q.expr(), E::pow(E::var(x), E::Num(i as f64)))
+        });
+    }
+    E::Add(terms).simplify()
+}
+
+fn primitive(c: &[Q]) -> Calc<(Q, Vec<i128>)> {
+    let mut den = 1;
+    for q in c {
+        den = (den / gcd(den, q.d)).checked_mul(q.d).ok_or(OVERFLOW)?;
+    }
+    let mut a = c
+        .iter()
+        .map(|q| q.mul(Q { n: den, d: 1 }).map(|r| r.n))
+        .collect::<Calc<Vec<_>>>()?;
+    let content = a.iter().copied().fold(0, gcd) * a.last().unwrap().signum();
+    for v in &mut a {
+        *v /= content;
+    }
+    Ok((Q::new(content, den)?, a))
+}
+
+fn divisors(n: i128) -> Calc<Vec<i128>> {
+    let mut list = Vec::new();
+    let mut k = 1;
+    while k <= n / k {
+        if k > 100_000 {
+            return Err(LIMIT.into());
+        }
+        if n % k == 0 {
+            list.push(k);
+            if k != n / k {
+                list.push(n / k);
+            }
+        }
+        k += 1;
+    }
+    list.sort_unstable();
+    Ok(list)
+}
+
+// Exact synthetic division by q*x-p. Reject non-integral quotient terms.
+fn divide(a: &[i128], p: i128, q: i128) -> Calc<Option<Vec<i128>>> {
+    let mut b = vec![0i128; a.len() - 1];
+    let mut carry = 0i128;
+    for i in (1..a.len()).rev() {
+        let value = a[i]
+            .checked_add(carry)
+            .filter(|v| *v != i128::MIN)
+            .ok_or(OVERFLOW)?;
+        if value % q != 0 {
+            return Ok(None);
+        }
+        b[i - 1] = value / q;
+        carry = b[i - 1].checked_mul(p).ok_or(OVERFLOW)?;
+    }
+    Ok((carry == -a[0]).then_some(b))
+}
+
+fn linear_factor(a: &[i128], budget: &mut usize) -> Calc<Option<(i128, i128, Vec<i128>)>> {
+    if a[0] == 0 {
+        return Ok(Some((0, 1, a[1..].to_vec())));
+    }
+    let numerators = divisors(a[0].abs())?;
+    for q in divisors(*a.last().unwrap())? {
+        for &n in &numerators {
+            if gcd(n, q) != 1 {
+                continue;
+            }
+            for p in [n, -n] {
+                *budget = budget.checked_sub(1).ok_or(LIMIT)?;
+                if let Some(b) = divide(a, p, q)? {
+                    return Ok(Some((p, q, b)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn transform(expr: &E, variable: Option<&str>, factor: bool) -> Calc<E> {
+    let simplified = expr.simplify()?;
+    let mut vars = std::collections::HashSet::new();
+    simplified.collect_vars(&mut vars);
+    let Some(x) = variable.or_else(|| vars.iter().next().map(String::as_str)) else {
+        return Ok(simplified);
+    };
+    let c = coefficients(&simplified, x)?;
+    if !factor || c.len() == 1 {
+        return expression(&c, x);
+    }
+    let (content, mut a) = primitive(&c)?;
+    let mut factors = vec![content.expr()];
+    let mut budget = 50_000;
+    while a.len() > 2 {
+        let Some((p, q, b)) = linear_factor(&a, &mut budget)? else {
+            break;
+        };
+        factors.push(expression(&[Q { n: -p, d: 1 }, Q { n: q, d: 1 }], x)?);
+        a = b;
+    }
+    let rest = a.into_iter().map(|n| Q { n, d: 1 }).collect::<Vec<_>>();
+    factors.push(expression(&rest, x)?);
+    E::Mul(factors).simplify()
+}

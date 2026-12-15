@@ -2,7 +2,7 @@
 //! Keep binary floating point for approximate inputs from numeric regions.
 use super::{Calc, SymExpr};
 
-const OVERFLOW: &str = "переполнение точной символьной арифметики (128 бит)";
+pub(super) const OVERFLOW: &str = "переполнение точной символьной арифметики (128 бит)";
 const SAFE: i128 = (1_i128 << 53) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,7 +11,7 @@ pub struct Fraction {
     pub(super) d: i128,
 }
 
-fn gcd(mut a: i128, mut b: i128) -> i128 {
+pub(super) fn gcd(mut a: i128, mut b: i128) -> i128 {
     while b != 0 {
         (a, b) = (b, a % b);
     }
@@ -19,7 +19,7 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
 }
 
 impl Fraction {
-    fn new(n: i128, d: i128) -> Calc<Self> {
+    pub(super) fn new(n: i128, d: i128) -> Calc<Self> {
         if d == 0 {
             return Err("деление на ноль".into());
         }
@@ -30,7 +30,7 @@ impl Fraction {
         Ok(Self { n: n / g, d: d / g })
     }
 
-    fn add(self, b: Self) -> Calc<Self> {
+    pub(super) fn add(self, b: Self) -> Calc<Self> {
         let g = gcd(self.d, b.d);
         let x = self.n.checked_mul(b.d / g).ok_or(OVERFLOW)?;
         let y = b.n.checked_mul(self.d / g).ok_or(OVERFLOW)?;
@@ -40,7 +40,7 @@ impl Fraction {
         )
     }
 
-    fn mul(self, b: Self) -> Calc<Self> {
+    pub(super) fn mul(self, b: Self) -> Calc<Self> {
         let g = gcd(self.n, b.d);
         let h = gcd(b.n, self.d);
         Self::new(

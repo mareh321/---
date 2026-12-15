@@ -642,12 +642,20 @@ def check_native_lists(tool, directory):
 
 def check_symbolic(tool, directory):
     """SYM-01: an XMCD round trip must keep rational coefficients and exclusions."""
-    filename = "symbolic-exact.xmcd"
-    source = Path(__file__).resolve().parents[1] / "fixtures" / filename
-    shutil.copyfile(source, directory / filename)
     expected = ["1/2", "2·x / 3 + x^2 + 1/9", "1  [y ≠ 0]", "x^(-1/2)  [x > 0]",
                 "0  [y ≠ 0]", "5/2", "1/10000000000000", "1", "1  [x − 1 ≠ 0]"]
-    for path in (filename, "symbolic-copy.xmcd"):
+    verify_symbolic_sheet(tool, directory, "symbolic-exact.xmcd", expected)
+    expected = ["(x − 2)·(x − 3)", "(2·x + 1)·(x − 1)^2", "(2·x + 1)·(2·x − 1) / 6",
+                "−3·x^2 + 2·x^3 + 1", "(x − 2)·(x − 3)  [x ≠ 0]", "x^2 + 1",
+                "(x + 1)·(x − 1)·(x^2 + 1)", "−5·x + x^2 + 6", "[1; 0; -3; 2]",
+                "[-1/6; 0; 2/3]"]
+    verify_symbolic_sheet(tool, directory, "symbolic-factor.xmcd", expected)
+
+
+def verify_symbolic_sheet(tool, directory, filename, expected):
+    source = Path(__file__).resolve().parents[1] / "fixtures" / filename
+    shutil.copyfile(source, directory / filename)
+    for path in (filename, "copy-" + filename):
         if path != filename:
             tool("export_xmcd", path=path)
         tool("open_sheet", path=path, discard_unsaved=True)
