@@ -38,7 +38,7 @@ fn quotient(a: &[Q], b: &[Q]) -> Calc<Vec<Q>> {
     Ok(out)
 }
 
-fn expand(e: &E, x: &str, at: Q, len: usize, budget: &mut usize) -> Calc<Vec<Q>> {
+fn expand(e: &E, x: &str, at: Q, len: usize, side: Side, budget: &mut usize) -> Calc<Vec<Q>> {
     *budget = budget
         .checked_sub(len * len)
         .ok_or("слишком сложное выражение для ряда")?;
@@ -56,7 +56,7 @@ fn expand(e: &E, x: &str, at: Q, len: usize, budget: &mut usize) -> Calc<Vec<Q>>
         }
         E::Add(args) => {
             for v in args {
-                for (a, b) in out.iter_mut().zip(expand(v, x, at, len, budget)?) {
+                for (a, b) in out.iter_mut().zip(expand(v, x, at, len, side, budget)?) {
                     *a = a.add(b)?;
                 }
             }
@@ -64,7 +64,7 @@ fn expand(e: &E, x: &str, at: Q, len: usize, budget: &mut usize) -> Calc<Vec<Q>>
         E::Mul(args) => {
             out[0] = ONE;
             for v in args {
-                out = product(&out, &expand(v, x, at, len, budget)?)?;
+                out = product(&out, &expand(v, x, at, len, side, budget)?)?;
             }
         }
         E::Pow(base, exp) => {
@@ -73,7 +73,7 @@ fn expand(e: &E, x: &str, at: Q, len: usize, budget: &mut usize) -> Calc<Vec<Q>>
                 .filter(|v| v.d == 1 && v.n.abs() <= 64)
                 .ok_or(UNSUPPORTED)?
                 .n;
-            let mut factor = expand(base, x, at, len, budget)?;
+            let mut factor = expand(base, x, at, len, side, budget)?;
             let mut n = power.abs();
             out[0] = ONE;
             while n > 0 {
@@ -92,8 +92,20 @@ fn expand(e: &E, x: &str, at: Q, len: usize, budget: &mut usize) -> Calc<Vec<Q>>
             }
         }
         E::Func(name, args) if args.len() == 1 => {
-            let u = expand(&args[0], x, at, len, budget)?;
+            let u = expand(&args[0], x, at, len, side, budget)?;
             match name.as_str() {
+                "abs" if side != Side::Both => {
+                    // A zero truncation stays zero on either side to this order.
+                    let flip = u
+                        .iter()
+                        .position(|v| *v != ZERO)
+                        .is_some_and(|i| (u[i].n < 0) ^ (side == Side::Left && i % 2 == 1));
+                    return Ok(if flip {
+                        u.into_iter().map(Q::neg).collect()
+                    } else {
+                        u
+                    });
+                }
                 "exp" | "sin" | "cos" | "tan" | "sinh" | "cosh" if u[0] == ZERO => {
                     // Differentiate the composition once and compare coefficients.
                     let mut s = vec![ZERO; len];
@@ -179,29 +191,58 @@ pub(super) fn split(e: &E) -> Calc<(E, E)> {
     Ok((E::Mul(top).simplify()?, E::Mul(bottom).simplify()?))
 }
 
-fn local(e: &E, x: &str, at: Q, len: usize) -> Calc<Vec<Q>> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Side {
+    Both,
+    Left,
+    Right,
+}
+
+struct Expansion {
+    numerator: Vec<Q>,
+    denominator: Vec<Q>,
+    order: usize,
+}
+
+fn expansion(e: &E, x: &str, at: Q, len: usize, side: Side) -> Calc<Expansion> {
     let (a, b) = split(e)?;
     let mut budget = 250_000;
-    let order = if b == E::Num(1.) || expand(&b, x, at, 1, &mut budget)?[0] != ZERO {
+    let order = if b == E::Num(1.) || expand(&b, x, at, 1, side, &mut budget)?[0] != ZERO {
         0
     } else {
-        let v = expand(&b, x, at, 13, &mut budget)?;
+        let v = expand(&b, x, at, 13, side, &mut budget)?;
         v.iter()
             .position(|q| *q != ZERO)
             .ok_or("порядок нуля знаменателя выше 12 или знаменатель тождественно нулевой")?
     };
-    let numerator = expand(&a, x, at, len + order, &mut budget)?;
+    let numerator = expand(&a, x, at, len + order, side, &mut budget)?;
+    let denominator = expand(&b, x, at, len + order, side, &mut budget)?;
+    Ok(Expansion {
+        numerator,
+        denominator,
+        order,
+    })
+}
+
+fn local(e: &E, x: &str, at: Q, len: usize) -> Calc<Vec<Q>> {
+    let Expansion {
+        numerator,
+        denominator,
+        order,
+    } = expansion(e, x, at, len, Side::Both)?;
     if numerator[..order].iter().any(|q| *q != ZERO) {
         return Err("нет конечного предела: полюс в заданной точке".into());
     }
-    let denominator = expand(&b, x, at, len + order, &mut budget)?;
     quotient(&numerator[order..], &denominator[order..])
 }
 
-pub(super) fn limit(e: &E, x: &str, center: &E) -> Calc<E> {
+pub(super) fn limit(e: &E, x: &str, center: &E, side: Side) -> Calc<E> {
     let inf = E::var("∞");
     let negative = center == &E::neg(inf.clone()).simplify()?;
     if center == &inf || negative {
+        if side != Side::Both {
+            return Err("направление задано для бесконечной точки".into());
+        }
         let (num, den) = split(e)?;
         let a = super::polynomial::coefficients(&num, x)?;
         let b = super::polynomial::coefficients(&den, x)?;
@@ -225,7 +266,35 @@ pub(super) fn limit(e: &E, x: &str, center: &E) -> Calc<E> {
     if let Some(v) = elementary(e, x, center, 1)? {
         return Ok(v[0].clone());
     }
-    Ok(local(e, x, at, 1)?[0].expr())
+    if side == Side::Both {
+        let left = finite_limit(e, x, at, Side::Left)?;
+        let right = finite_limit(e, x, at, Side::Right)?;
+        if left != right {
+            return Err("пределы слева и справа различны (скачок или полюс)".into());
+        }
+        return Ok(left);
+    }
+    finite_limit(e, x, at, side)
+}
+
+fn finite_limit(e: &E, x: &str, at: Q, side: Side) -> Calc<E> {
+    let inf = E::var("∞");
+    let Expansion {
+        numerator,
+        denominator,
+        order,
+    } = expansion(e, x, at, 1, side)?;
+    if let Some(i) = numerator[..order].iter().position(|q| *q != ZERO) {
+        // The leading term is (a_i / b_order) * (x-at)^(i-order).
+        let odd = (order - i) % 2 == 1;
+        let negative = (numerator[i].n < 0) ^ (denominator[order].n < 0);
+        return if negative ^ (odd && side == Side::Left) {
+            E::neg(inf).simplify()
+        } else {
+            Ok(inf)
+        };
+    }
+    Ok(numerator[order].div(denominator[order])?.expr())
 }
 
 // Elementary functions of an affine argument can retain symbolic constants

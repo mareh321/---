@@ -8,20 +8,27 @@ use super::{
 pub(super) enum Operator {
     Derivative(String, E),
     Integral(String, Option<(E, E)>),
-    Limit(String, E),
+    Limit(String, E, series::Side),
 }
 
 impl Operator {
-    pub(super) fn parse(node: Xml<'_, '_>) -> Calc<(E, Option<Self>)> {
+    pub(super) fn parse(node: Xml<'_, '_>) -> Calc<(E, Vec<Self>)> {
+        let mut ops = Vec::new();
+        let body = Self::parse_body(node, &mut ops)?;
+        Ok((body, ops))
+    }
+
+    // Append on return so evaluation and free-variable collection both run inside out.
+    fn parse_body(node: Xml<'_, '_>, ops: &mut Vec<Self>) -> Calc<E> {
         if !named(node, ML, "apply") {
-            return Ok((from_ml_node(node, 0)?, None));
+            return from_ml_node(node, 0);
         }
         let mut nodes = elements(node);
         let tag = nodes.next().ok_or("нет символьного оператора")?;
         if tag.tag_name().namespace() != Some(ML)
             || !matches!(kind(tag), "derivative" | "integral" | "limit")
         {
-            return Ok((from_ml_node(node, 0)?, None));
+            return from_ml_node(node, 0);
         }
         let lambda = nodes
             .next()
@@ -34,12 +41,10 @@ impl Operator {
             .ok_or("нет переменной оператора")?;
         let mut vars = elements(vars);
         let x = identifier(vars.next().ok_or("не задана переменная оператора")?)?;
-        let body = from_ml_node(
-            parts
-                .next()
-                .ok_or("нет подынтегрального выражения или функции")?,
-            0,
-        )?;
+        if node.ancestors().filter(|&n| named(n, ML, "lambda")).count() >= 8 {
+            return Err("допускается до 8 вложенных символьных операторов".into());
+        }
+        let body = Self::parse_body(parts.next().ok_or("нет выражения оператора")?, ops)?;
         let extra = nodes.next();
         if nodes.next().is_some() || vars.next().is_some() || parts.next().is_some() {
             return Err("нужны одна переменная и одно выражение".into());
@@ -57,22 +62,29 @@ impl Operator {
             ("derivative", Some("degree"), [n]) => Self::Derivative(x, n.clone()),
             ("integral", None, []) => Self::Integral(x, None),
             ("integral", Some("bounds"), [a, b]) => Self::Integral(x, Some((a.clone(), b.clone()))),
-            ("limit", Some("point"), [a]) if tag.attributes().len() == 0 => {
-                Self::Limit(x, a.clone())
+            ("limit", Some("point"), [a]) => {
+                let side = match (tag.attributes().len(), tag.attribute("direction")) {
+                    (0, None) => series::Side::Both,
+                    (1, Some("left")) => series::Side::Left,
+                    (1, Some("right")) => series::Side::Right,
+                    _ => return Err("неизвестное направление предела".into()),
+                };
+                Self::Limit(x, a.clone(), side)
             }
             _ => return Err("неподдерживаемые параметры символьного оператора".into()),
         };
-        Ok((body, Some(op)))
+        ops.push(op);
+        Ok(body)
     }
 
     pub(super) fn variable(&self) -> &str {
         match self {
-            Self::Derivative(x, _) | Self::Integral(x, _) | Self::Limit(x, _) => x,
+            Self::Derivative(x, _) | Self::Integral(x, _) | Self::Limit(x, ..) => x,
         }
     }
     pub(super) fn collect_vars(&self, vars: &mut HashSet<String>) {
         match self {
-            Self::Derivative(_, e) | Self::Limit(_, e) => e.collect_vars(vars),
+            Self::Derivative(_, e) | Self::Limit(_, e, _) => e.collect_vars(vars),
             Self::Integral(_, Some((a, b))) => {
                 a.collect_vars(vars);
                 b.collect_vars(vars);
@@ -82,6 +94,8 @@ impl Operator {
     }
 
     pub(super) fn apply(&self, body: &E, env: &HashMap<String, E>) -> Calc<E> {
+        // Bound intermediate expressions before another operator can expand them.
+        check_size(body, &mut 2048)?;
         let value = |arg: &E| substitute_bounded(arg, env)?.simplify();
         match self {
             Self::Derivative(x, n) => {
@@ -97,7 +111,7 @@ impl Operator {
                 }
                 Ok(out)
             }
-            Self::Limit(x, at) => series::limit(body, x, &value(at)?),
+            Self::Limit(x, at, side) => series::limit(body, x, &value(at)?, *side),
             Self::Integral(x, bounds) => {
                 let limits = bounds
                     .as_ref()
@@ -130,7 +144,7 @@ impl Operator {
 fn check_size(e: &E, left: &mut usize) -> Calc<()> {
     *left = left
         .checked_sub(1)
-        .ok_or("слишком сложная символьная производная")?;
+        .ok_or("слишком сложное выражение для символьного оператора")?;
     match e {
         E::Add(v) | E::Mul(v) | E::Func(_, v) => {
             for a in v {

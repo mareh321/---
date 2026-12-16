@@ -30,7 +30,7 @@ pub struct SymResult {
 
 #[derive(Debug, PartialEq)]
 pub struct SymbolicProgram {
-    operator: Option<calculus::Operator>,
+    operators: Vec<calculus::Operator>,
     expression: SymExpr,
     commands: Vec<SymbolicCommand>,
 }
@@ -974,7 +974,7 @@ impl SymbolicProgram {
         {
             return Err("assume поддерживается с simplify и expand".into());
         }
-        let (expression, operator) = if named(operand, ML, "matrix")
+        let (expression, operators) = if named(operand, ML, "matrix")
             && matches!(commands.as_slice(), [SymbolicCommand::Solve(_)])
         {
             let rows = elements(operand).collect::<Vec<_>>();
@@ -1001,13 +1001,13 @@ impl SymbolicProgram {
                     from_ml_node(row, 0)
                 })
                 .collect::<Calc<Vec<_>>>()?;
-            (SymExpr::Func("\0system".into(), equations), None)
+            (SymExpr::Func("\0system".into(), equations), Vec::new())
         } else {
             calculus::Operator::parse(operand)?
         };
         Ok(Self {
             expression,
-            operator,
+            operators,
             commands,
         })
     }
@@ -1015,7 +1015,7 @@ impl SymbolicProgram {
     pub fn collect_vars(&self, vars: &mut HashSet<String>) {
         let mut free = HashSet::new();
         self.expression.collect_vars(&mut free);
-        if let Some(op) = &self.operator {
+        for op in &self.operators {
             free.remove(op.variable());
             op.collect_vars(&mut free);
         }
@@ -1049,11 +1049,11 @@ impl SymbolicProgram {
     }
 
     pub fn evaluate(&self, env: &HashMap<String, SymExpr>) -> Calc<SymResult> {
-        if self.commands.is_empty() && self.operator.is_none() {
+        if self.commands.is_empty() && self.operators.is_empty() {
             return eval_symbolic(&self.expression, env);
         }
         let mut bindings = env.clone();
-        if let Some(op) = &self.operator {
+        for op in &self.operators {
             bindings.remove(op.variable());
         }
         for cmd in &self.commands {
@@ -1075,8 +1075,13 @@ impl SymbolicProgram {
         // Keep the original expression available for domain checks even if a
         // transformation cancels a denominator before the next substitution.
         let mut domain_source = result.clone();
-        if let Some(op) = &self.operator {
-            result = op.apply(&result, env)?;
+        for (index, op) in self.operators.iter().enumerate() {
+            // Bounds, degrees and points see outer binders but not their own binder.
+            let mut params = env.clone();
+            for outer in &self.operators[index + 1..] {
+                params.remove(outer.variable());
+            }
+            result = op.apply(&result, &params)?;
             if matches!(
                 op,
                 calculus::Operator::Limit(..) | calculus::Operator::Integral(_, Some(_))
@@ -1556,6 +1561,35 @@ mod tests {
         }
 
         #[test]
+        fn nested_scopes_and_directional_limits() {
+            const SHEET: &str = include_str!("../fixtures/symbolic-nested.xmcd");
+            let env = HashMap::from([
+                ("x".into(), SymExpr::Num(7.)),
+                ("t".into(), SymExpr::Num(9.)),
+            ]);
+            for (i, expected) in ["−∞", "∞", "∞", "6·x", "1", "4·x", "2", "-1", "1"]
+                .iter()
+                .enumerate()
+            {
+                let p = program(SHEET, i + 1);
+                let mut free = HashSet::new();
+                p.collect_vars(&mut free);
+                assert!(free.is_empty());
+                assert_eq!(
+                    &p.evaluate(&env).unwrap().to_string(),
+                    expected,
+                    "region {}",
+                    i + 1
+                );
+            }
+            let both = SHEET.replace(" direction=\"left\"", "");
+            assert!(program(&both, 8)
+                .evaluate(&env)
+                .unwrap_err()
+                .contains("различны"));
+        }
+
+        #[test]
         fn analytic_series_and_removable_limits() {
             assert_eq!(
                 value(CALC, 1),
@@ -1613,10 +1647,10 @@ mod tests {
                 );
             }
             let mut poles = program(RATIONAL, 9);
-            poles.operator = Some(calculus::Operator::Integral(
+            poles.operators = vec![calculus::Operator::Integral(
                 "x".into(),
                 Some((SymExpr::Num(-2.), SymExpr::Num(2.))),
-            ));
+            )];
             assert!(poles
                 .evaluate(&HashMap::new())
                 .unwrap_err()

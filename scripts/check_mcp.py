@@ -653,6 +653,7 @@ def check_symbolic(tool, directory):
     # Each new operator must survive an export without relying on symResult.
     for name, checks in {
         "calculus": {6: "1", 7: "1/2", 8: "120·x^3", 9: "2·x·cos(x^2)", 11: "8/3"},
+        "nested": {1: "−∞", 2: "∞", 3: "∞", 4: "6·x", 5: "1", 6: "4·x", 7: "2", 8: "-1", 9: "1"},
         "limits": {1: "3/2", 3: "−∞", 4: "sin(1)", 6: "1"},
         "rational": {5: "x = 3, y = 2", 6: "x = 1/3, y = 1/3", 7: "x = 1, y = 2, z = 3"},
         "forms": {3: "11 + 2·i", 4: "i", 6: "−i", 9: "x = 2  [x ≠ 0]"},
