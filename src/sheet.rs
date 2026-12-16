@@ -1800,18 +1800,12 @@ impl Sheet {
                         region.formula = Some(if disabled {
                             Err(DISABLED_CALCULATION.into())
                         } else {
-                            crate::symbolic::SymbolicProgram::from_xml(statement).map(|sym| {
-                                let mut used = std::collections::HashSet::new();
-                                sym.collect_vars(&mut used);
-                                let mut bindings = Vec::new();
-                                for var_name in used {
-                                    if let Some(&NameRef::Value(ref_idx)) = names.get(&var_name) {
-                                        deps.push(ref_idx);
-                                        bindings.push((var_name, ref_idx));
-                                    }
-                                }
-                                Expr::Symbolic(Box::new(sym), bindings)
-                            })
+                            Compiler {
+                                names,
+                                deps: &mut deps,
+                                defaults: &self.defaults,
+                            }
+                            .symbolic(statement, &[], &[], false)
                         });
                     }
                     (
@@ -3673,6 +3667,56 @@ mod tests {
         let mut disabled = Sheet::import(&xml).unwrap();
         disabled.full();
         assert_eq!(disabled.rendered_rich_text(1, None).unwrap().body, source);
+    }
+
+    #[test]
+    fn symbolic_numeric_boundary_rejects_unresolved_and_stale_answers() {
+        let xml = r#"<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30"><regions>
+            <region top="1"><math><m:define><m:id>v</m:id><m:symEval><m:id>unbound</m:id><m:symResult><m:real>99</m:real></m:symResult></m:symEval></m:define></math></region>
+            <region top="2"><math><m:eval><m:id>v</m:id></m:eval></math></region>
+            <region top="3"><math><m:eval><m:symEval><m:apply><m:div/><m:id>x</m:id><m:id>x</m:id></m:apply></m:symEval></m:eval></math></region>
+            <region top="4"><math><m:eval><m:symEval><m:real>7</m:real><m:symResult><m:real>99</m:real></m:symResult></m:symEval></m:eval></math></region>
+        </regions></worksheet>"#;
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        assert!(sheet.display(0).unwrap_err().contains("unbound"));
+        assert!(sheet.display(1).is_err());
+        assert!(sheet.display(2).unwrap_err().contains("x ≠ 0"));
+        assert_eq!(sheet.display(3).unwrap(), "7");
+    }
+
+    #[test]
+    fn symbolic_vectors_follow_inputs_and_clear_invalid_indices() {
+        let xml = include_str!("../fixtures/symbolic-vectors.xmcd");
+        let mut sheet = Sheet::import(xml).unwrap();
+        sheet.full();
+        for (a, degree_count, root_count) in [
+            (2., "3", "2"),
+            (0., "1", "1"),
+            (-4., "3", "2"),
+            (5., "3", "2"),
+        ] {
+            sheet.set(0, Some(a), None).unwrap();
+            sheet.incremental();
+            assert_eq!(sheet.display(3).unwrap(), degree_count);
+            assert_eq!(sheet.display(17).unwrap(), root_count);
+            assert_eq!(sheet.display(13).unwrap(), a.to_string());
+            assert_eq!(sheet.display(14).unwrap(), format!("[1; {}]", a - 1.));
+            assert_eq!(sheet.display(16).unwrap(), "5");
+            assert_eq!(sheet.display(18).unwrap(), "1");
+            if a == 0. {
+                assert!(sheet.display(5).is_err());
+                assert!(sheet.display(9).is_err());
+            } else {
+                assert_eq!(sheet.display(5).unwrap(), a.to_string());
+                assert_eq!(sheet.display(9).unwrap(), (-a).to_string());
+            }
+            let before: Vec<_> = (0..20).map(|i| sheet.display(i)).collect();
+            sheet.full();
+            for (i, result) in before.into_iter().enumerate() {
+                assert_eq!(sheet.display(i), result, "region {}", i + 1);
+            }
+        }
     }
 
     #[test]

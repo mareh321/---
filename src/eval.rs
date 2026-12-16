@@ -1147,7 +1147,11 @@ pub enum Expr {
     Calculus(Box<CalculusExpr>),
     RootInterval(Box<RootIntervalExpr>),
     IntegralCall(Box<IntegralCall>),
-    Symbolic(Box<crate::symbolic::SymbolicProgram>, Vec<(String, usize)>),
+    Symbolic {
+        program: Box<crate::symbolic::SymbolicProgram>,
+        bindings: Vec<(String, Expr)>,
+        numeric: bool,
+    },
     SolveBlock(Box<SolveBlockExpr>),
     Unpack(Box<Expr>, usize),
     PdeBlock(Arc<PdeBlock>),
@@ -1577,9 +1581,9 @@ impl Expr {
                     }
                 }
             }
-            Self::Symbolic(_, bindings) => {
-                for (_, idx) in bindings {
-                    *idx += offset;
+            Self::Symbolic { bindings, .. } => {
+                for (_, source) in bindings {
+                    source.shift_refs(offset);
                 }
             }
             Self::SolveBlock(sb) => {
@@ -1766,25 +1770,27 @@ impl Expr {
             }
             Self::Assign(assignment) => assignment.evaluate(ctx),
             Self::Program(stmts) => eval_program(stmts, ctx),
-            Self::Symbolic(sym, bindings) => {
+            Self::Symbolic {
+                program,
+                bindings,
+                numeric,
+            } => {
                 let mut env = std::collections::HashMap::new();
-                for (name, idx) in bindings {
-                    if let Ok(datum) = ctx.get(*idx) {
-                        match datum {
-                            Datum::Scalar(v) if v.dimensionless() && v.imaginary == 0. => {
-                                env.insert(name.clone(), crate::symbolic::SymExpr::num(v.number)?);
-                            }
-                            Datum::Symbolic(sr) => {
-                                if let Some(expr) = &sr.expr {
-                                    env.insert(name.clone(), expr.clone());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                for (name, source) in bindings {
+                    let expr = match source.evaluate(ctx)? {
+                        Datum::Scalar(v) if v.dimensionless() && v.imaginary == 0. => crate::symbolic::SymExpr::num(v.number)?,
+                        Datum::Symbolic(sr) if sr.domain.is_empty() && sr.column.is_none() =>
+                            sr.expr.clone().ok_or_else(|| format!("{name}: нет символьного скаляра"))?,
+                        _ => return Err(format!("{name}: нужен действительный безразмерный скаляр для символьной подстановки")),
+                    };
+                    env.insert(name.clone(), expr);
                 }
-                let result = sym.evaluate(&env)?;
-                Ok(Datum::Symbolic(Arc::new(result)))
+                let result = program.evaluate(&env)?;
+                if *numeric {
+                    result.numeric()
+                } else {
+                    Ok(Datum::Symbolic(Arc::new(result)))
+                }
             }
             Self::Calculus(calc) => Ok(calc.evaluate(ctx)?.into()),
             Self::IntegralCall(call) => {

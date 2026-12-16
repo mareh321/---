@@ -368,6 +368,7 @@ pub(super) fn taylor(e: &E, x: &str, center: &E, n: usize, domain: Vec<String>) 
     Ok(SymResult {
         display,
         expr: None,
+        column: None,
         domain,
     })
 }

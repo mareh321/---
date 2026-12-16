@@ -1,0 +1,24 @@
+<worksheet xmlns="http://schemas.mathsoft.com/worksheet30" xmlns:m="http://schemas.mathsoft.com/math30">
+  <regions>
+    <region region-id="1" top="55" left="20"><math><m:define><m:id>a</m:id><m:real>2</m:real></m:define></math></region>
+    <region region-id="2" top="110" left="20"><math><m:define><m:id>x</m:id><m:real>17</m:real></m:define></math></region>
+    <region region-id="3" top="165" left="20"><math><m:define><m:id>C</m:id><m:symEval><m:apply><m:plus/><m:apply><m:mult/><m:id>a</m:id><m:apply><m:pow/><m:id>x</m:id><m:real>2</m:real></m:apply></m:apply><m:apply><m:div/><m:real>1</m:real><m:real>3</m:real></m:apply></m:apply><m:command><m:sequence><m:id>coeffs</m:id><m:id>x</m:id></m:sequence></m:command></m:symEval></m:define></math></region>
+    <region region-id="4" top="220" left="20"><math><m:eval><m:apply><m:id>rows</m:id><m:id>C</m:id></m:apply></m:eval></math></region>
+    <region region-id="5" top="275" left="20"><math><m:eval><m:apply><m:indexer/><m:id>C</m:id><m:real>0</m:real></m:apply></m:eval></math></region>
+    <region region-id="6" top="330" left="20"><math><m:eval><m:apply><m:indexer/><m:id>C</m:id><m:real>2</m:real></m:apply></m:eval></math></region>
+    <region region-id="7" top="385" left="20"><math><m:eval><m:apply><m:id>sum</m:id><m:id>C</m:id></m:apply></m:eval></math></region>
+    <region region-id="8" top="440" left="20"><math><m:define><m:id>R</m:id><m:symEval><m:apply><m:equal/><m:apply><m:pow/><m:id>x</m:id><m:real>2</m:real></m:apply><m:id>a</m:id></m:apply><m:command><m:sequence><m:id>solve</m:id><m:id>x</m:id></m:sequence></m:command></m:symEval></m:define></math></region>
+    <region region-id="9" top="495" left="20"><math><m:eval><m:apply><m:id>sum</m:id><m:id>R</m:id></m:apply></m:eval></math></region>
+    <region region-id="10" top="550" left="20"><math><m:eval><m:apply><m:mult/><m:apply><m:indexer/><m:id>R</m:id><m:real>0</m:real></m:apply><m:apply><m:indexer/><m:id>R</m:id><m:real>1</m:real></m:apply></m:apply></m:eval></math></region>
+    <region region-id="11" top="605" left="20"><math><m:define><m:matrix rows="2" cols="1"><m:id>p</m:id><m:id>q</m:id></m:matrix><m:symEval><m:matrix rows="2" cols="1"><m:apply><m:equal/><m:apply><m:plus/><m:id>x</m:id><m:id>y</m:id></m:apply><m:id>a</m:id></m:apply><m:apply><m:equal/><m:id>y</m:id><m:real>1</m:real></m:apply></m:matrix><m:command><m:sequence><m:id>solve</m:id><m:id>x</m:id><m:id>y</m:id></m:sequence></m:command></m:symEval></m:define></math></region>
+    <region region-id="12" top="660" left="20"><math><m:eval><m:id>p</m:id></m:eval></math></region>
+    <region region-id="13" top="715" left="20"><math><m:eval><m:id>q</m:id></m:eval></math></region>
+    <region region-id="14" top="770" left="20"><math><m:eval><m:apply><m:plus/><m:id>p</m:id><m:id>q</m:id></m:apply></m:eval></math></region>
+    <region region-id="15" top="825" left="20"><math><m:symEval><m:apply><m:plus/><m:apply><m:mult/><m:id>p</m:id><m:id>x</m:id></m:apply><m:id>q</m:id></m:apply><m:command><m:sequence><m:id>coeffs</m:id><m:id>x</m:id></m:sequence></m:command></m:symEval></math></region>
+    <region region-id="16" top="880" left="20"><math><m:define><m:function><m:id>F</m:id><m:boundVars><m:id>a</m:id></m:boundVars></m:function><m:symEval><m:apply><m:plus/><m:apply><m:mult/><m:id>a</m:id><m:apply><m:pow/><m:id>x</m:id><m:real>2</m:real></m:apply></m:apply><m:apply><m:div/><m:real>1</m:real><m:real>3</m:real></m:apply></m:apply><m:command><m:sequence><m:id>coeffs</m:id><m:id>x</m:id></m:sequence></m:command></m:symEval></m:define></math></region>
+    <region region-id="17" top="935" left="20"><math><m:eval><m:apply><m:indexer/><m:apply><m:id>F</m:id><m:real>5</m:real></m:apply><m:real>2</m:real></m:apply></m:eval></math></region>
+    <region region-id="18" top="990" left="20"><math><m:eval><m:apply><m:id>rows</m:id><m:id>R</m:id></m:apply></m:eval></math></region>
+    <region region-id="19" top="1045" left="20"><math><m:eval><m:apply><m:indexer/><m:symEval><m:matrix rows="2" cols="1"><m:apply><m:equal/><m:apply><m:plus/><m:id>x</m:id><m:id>y</m:id></m:apply><m:id>a</m:id></m:apply><m:apply><m:equal/><m:id>y</m:id><m:real>1</m:real></m:apply></m:matrix><m:command><m:sequence><m:id>solve</m:id><m:id>y</m:id><m:id>x</m:id></m:sequence></m:command></m:symEval><m:real>0</m:real></m:apply></m:eval></math></region>
+    <region region-id="20" top="1100" left="20"><math><m:eval><m:apply><m:plus/><m:symEval><m:apply><m:div/><m:id>a</m:id><m:real>3</m:real></m:apply><m:command><m:sequence><m:id>collect</m:id><m:id>x</m:id></m:sequence></m:command></m:symEval><m:real>1</m:real></m:apply></m:eval></math></region>
+  </regions>
+</worksheet>

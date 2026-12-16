@@ -155,6 +155,7 @@ pub(super) fn transform(e: &E, input: &str, output: &str, inverse: bool) -> Calc
     Ok(SymResult {
         display: value.to_string(),
         expr: Some(value),
+        column: None,
         domain,
     })
 }

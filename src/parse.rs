@@ -725,6 +725,33 @@ impl Compiler<'_> {
         }
     }
 
+    pub(crate) fn symbolic(
+        &mut self,
+        node: Xml<'_, '_>,
+        params: &[String],
+        locals: &[String],
+        numeric: bool,
+    ) -> Calc<Expr> {
+        let program = crate::symbolic::SymbolicProgram::from_xml(node)?;
+        let mut used = std::collections::HashSet::new();
+        program.collect_vars(&mut used);
+        let mut names: Vec<_> = used.into_iter().collect();
+        names.sort();
+        let mut bindings = Vec::new();
+        for name in names {
+            // Unbound names are formal symbols, even when they spell a unit.
+            if locals.contains(&name) || params.contains(&name) || self.names.contains_key(&name) {
+                let source = self.resolve_name(name.clone(), params, locals)?;
+                bindings.push((name, source));
+            }
+        }
+        Ok(Expr::Symbolic {
+            program: Box::new(program),
+            bindings,
+            numeric,
+        })
+    }
+
     pub fn expression(&mut self, node: Xml<'_, '_>) -> Calc<Expr> {
         self.expression_with_params(node, &[])
     }
@@ -946,6 +973,7 @@ impl Compiler<'_> {
             "real" | "imag" | "complex" => Ok(Expr::Literal(scalar(node)?)),
             "str" => Ok(Expr::Text(node.text().unwrap_or_default().into())),
             "id" => self.resolve_name(identifier(node)?, params, locals),
+            "symEval" => self.symbolic(node, params, locals, true),
             "parens" | "eval" => {
                 let child = elements(node).next().ok_or("пустое выражение")?;
                 self.compile(child, params, locals, depth + 1)

@@ -658,6 +658,14 @@ def check_symbolic(tool, directory):
         "rational": {5: "x = 3, y = 2", 6: "x = 1/3, y = 1/3", 7: "x = 1, y = 2, z = 3"},
         "forms": {3: "11 + 2·i", 4: "i", 6: "−i", 9: "x = 2  [x ≠ 0]"},
         "laplace": {1: "6 / s^4  [Re(s) > 0]", 8: "sin(3·x)  [x ≥ 0]"},
+        "mixed": {3: "2·x + 17", 5: "4", 6: "3·x^2 + 2", 7: "6", 8: "sin(2·x)",
+                  9: "−x^(-2) + 1  [x ≠ 0]", 11: "2·x + 17", 12: "[2; 0; 3]", 14: "5", 15: "4·x·y"},
+        "branches": {1: "x  [x ≥ 0]", 2: "−x  [x ≤ 0]", 3: "x  [x > 0]",
+                     4: "−x·y  [x > 0, y < 0]", 5: "−x^3  [x < 0]", 6: "x^2",
+                     7: "−x  [x < 0]", 8: "1  [x > 0]", 9: "ln(−x)  [x < 0]",
+                     10: "abs(x)  [x ≠ 0]", 11: "−(x + y)  [x ≤ 0, y ≤ 0]",
+                     12: "x − y  [x ≥ 0, y ≤ 0]"},
+        "vectors": {4: "3", 6: "2", 9: "0", 10: "-2", 15: "[1; 1]", 17: "5", 18: "2"},
         "inputs": {3: "6·x^2", 4: "8/3", 7: "−ln(2)"},
     }.items():
         filename = f"symbolic-{name}.xmcd"
@@ -677,6 +685,31 @@ def check_symbolic(tool, directory):
         tool("export_xmcd", path="copy-" + filename)
         tool("open_sheet", path="copy-" + filename, discard_unsaved=True)
         assert before == read_values()
+        if name == "mixed":
+            tool("set_input", region_id="2", value=9)
+            changed = read_values()
+            assert changed[3] == changed[11] == "2·x + 9"
+            assert changed[6] == before[6] and changed[12] == before[12]
+            tool("set_input", region_id="1", value=4)
+            changed = read_values()
+            assert changed[5] == "16" and changed[7] == "24"
+            assert changed[12] == "[8; 0; 3]" and changed[14] == "11"
+        if name == "vectors":
+            tool("set_input", region_id="1", value=0)
+            for i in ("4", "18"):
+                assert tool("get_region", region_id=i)["value"] == "1"
+            for i in ("6", "10"):
+                stale = tool("get_region", region_id=i)
+                assert stale.get("error") and not stale.get("value"), stale
+            tool("set_input", region_id="1", value=-4)
+            complex_case = read_values()
+            assert complex_case[10] == "4" and complex_case[15] == "[1; -5]", complex_case
+            assert complex_case[17] == "5" and complex_case[19] == "1"
+            tool("export_xmcd", path="updated-vectors.xmcd")
+            tool("open_sheet", path="updated-vectors.xmcd", discard_unsaved=True)
+            assert read_values() == complex_case
+            tool("set_input", region_id="1", value=2)
+            assert read_values() == before
         if name == "inputs":
             assert "x" in before[6], before
             tool("set_input", region_id="1", value=0)

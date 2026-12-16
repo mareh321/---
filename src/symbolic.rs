@@ -3,12 +3,16 @@ use crate::value::{display_number, Calc};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 mod calculus;
+use calculus::Operand;
 mod forms;
 mod fraction;
 mod laplace;
 mod linear;
+mod numeric;
 mod polynomial;
 mod series;
+mod sign;
+use sign::Sign;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SymExpr {
@@ -25,13 +29,14 @@ pub enum SymExpr {
 pub struct SymResult {
     pub display: String,
     pub expr: Option<SymExpr>,
+    /// Exact entries in display order. A one-element column is still a vector.
+    pub column: Option<Vec<SymExpr>>,
     pub domain: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
 pub struct SymbolicProgram {
-    operators: Vec<calculus::Operator>,
-    expression: SymExpr,
+    operand: Operand,
     commands: Vec<SymbolicCommand>,
 }
 
@@ -42,7 +47,7 @@ enum SymbolicCommand {
     Factor,
     Laplace(String, String, bool),
     Complex(bool),
-    Assume(String, bool),
+    Assume(String, Sign),
     Partial(String),
     Solve(Vec<String>),
     Series(String, SymExpr, SymExpr),
@@ -148,12 +153,16 @@ impl SymExpr {
     pub fn collect_domain(&self) -> Vec<String> {
         let mut notes = Vec::new();
         self.gather_domain(&mut notes);
+        let mut notes: Vec<_> = notes
+            .into_iter()
+            .map(|(expr, sign)| sign.condition(expr))
+            .collect();
         notes.sort();
         notes.dedup();
         notes
     }
 
-    fn gather_domain(&self, out: &mut Vec<String>) {
+    fn gather_domain<'a>(&'a self, out: &mut Vec<(&'a Self, Sign)>) {
         match self {
             Self::Exact(_) | Self::Num(_) | Self::Var(_) => {}
             Self::Add(items) | Self::Mul(items) => {
@@ -166,11 +175,15 @@ impl SymExpr {
                 exp.gather_domain(out);
                 if let Some(e) = exp.simplify().ok().and_then(|v| v.number()) {
                     if e < 0. && e.fract() != 0. && base.has_any_var() {
-                        out.push(format!("{base} > 0"));
+                        out.push((base, Sign::POSITIVE));
                     } else if e < 0.0 && base.has_any_var() {
-                        out.push(format!("{base} ≠ 0"));
-                    } else if e.fract() != 0.0 && e > 0.0 && base.has_any_var() {
-                        out.push(format!("{base} ≥ 0"));
+                        out.push((base, Sign::NONZERO));
+                    } else if e.fract() != 0.0
+                        && e > 0.0
+                        && base.has_any_var()
+                        && !sign::nonnegative(base)
+                    {
+                        out.push((base, Sign::NONNEGATIVE));
                     }
                 }
             }
@@ -181,8 +194,13 @@ impl SymExpr {
                 if let [arg] = args.as_slice() {
                     if arg.has_any_var() {
                         match name.as_str() {
-                            "ln" | "log" => out.push(format!("{arg} > 0")),
-                            "sqrt" => out.push(format!("{arg} ≥ 0")),
+                            "ln" | "log" => match arg {
+                                Self::Func(f, inner) if f == "abs" && inner.len() == 1 => {
+                                    out.push((&inner[0], Sign::NONZERO))
+                                }
+                                _ => out.push((arg, Sign::POSITIVE)),
+                            },
+                            "sqrt" if !sign::nonnegative(arg) => out.push((arg, Sign::NONNEGATIVE)),
                             _ => {}
                         }
                     }
@@ -289,8 +307,22 @@ impl SymExpr {
                             Ok(Self::Func("sqrt".into(), s_args))
                         }
                     }
-                    ("sqrt", [Self::Pow(base, exp)]) if matches!(exp.as_ref(), Self::Num(n) if *n == 2.0) => {
-                        Ok(Self::Func("abs".into(), vec![(**base).clone()]))
+                    ("sqrt", [Self::Pow(base, exp)])
+                        if exp
+                            .exact()
+                            .is_some_and(|q| q.d == 1 && q.n > 0 && q.n % 2 == 0) =>
+                    {
+                        let half = fraction::Fraction {
+                            n: exp.exact().unwrap().n / 2,
+                            d: 1,
+                        }
+                        .expr();
+                        let inner = Self::pow((**base).clone(), half).simplify_depth(depth + 1)?;
+                        if sign::nonnegative(&inner) {
+                            Ok(inner)
+                        } else {
+                            Ok(Self::Func("abs".into(), vec![inner]))
+                        }
                     }
                     ("sin", [Self::Num(n)]) if is_zero(*n) => Self::num(0.0),
                     ("cos", [Self::Num(n)]) if is_zero(*n) => Self::num(1.0),
@@ -317,6 +349,16 @@ impl SymExpr {
                     if value < 0. && e.exact().map_or(power.fract() != 0., |r| r.d != 1) {
                         return Err("дробная степень в действительной области требует неотрицательного основания".into());
                     }
+                }
+                // Half powers of even powers use the same real branch as sqrt.
+                let half = matches!(
+                    e,
+                    Self::Num(0.5) | Self::Exact(fraction::Fraction { n: 1, d: 2 })
+                );
+                if half
+                    && matches!(&b, Self::Pow(_, inner) if inner.exact().is_some_and(|q| q.d==1 && q.n>0 && q.n%2==0))
+                {
+                    return Self::Func("sqrt".into(), vec![b]).simplify_depth(depth + 1);
                 }
                 if let (Some(base), Self::Num(n)) = (b.exact(), &e) {
                     if n.fract() == 0. {
@@ -974,7 +1016,7 @@ impl SymbolicProgram {
         {
             return Err("assume поддерживается с simplify и expand".into());
         }
-        let (expression, operators) = if named(operand, ML, "matrix")
+        let operand = if named(operand, ML, "matrix")
             && matches!(commands.as_slice(), [SymbolicCommand::Solve(_)])
         {
             let rows = elements(operand).collect::<Vec<_>>();
@@ -1001,24 +1043,16 @@ impl SymbolicProgram {
                     from_ml_node(row, 0)
                 })
                 .collect::<Calc<Vec<_>>>()?;
-            (SymExpr::Func("\0system".into(), equations), Vec::new())
+            Operand::Plain(SymExpr::Func("\0system".into(), equations))
         } else {
-            calculus::Operator::parse(operand)?
+            parse_operand(operand, 0)?
         };
-        Ok(Self {
-            expression,
-            operators,
-            commands,
-        })
+        Ok(Self { operand, commands })
     }
 
     pub fn collect_vars(&self, vars: &mut HashSet<String>) {
         let mut free = HashSet::new();
-        self.expression.collect_vars(&mut free);
-        for op in &self.operators {
-            free.remove(op.variable());
-            op.collect_vars(&mut free);
-        }
+        self.operand.collect_vars(&mut free);
         for command in &self.commands {
             if let SymbolicCommand::Series(x, _, _)
             | SymbolicCommand::Partial(x)
@@ -1049,13 +1083,12 @@ impl SymbolicProgram {
     }
 
     pub fn evaluate(&self, env: &HashMap<String, SymExpr>) -> Calc<SymResult> {
-        if self.commands.is_empty() && self.operators.is_empty() {
-            return eval_symbolic(&self.expression, env);
+        if let Operand::Plain(expr) = &self.operand {
+            if self.commands.is_empty() {
+                return eval_symbolic(expr, env);
+            }
         }
         let mut bindings = env.clone();
-        for op in &self.operators {
-            bindings.remove(op.variable());
-        }
         for cmd in &self.commands {
             if let SymbolicCommand::Series(x, _, _)
             | SymbolicCommand::Partial(x)
@@ -1071,26 +1104,7 @@ impl SymbolicProgram {
                 }
             }
         }
-        let mut result = substitute_bounded(&self.expression, &bindings)?;
-        // Keep the original expression available for domain checks even if a
-        // transformation cancels a denominator before the next substitution.
-        let mut domain_source = result.clone();
-        for (index, op) in self.operators.iter().enumerate() {
-            // Bounds, degrees and points see outer binders but not their own binder.
-            let mut params = env.clone();
-            for outer in &self.operators[index + 1..] {
-                params.remove(outer.variable());
-            }
-            result = op.apply(&result, &params)?;
-            if matches!(
-                op,
-                calculus::Operator::Limit(..) | calculus::Operator::Integral(_, Some(_))
-            ) {
-                domain_source = result.clone();
-            } else if matches!(op, calculus::Operator::Derivative(..)) {
-                domain_source = SymExpr::Add(vec![domain_source, result.clone()]);
-            }
-        }
+        let (mut result, mut domain_source) = self.operand.evaluate(bindings)?;
         let mut signs = HashMap::new();
         for (index, command) in self.commands.iter().enumerate() {
             result = match command {
@@ -1120,10 +1134,18 @@ impl SymbolicProgram {
                     domain_source.simplify()?;
                     let entries = polynomial::coefficients(&result.simplify()?, x)?
                         .into_iter()
-                        .map(|q| q.expr().to_string())
+                        .map(|q| q.expr())
                         .collect::<Vec<_>>();
                     return Ok(SymResult {
-                        display: format!("[{}]", entries.join("; ")),
+                        display: format!(
+                            "[{}]",
+                            entries
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ),
+                        column: Some(entries),
                         expr: None,
                         domain: domain_source.collect_domain(),
                     });
@@ -1155,11 +1177,10 @@ impl SymbolicProgram {
                     }
                     return forms::complex(&result, *polar);
                 }
-                SymbolicCommand::Assume(x, positive) => {
-                    if signs.insert(x, *positive).is_some_and(|p| p != *positive) {
-                        return Err("assume: противоречивые условия знака".into());
-                    }
-                    forms::assume(result, x, *positive)?
+                SymbolicCommand::Assume(x, constraint) => {
+                    let prior = signs.entry(x.clone()).or_insert(*constraint);
+                    *prior = prior.intersect(*constraint)?;
+                    sign::rewrite(result.simplify()?, &signs).simplify()?
                 }
                 SymbolicCommand::Simplify => result.simplify()?,
                 SymbolicCommand::Expand => result.expand()?,
@@ -1176,16 +1197,23 @@ impl SymbolicProgram {
             };
         }
         domain_source.simplify()?;
-        let mut domain = domain_source.collect_domain();
-        for (x, positive) in signs {
-            if !positive
-                && (domain.contains(&format!("{x} > 0")) || domain.contains(&format!("{x} ≥ 0")))
-            {
-                return Err(
-                    "assume: предположение несовместимо с действительной областью выражения".into(),
-                );
+        let mut restrictions = Vec::new();
+        domain_source.gather_domain(&mut restrictions);
+        let mut domain = Vec::new();
+        for (expr, constraint) in restrictions {
+            if let SymExpr::Var(name) = expr {
+                if let Some(sign) = signs.get_mut(name) {
+                    *sign = sign.intersect(constraint)?;
+                    continue;
+                }
             }
-            domain.push(format!("{x} {} 0", if positive { ">" } else { "<" }));
+            domain.push(constraint.condition(expr));
+        }
+        if !signs.is_empty() {
+            result = sign::rewrite(result.simplify()?, &signs);
+        }
+        for (x, sign) in signs {
+            domain.push(sign.condition(x));
         }
         domain.sort();
         domain.dedup();
@@ -1193,6 +1221,7 @@ impl SymbolicProgram {
         Ok(SymResult {
             display: result.to_string(),
             expr: Some(result),
+            column: None,
             domain,
         })
     }
@@ -1281,16 +1310,8 @@ impl SymbolicCommand {
             ("rectangular", []) => Ok(Self::Complex(false)),
             ("polar", []) => Ok(Self::Complex(true)),
             ("assume", [condition]) if named(*condition, ML, "apply") => {
-                let parts = elements(*condition).collect::<Vec<_>>();
-                let [op, var, zero] = parts.as_slice() else {
-                    return Err("assume: ожидается x > 0 или x < 0".into());
-                };
-                if from_ml_node(*zero, 0)? != SymExpr::Num(0.)
-                    || !matches!(kind(*op), "greaterThan" | "lessThan")
-                {
-                    return Err("assume: ожидается x > 0 или x < 0".into());
-                }
-                Ok(Self::Assume(identifier(*var)?, kind(*op) == "greaterThan"))
+                let (name, constraint) = Sign::parse(*condition)?;
+                Ok(Self::Assume(name, constraint))
             }
             ("laplace" | "invlaplace", [source, dest]) => Ok(Self::Laplace(
                 identifier(*source)?,
@@ -1334,13 +1355,17 @@ impl SymbolicCommand {
 }
 
 fn from_ml_node(node: Xml<'_, '_>, depth: usize) -> Calc<SymExpr> {
+    parse_operand(node, depth)?.plain()
+}
+
+fn parse_operand(node: Xml<'_, '_>, depth: usize) -> Calc<Operand> {
     if depth > 64 || node.tag_name().namespace() != Some(ML) {
         return Err("неподдерживаемое символьное выражение".into());
     }
     match kind(node) {
         "real" => {
             let txt = node.text().ok_or("пустое число")?.trim();
-            SymExpr::literal(txt)
+            SymExpr::literal(txt).map(Operand::Plain)
         }
         "imag" | "complex" => {
             let mut real = SymExpr::Num(0.);
@@ -1359,12 +1384,15 @@ fn from_ml_node(node: Xml<'_, '_>, depth: usize) -> Calc<SymExpr> {
                     return Err("неверное комплексное число".into());
                 }
             }
-            Ok(SymExpr::Func("complex".into(), vec![real, imag]))
+            Ok(Operand::Plain(SymExpr::Func(
+                "complex".into(),
+                vec![real, imag],
+            )))
         }
-        "id" => Ok(SymExpr::var(identifier(node)?)),
+        "id" => Ok(Operand::Plain(SymExpr::var(identifier(node)?))),
         "parens" | "eval" => {
             let child = elements(node).next().ok_or("пустое символьное выражение")?;
-            from_ml_node(child, depth + 1)
+            parse_operand(child, depth + 1)
         }
         "symEval" => {
             let mut children = elements(node);
@@ -1372,19 +1400,25 @@ fn from_ml_node(node: Xml<'_, '_>, depth: usize) -> Calc<SymExpr> {
             if children.any(|node| !named(node, ML, "symResult")) {
                 return Err("вложенные символьные команды пока не поддерживаются".into());
             }
-            from_ml_node(child, depth + 1)
+            parse_operand(child, depth + 1)
         }
         "apply" => {
             let mut items = elements(node);
             let op = items.next().ok_or("нет операции")?;
+            if op.tag_name().namespace() != Some(ML) {
+                return Err("неподдерживаемое пространство имён оператора".into());
+            }
+            if matches!(kind(op), "derivative" | "integral" | "limit") {
+                return calculus::Operator::parse(node, depth);
+            }
             let mut args = Vec::new();
             for item in items {
                 if named(item, ML, "sequence") {
                     for sub in elements(item) {
-                        args.push(from_ml_node(sub, depth + 1)?);
+                        args.push(parse_operand(sub, depth + 1)?);
                     }
                 } else {
-                    args.push(from_ml_node(item, depth + 1)?);
+                    args.push(parse_operand(item, depth + 1)?);
                 }
             }
             let op_name = if named(op, ML, "id") {
@@ -1392,19 +1426,23 @@ fn from_ml_node(node: Xml<'_, '_>, depth: usize) -> Calc<SymExpr> {
             } else {
                 kind(op).to_owned()
             };
-            match (op_name.as_str(), args.as_slice()) {
-                ("plus", [a, b]) => Ok(SymExpr::add(a.clone(), b.clone())),
-                ("minus", [a, b]) => Ok(SymExpr::sub(a.clone(), b.clone())),
-                ("neg" | "minus", [a]) => Ok(SymExpr::neg(a.clone())),
-                ("mult" | "scale", [a, b]) => Ok(SymExpr::mul(a.clone(), b.clone())),
-                ("div", [a, b]) => Ok(SymExpr::div(a.clone(), b.clone())),
-                ("pow", [a, b]) => Ok(SymExpr::pow(a.clone(), b.clone())),
-                ("equal", [a, b]) => Ok(SymExpr::sub(a.clone(), b.clone())),
-                ("absval", [a]) => Ok(SymExpr::Func("abs".into(), vec![a.clone()])),
-                _ => Ok(SymExpr::Func(op_name, args)),
-            }
+            Operand::call(op_name, args)
         }
         other => Err(format!("символьный движок пока не поддерживает <{other}>")),
+    }
+}
+
+fn application(op_name: String, args: Vec<SymExpr>) -> SymExpr {
+    match (op_name.as_str(), args.as_slice()) {
+        ("plus", [a, b]) => SymExpr::add(a.clone(), b.clone()),
+        ("minus", [a, b]) => SymExpr::sub(a.clone(), b.clone()),
+        ("neg" | "minus", [a]) => SymExpr::neg(a.clone()),
+        ("mult" | "scale", [a, b]) => SymExpr::mul(a.clone(), b.clone()),
+        ("div", [a, b]) => SymExpr::div(a.clone(), b.clone()),
+        ("pow", [a, b]) => SymExpr::pow(a.clone(), b.clone()),
+        ("equal", [a, b]) => SymExpr::sub(a.clone(), b.clone()),
+        ("absval", [a]) => SymExpr::Func("abs".into(), vec![a.clone()]),
+        _ => SymExpr::Func(op_name, args),
     }
 }
 
@@ -1425,7 +1463,8 @@ pub fn eval_symbolic(expr: &SymExpr, env: &HashMap<String, SymExpr>) -> Calc<Sym
             };
             return Ok(SymResult {
                 display,
-                expr: roots.into_iter().next(),
+                expr: (roots.len() == 1).then(|| roots[0].clone()),
+                column: Some(roots),
                 domain,
             });
         }
@@ -1435,6 +1474,7 @@ pub fn eval_symbolic(expr: &SymExpr, env: &HashMap<String, SymExpr>) -> Calc<Sym
     Ok(SymResult {
         display,
         expr: Some(simplified),
+        column: None,
         domain,
     })
 }
@@ -1553,11 +1593,37 @@ mod tests {
                 .unwrap();
             SymbolicProgram::from_xml(node).unwrap()
         }
+        fn base(operand: &Operand) -> &SymExpr {
+            match operand {
+                Operand::Plain(expr) => expr,
+                Operand::Bind(_, body) => base(body),
+                Operand::Call(..) => panic!("expected a single plain expression"),
+            }
+        }
+
         fn value(sheet: &str, id: usize) -> String {
             program(sheet, id)
                 .evaluate(&HashMap::new())
                 .unwrap()
                 .to_string()
+        }
+
+        #[test]
+        fn branches_intersect_domains_without_guessing_a_sign() {
+            const BRANCHES: &str = include_str!("../fixtures/symbolic-branches.xmcd");
+            let mut conflict = program(BRANCHES, 1);
+            conflict.commands.extend(program(BRANCHES, 5).commands);
+            assert!(conflict
+                .evaluate(&HashMap::new())
+                .unwrap_err()
+                .contains("противоречивые"));
+            let half = SymExpr::div(SymExpr::Num(1.), SymExpr::Num(2.));
+            let x = SymExpr::var("x");
+            let radical = SymExpr::pow(SymExpr::pow(x.clone(), SymExpr::Num(2.)), half);
+            assert!(radical.collect_domain().is_empty());
+            assert_eq!(radical.simplify().unwrap().to_string(), "abs(x)");
+            assert_eq!(value(BRANCHES, 8), "1  [x > 0]");
+            assert_eq!(value(BRANCHES, 10), "abs(x)  [x ≠ 0]");
         }
 
         #[test]
@@ -1621,7 +1687,10 @@ mod tests {
                 assert_eq!(value(LIMITS, id), expected);
             }
             let mut pole = program(CALC, 6);
-            pole.expression = SymExpr::div(SymExpr::Num(1.), SymExpr::var("x"));
+            let Operand::Bind(_, body) = &mut pole.operand else {
+                panic!()
+            };
+            **body = Operand::Plain(SymExpr::div(SymExpr::Num(1.), SymExpr::var("x")));
             assert!(pole
                 .evaluate(&HashMap::new())
                 .unwrap_err()
@@ -1643,14 +1712,15 @@ mod tests {
                 let primitive = p.evaluate(&HashMap::new()).unwrap().expr.unwrap();
                 assert_eq!(
                     primitive.diff("x").unwrap(),
-                    p.expression.simplify().unwrap()
+                    base(&p.operand).simplify().unwrap()
                 );
             }
             let mut poles = program(RATIONAL, 9);
-            poles.operators = vec![calculus::Operator::Integral(
-                "x".into(),
-                Some((SymExpr::Num(-2.), SymExpr::Num(2.))),
-            )];
+            let Operand::Bind(calculus::Operator::Integral(_, bounds), _) = &mut poles.operand
+            else {
+                panic!("expected a definite integral");
+            };
+            *bounds = Some((SymExpr::Num(-2.), SymExpr::Num(2.)));
             assert!(poles
                 .evaluate(&HashMap::new())
                 .unwrap_err()
@@ -1665,7 +1735,7 @@ mod tests {
                 assert!(!result.domain.is_empty());
                 for k in [-4., -2., 2., 3., 5.] {
                     let at = |e: &SymExpr| e.substitute("x", &SymExpr::Num(k)).simplify().unwrap();
-                    assert_eq!(at(&p.expression), at(result.expr.as_ref().unwrap()));
+                    assert_eq!(at(base(&p.operand)), at(result.expr.as_ref().unwrap()));
                 }
             }
         }
@@ -1701,7 +1771,7 @@ mod tests {
                 let f = p.evaluate(&HashMap::new()).unwrap();
                 assert_eq!(f.domain.len(), 1);
                 let inverse = laplace::transform(f.expr.as_ref().unwrap(), "s", "x", true).unwrap();
-                assert_eq!(inverse.expr.unwrap(), p.expression.simplify().unwrap());
+                assert_eq!(inverse.expr.unwrap(), base(&p.operand).simplify().unwrap());
             }
             assert_eq!(value(TRANSFORMS, 6), "−exp(−x) + 1  [x ≥ 0]");
         }

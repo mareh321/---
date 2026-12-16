@@ -119,7 +119,8 @@ pub(super) fn complex(e: &E, polar: bool) -> Calc<SymResult> {
     Ok(SymResult {
         display,
         domain: vec![],
-        expr: None,
+        expr: Some(E::Func("complex".into(), vec![z.0.expr(), z.1.expr()])),
+        column: None,
     })
 }
 
@@ -131,6 +132,7 @@ pub(super) fn solve(e: &E, source: &E, x: &str) -> Calc<SymResult> {
         return Ok(SymResult {
             display: format!("{x} ∈ {}", if c[0] == ZERO { "ℂ" } else { "∅" }),
             expr: None,
+            column: None,
             domain,
         });
     }
@@ -159,6 +161,10 @@ pub(super) fn solve(e: &E, source: &E, x: &str) -> Calc<SymResult> {
             return Ok(SymResult {
                 display: format!("{x} ∈ {{{pair}}}"),
                 expr: None,
+                column: Some(vec![
+                    E::Func("complex".into(), vec![a.expr(), E::neg(magnitude.clone())]),
+                    E::Func("complex".into(), vec![a.expr(), magnitude]),
+                ]),
                 domain,
             });
         }
@@ -202,29 +208,7 @@ pub(super) fn solve(e: &E, source: &E, x: &str) -> Calc<SymResult> {
     Ok(SymResult {
         display,
         domain,
-        expr: if roots.len() == 1 { roots.pop() } else { None },
+        expr: (roots.len() == 1).then(|| roots[0].clone()),
+        column: (!roots.is_empty()).then_some(roots),
     })
-}
-
-pub(super) fn assume(e: E, x: &str, positive: bool) -> Calc<E> {
-    fn rewrite(e: E, x: &str, positive: bool) -> E {
-        let visit = |v| rewrite(v, x, positive);
-        match e {
-            E::Func(name, args)
-                if name == "abs" && matches!(args.as_slice(),[E::Var(v)] if v==x) =>
-            {
-                if positive {
-                    E::var(x)
-                } else {
-                    E::neg(E::var(x))
-                }
-            }
-            E::Func(name, args) => E::Func(name, args.into_iter().map(visit).collect()),
-            E::Add(args) => E::Add(args.into_iter().map(visit).collect()),
-            E::Mul(args) => E::Mul(args.into_iter().map(visit).collect()),
-            E::Pow(a, b) => E::pow(visit(*a), visit(*b)),
-            other => other,
-        }
-    }
-    rewrite(e.simplify()?, x, positive).simplify()
 }

@@ -100,11 +100,12 @@ pub(super) fn system(equations: &[E], vars: &[String]) -> Calc<SymResult> {
     let values = solve(rows, vars.len())?;
     let answers = vars
         .iter()
-        .zip(values)
+        .zip(&values)
         .map(|(x, q)| format!("{x} = {}", q.expr()))
         .collect::<Vec<_>>();
     Ok(SymResult {
         expr: None,
+        column: Some(values.into_iter().map(Q::expr).collect()),
         display: answers.join(", "),
         domain: vec![],
     })

@@ -11,25 +11,121 @@ pub(super) enum Operator {
     Limit(String, E, series::Side),
 }
 
-impl Operator {
-    pub(super) fn parse(node: Xml<'_, '_>) -> Calc<(E, Vec<Self>)> {
-        let mut ops = Vec::new();
-        let body = Self::parse_body(node, &mut ops)?;
-        Ok((body, ops))
+/// Ordinary subtrees stay in the algebra engine. Only nodes on the path
+/// to an operator need a separate scope during worksheet evaluation.
+#[derive(Debug, PartialEq)]
+pub(super) enum Operand {
+    Plain(E),
+    Bind(Operator, Box<Operand>),
+    Call(String, Vec<Operand>),
+}
+
+impl Operand {
+    pub(super) fn plain(self) -> Calc<E> {
+        match self {
+            Self::Plain(e) => Ok(e),
+            _ => Err("оператор анализа в аргументе команды не поддерживается".into()),
+        }
     }
 
-    // Append on return so evaluation and free-variable collection both run inside out.
-    fn parse_body(node: Xml<'_, '_>, ops: &mut Vec<Self>) -> Calc<E> {
-        if !named(node, ML, "apply") {
-            return from_ml_node(node, 0);
+    pub(super) fn call(name: String, args: Vec<Self>) -> Calc<Self> {
+        if args.iter().all(|arg| matches!(arg, Self::Plain(_))) {
+            let args = args
+                .into_iter()
+                .map(Self::plain)
+                .collect::<Calc<Vec<_>>>()?;
+            Ok(Self::Plain(super::application(name, args)))
+        } else {
+            Ok(Self::Call(name, args))
         }
+    }
+
+    pub(super) fn collect_vars(&self, out: &mut HashSet<String>) {
+        match self {
+            Self::Plain(e) => e.collect_vars(out),
+            Self::Bind(op, body) => {
+                // A binder must never remove a free reference in a sibling.
+                let mut inner = HashSet::new();
+                body.collect_vars(&mut inner);
+                inner.remove(op.variable());
+                out.extend(inner);
+                op.collect_vars(out);
+            }
+            Self::Call(_, args) => {
+                for arg in args {
+                    arg.collect_vars(out);
+                }
+            }
+        }
+    }
+
+    pub(super) fn evaluate(&self, mut env: HashMap<String, E>) -> Calc<(E, E)> {
+        let mut guards = Vec::new();
+        let value = self.lower(&mut env, &mut guards, &mut 16_384)?;
+        // Keep cancelled denominators in the source checked after substitute.
+        let source = if guards.is_empty() {
+            value.clone()
+        } else {
+            guards.push(value.clone());
+            E::Func("\0domain".into(), guards)
+        };
+        Ok((value, source))
+    }
+
+    fn lower(
+        &self,
+        env: &mut HashMap<String, E>,
+        guards: &mut Vec<E>,
+        budget: &mut usize,
+    ) -> Calc<E> {
+        match self {
+            Self::Plain(e) => {
+                let value = substitute_bounded(e, env)?;
+                check_size(&value, budget)?;
+                Ok(value)
+            }
+            Self::Call(name, args) => {
+                let args = args
+                    .iter()
+                    .map(|arg| arg.lower(env, guards, budget))
+                    .collect::<Calc<_>>()?;
+                Ok(super::application(name.clone(), args))
+            }
+            Self::Bind(op, body) => {
+                let start = guards.len();
+                let previous = env.remove(op.variable());
+                let input = body.lower(env, guards, budget)?;
+                // Point, bounds and degree are outside this operator's lambda.
+                if let Some(value) = previous {
+                    env.insert(op.variable().to_owned(), value);
+                }
+                let result = op.apply(&input, env)?;
+                check_size(&result, budget)?;
+                match op {
+                    Operator::Limit(..) => guards.truncate(start),
+                    Operator::Integral(x, Some((lo, hi))) => {
+                        if guards.len() > start {
+                            let a = substitute_bounded(lo, env)?.simplify()?;
+                            let b = substitute_bounded(hi, env)?.simplify()?;
+                            for guard in &guards[start..] {
+                                check_interval(guard, x, &a, &b)?;
+                            }
+                            guards.truncate(start);
+                        }
+                    }
+                    _ if !input.collect_domain().is_empty() => guards.push(input),
+                    _ => {}
+                }
+                Ok(result)
+            }
+        }
+    }
+}
+
+impl Operator {
+    pub(super) fn parse(node: Xml<'_, '_>, depth: usize) -> Calc<Operand> {
         let mut nodes = elements(node);
         let tag = nodes.next().ok_or("нет символьного оператора")?;
-        if tag.tag_name().namespace() != Some(ML)
-            || !matches!(kind(tag), "derivative" | "integral" | "limit")
-        {
-            return from_ml_node(node, 0);
-        }
         let lambda = nodes
             .next()
             .filter(|&v| named(v, ML, "lambda"))
@@ -44,7 +140,7 @@ impl Operator {
         if node.ancestors().filter(|&n| named(n, ML, "lambda")).count() >= 8 {
             return Err("допускается до 8 вложенных символьных операторов".into());
         }
-        let body = Self::parse_body(parts.next().ok_or("нет выражения оператора")?, ops)?;
+        let body = super::parse_operand(parts.next().ok_or("нет выражения оператора")?, depth + 1)?;
         let extra = nodes.next();
         if nodes.next().is_some() || vars.next().is_some() || parts.next().is_some() {
             return Err("нужны одна переменная и одно выражение".into());
@@ -73,8 +169,7 @@ impl Operator {
             }
             _ => return Err("неподдерживаемые параметры символьного оператора".into()),
         };
-        ops.push(op);
-        Ok(body)
+        Ok(Operand::Bind(op, Box::new(body)))
     }
 
     pub(super) fn variable(&self) -> &str {
