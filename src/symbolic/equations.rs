@@ -202,7 +202,14 @@ mod tests {
             ]);
             for i in [1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15] {
                 let program = &programs[i - 1];
-                let answer = program.evaluate(&HashMap::new()).unwrap();
+                // Region 13 now includes the singular branches, so its
+                // numeric column exists only after specialization.
+                let answer = if i == 13 {
+                    program.evaluate(&env)
+                } else {
+                    program.evaluate(&HashMap::new())
+                }
+                .unwrap();
                 let values = answer.column.unwrap();
                 let (expr, _) = program.operand.evaluate(env.clone()).unwrap();
                 if let E::Func(_, rows) = expr {
@@ -248,7 +255,9 @@ mod tests {
             ("b".into(), E::Num(3.)),
             ("c".into(), E::Num(1.)),
         ]);
-        assert!(programs[12].evaluate(&env).is_err());
+        let singular = programs[12].evaluate(&env).unwrap();
+        assert_eq!(singular.display, "∅");
+        assert!(singular.column.is_none());
         env.insert("a".into(), E::Num(0.));
         assert_eq!(programs[5].evaluate(&env).unwrap().to_string(), "x = -1/3");
         let x = E::var("x");
@@ -261,6 +270,11 @@ mod tests {
             E::mul(E::var("x"), E::var("y")),
             E::sub(E::var("y"), E::var("a")),
         ];
-        assert!(crate::symbolic::linear::system(&nonlinear, &["x".into(), "y".into()]).is_err());
+        assert!(crate::symbolic::linear::system(
+            &nonlinear,
+            &["x".into(), "y".into()],
+            &E::Add(nonlinear.clone())
+        )
+        .is_err());
     }
 }

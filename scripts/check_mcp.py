@@ -683,6 +683,14 @@ def check_symbolic(tool, directory):
         "chains": {1: "−a^2 + x^2", 3: "x ∈ {-3; 3}", 4: "x = 2", 5: "x = -2", 6: "x ∈ {0; 1}",
                    8: "x = sqrt(2)", 9: "x ∈ ∅", 10: "x = -3", 11: "x = 2", 13: "18", 14: "18", 15: "5", 16: "2",
                    17: "x = (sqrt(8) + 2) / 2", 18: "x = (−sqrt(8) + 2) / 2"},
+        "rank": {1: "x = a − y, y ∈ ℂ при −2·a + b = 0; иначе ∅", 2: "x = a − y, y ∈ ℂ",
+                 3: "∅", 4: "x = a − y − z, y ∈ ℂ, z ∈ ℂ", 13: "y = a − x, x ∈ ℂ при −2·a + b = 0; иначе ∅",
+                 18: "x = −y + 2, y ∈ ℂ", 21: "∅", 22: "x = 1, y = 2", 23: "x ∈ ℂ, y ∈ ℂ"},
+        "pivots": {8: "x = (a·b)^(-1), y = c / a при a·b ≠ 0; иначе ∅",
+                   11: "x = a^(-2), y = b  [a ≠ 0]", 13: "∅", 17: "x = 4/3, y = 1/3", 22: "42"},
+        "system-chains": {1: "x = y − 3, y ∈ ℂ", 2: "∅", 3: "x = 4/3, y = 1/3", 4: "x = y − 3, y ∈ ℂ",
+                          8: "x = b, y = c  [a ≠ 0]", 10: "y = b, x = b + c", 17: "5"},
+        "large-systems": {10: "x = 7/2, y = -3/2, z = 9/2, t = 1/2", 12: "32", 13: "792", 14: "48"},
         "inputs": {3: "6·x^2", 4: "8/3", 7: "−ln(2)"},
     }.items():
         filename = f"symbolic-{name}.xmcd"
@@ -702,6 +710,35 @@ def check_symbolic(tool, directory):
         tool("export_xmcd", path="copy-" + filename)
         tool("open_sheet", path="copy-" + filename, discard_unsaved=True)
         assert before == read_values()
+        if name == "rank":
+            tool("set_input", region_id="17", value=5)
+            changed = read_values()
+            assert changed[18] == "∅" and changed[19] == "x = 5/2, y = 3"
+        if name in ("pivots", "system-chains"):
+            pivot, rhs, output = (14, 15, 17) if name == "pivots" else (11, 12, 13)
+            tool("set_input", region_id=str(pivot), value=-1)
+            assert tool("get_region", region_id=str(output))["value"] == "∅"
+            tool("set_input", region_id=str(rhs), value=-1)
+            assert tool("get_region", region_id=str(output))["value"] == "x = y + 1, y ∈ ℂ"
+            for key in range(output + 1, output + (5 if name == "pivots" else 4)):
+                stale = tool("get_region", region_id=str(key))
+                assert stale.get("error") and not stale.get("value"), stale
+            if name == "pivots":
+                assert tool("get_region", region_id="22")["value"] == "42"
+            tool("export_xmcd", path="singular-" + filename)
+            tool("open_sheet", path="singular-" + filename, discard_unsaved=True)
+            assert tool("get_region", region_id=str(output))["value"] == "x = y + 1, y ∈ ℂ"
+            tool("set_input", region_id=str(pivot), value=2)
+            tool("set_input", region_id=str(rhs), value=3)
+            assert read_values() == before
+        if name == "large-systems":
+            assert "u32 = 32·n / m" in before[15] and "u32 ∈ ℂ" in before[15]
+            tool("set_input", region_id="7", value=0)
+            for key in ("11", "12", "13", "14"):
+                stale = tool("get_region", region_id=key)
+                assert stale.get("error") and not stale.get("value"), stale
+            tool("set_input", region_id="7", value=2)
+            assert read_values() == before
         if name == "parameters":
             tool("set_input", region_id="16", value=0)
             changed = read_values()
@@ -720,7 +757,7 @@ def check_symbolic(tool, directory):
             assert read_values() == before
             tool("set_input", region_id="16", value=-1)
             singular = tool("get_region", region_id="20")
-            assert singular.get("error") and not singular.get("value"), singular
+            assert singular.get("value") == "∅" and not singular.get("error"), singular
             tool("set_input", region_id="16", value=0)
             assert read_values()[19] == "x = -1/3"
             tool("set_input", region_id="16", value=2)

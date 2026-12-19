@@ -1056,7 +1056,7 @@ impl SymbolicProgram {
             }
         }
         let operand = if named(operand, ML, "matrix")
-            && matches!(commands.as_slice(), [SymbolicCommand::Solve(_)])
+            && matches!(commands.split_last(), Some((SymbolicCommand::Solve(_), prefix)) if prefix.iter().all(|c|matches!(c,SymbolicCommand::Simplify|SymbolicCommand::Expand|SymbolicCommand::Substitute(_))))
         {
             let rows = elements(operand).collect::<Vec<_>>();
             if operand.attribute("cols") != Some("1")
@@ -1201,7 +1201,7 @@ impl SymbolicProgram {
                     }
                     if let SymExpr::Func(tag, rows) = &result {
                         if tag == "\0system" {
-                            return linear::system(rows, names);
+                            return linear::system(rows, names, &domain_source);
                         }
                     }
                     if names.len() != 1 {
