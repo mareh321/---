@@ -3686,6 +3686,25 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_native_scalar_shape_and_assumption_fallback() {
+        let mut scalar =
+            Sheet::import(include_str!("../fixtures/mathcad15-sym-092/scalar.xmcd")).unwrap();
+        scalar.full();
+        for i in 0..4 {
+            assert_eq!(scalar.display(i).unwrap(), "0");
+        }
+        for i in 4..6 {
+            assert!(scalar.display(i).unwrap_err().contains("вектор"));
+        }
+        let mut s =
+            Sheet::import(include_str!("../fixtures/mathcad15-sym-092/empty.xmcd")).unwrap();
+        s.full();
+        for (i, n) in [2, 2, 2, -2, -2, -2, 0, 0, 0].into_iter().enumerate() {
+            assert_eq!(s.display(i).unwrap(), format!("x = {n}"));
+        }
+    }
+
+    #[test]
     fn symbolic_mathcad_bindings_and_system_orientation() {
         let native = |xml: &str| {
             let xml = xml.replace(

@@ -223,7 +223,25 @@ fn long_division(num: &[Q], den: &[Q]) -> Calc<(Vec<Q>, Vec<Q>)> {
 // Mathcad returns a column with repeated roots for numeric assignments.
 // Count exact linear factors only after solve has rejected excluded points.
 pub(super) fn with_multiplicities(e: &E, x: &str, roots: &[E]) -> Calc<Vec<E>> {
-    let Ok(mut coeffs) = coefficients(e, x) else {
+    let simplified = e.simplify()?;
+    // For a power, each admissible root of its base is repeated, including
+    // radical, complex and symbolic roots. The degree bound also limits output.
+    if let E::Pow(base, exponent) = &simplified {
+        if let Some(n) = exponent
+            .exact()
+            .filter(|n| n.d == 1 && (2..=12).contains(&n.n))
+        {
+            let inner = with_multiplicities(base, x, roots)?;
+            if inner.len() * n.n as usize > 12 {
+                return Err(DEGREE.into());
+            }
+            return Ok(inner
+                .into_iter()
+                .flat_map(|v| std::iter::repeat_n(v, n.n as usize))
+                .collect());
+        }
+    }
+    let Ok(mut coeffs) = coefficients(&simplified, x) else {
         return Ok(roots.to_vec());
     };
     let mut entries = Vec::new();

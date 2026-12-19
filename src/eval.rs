@@ -6840,6 +6840,10 @@ fn builtin(op: &str, args: &[Datum], ctx: &Context<'_>) -> Calc<Datum> {
             };
             Ok(Value::scalar(angle)?.into())
         }
+        // Mathcad 15 reports zero dimensions for a scalar (including a
+        // scalar coeffs result). length still requires a vector.
+        ("rows" | "cols", [Datum::Scalar(_)]) => Ok(Value::scalar(0.)?.into()),
+        ("length", [Datum::Scalar(_)]) => Err("length требует вектор".into()),
         ("rows" | "cols" | "length", [Datum::NestedMatrix(a)]) => Value::scalar(match op {
             "rows" => a.rows,
             "cols" => a.cols,

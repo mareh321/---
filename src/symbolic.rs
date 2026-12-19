@@ -1000,8 +1000,11 @@ impl SymbolicProgram {
                 .next()
                 .ok_or("пустое символьное выражение")?;
         }
+        let native = crate::parse::mathcad_source(node);
         let mut commands = Vec::new();
+        let mut command_count = 0;
         for arrow in arrows.into_iter().rev() {
+            let outer = commands.len();
             for child in elements(arrow).skip(1) {
                 if named(child, ML, "symResult") {
                     continue;
@@ -1012,10 +1015,23 @@ impl SymbolicProgram {
                         kind(child)
                     ));
                 }
-                if commands.len() >= 16 {
+                command_count += 1;
+                if command_count > 16 {
                     return Err("слишком много символьных команд".into());
                 }
                 commands.push(SymbolicCommand::from_xml(child)?);
+            }
+            // An assumption on a second arrow applies to the evaluated
+            // result. It cannot retroactively filter the inner solve.
+            if native && outer > 0 {
+                if let SymbolicCommand::Solve(names) = &commands[outer - 1] {
+                    if commands[outer..]
+                        .iter()
+                        .all(|c| matches!(c,SymbolicCommand::Assume(x,_) if names.contains(x)))
+                    {
+                        commands.truncate(outer);
+                    }
+                }
             }
         }
         if commands
@@ -1028,10 +1044,11 @@ impl SymbolicProgram {
                     SymbolicCommand::Assume(..)
                         | SymbolicCommand::Simplify
                         | SymbolicCommand::Expand
+                        | SymbolicCommand::Substitute(_)
                         | SymbolicCommand::Solve(_)
                 )
             }) {
-                return Err("assume поддерживается с simplify, expand и solve".into());
+                return Err("assume поддерживается с simplify, expand, substitute и solve".into());
             }
             if let Some(i) = commands
                 .iter()
@@ -1090,7 +1107,7 @@ impl SymbolicProgram {
         Ok(Self {
             operand,
             commands,
-            native: crate::parse::mathcad_source(node),
+            native,
         })
     }
 
@@ -1221,6 +1238,7 @@ impl SymbolicProgram {
                         &at,
                         n.n as usize,
                         domain_source.collect_domain(),
+                        self.native,
                     );
                 }
                 SymbolicCommand::Coeffs(x) => {
@@ -1282,10 +1300,13 @@ impl SymbolicProgram {
                     let x = &names[0];
                     let mut answer = equations::solve(&result, &domain_source, x)?;
                     if let Some(sign) = signs.get(x) {
-                        answer = equations::filter_roots(answer, x, *sign, &result)?;
+                        answer = equations::filter_roots(answer, x, *sign, &result, self.native)?;
                     }
                     if self.native {
-                        if let Some(roots) = answer.column.take() {
+                        if let Some(mut roots) = answer.column.take() {
+                            forms::native_order(&mut roots)?;
+                            answer = forms::root_result(x, roots.clone(), answer.domain)?;
+                            answer.column = None;
                             let entries = polynomial::with_multiplicities(&result, x, &roots)?;
                             if entries.len() > 1 {
                                 answer.expr = None;
@@ -1315,7 +1336,27 @@ impl SymbolicProgram {
                         .iter()
                         .map(|(name, value)| Ok((name.clone(), substitute_bounded(value, env)?)))
                         .collect::<Calc<HashMap<_, _>>>()?;
+                    // A subsequent substitution consumes assumptions on the
+                    // replaced symbol. Never discard the original denominator.
+                    for (name, value) in &replacements {
+                        if let Some(constraint) = signs.remove(name) {
+                            let concrete = value.simplify()?;
+                            if !self.native && !constraint.accepts(&concrete)? {
+                                return Err(format!(
+                                    "substitute: нарушено условие {}",
+                                    constraint.condition(name)
+                                ));
+                            }
+                            if concrete.has_any_var() {
+                                return Err(
+                                    "substitute: для переменной с условием знака задайте число"
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
                     domain_source = substitute_bounded(&domain_source, &replacements)?;
+                    domain_source.simplify()?;
                     substitute_bounded(&result, &replacements)?
                 }
             };
@@ -1730,6 +1771,42 @@ mod tests {
                 .evaluate(&HashMap::new())
                 .unwrap()
                 .to_string()
+        }
+
+        #[test]
+        fn native_series_counts_from_leading_power() {
+            let series = include_str!("../fixtures/mathcad15-sym-092/series.xmcd");
+            assert_eq!(value(series, 2), "x − x^3 / 6 + O(x^4)");
+            assert_eq!(value(series, 6), "1 + x + O(x^2)");
+            assert!(value(series, 14).contains("(x − 1)^5 / 5 + O((x − 1)^6)"));
+            assert_eq!(value(series, 16), "x^2 + x^3 + O(x^4)");
+        }
+
+        #[test]
+        fn native_assume_boundary_and_arrow_scope() {
+            let manual = include_str!("../fixtures/mathcad15-sym-092/manual92.xmcd");
+            assert_eq!(value(manual, 3), "x ∈ {4·i; −4·i}");
+            assert_eq!(value(manual, 4), "x ∈ {i; −i}");
+            assert_eq!(value(manual, 7), "x = 2");
+            assert_eq!(value(manual, 9), "0");
+            assert!(program(manual, 10).evaluate(&HashMap::new()).is_err());
+            assert_eq!(value(manual, 11), "0");
+            let roots = include_str!("../fixtures/mathcad15-sym-092/roots.xmcd");
+            assert_eq!(value(roots, 13), "x ∈ {2; -2}");
+            let repeat = include_str!("../fixtures/mathcad15-sym-092/repeated.xmcd");
+            for (i, n) in [(1, 4), (2, 4), (3, 2)] {
+                let col = program(repeat, i)
+                    .evaluate(&HashMap::new())
+                    .unwrap()
+                    .column
+                    .unwrap();
+                assert_eq!(col.len(), n);
+                assert_eq!(col[0], col[1]);
+                if n == 4 {
+                    assert_eq!(col[2], col[3]);
+                    assert_ne!(col[0], col[2]);
+                }
+            }
         }
 
         #[test]

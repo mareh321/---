@@ -185,6 +185,34 @@ pub(super) fn rational_roots(equation: &E, source: &E, x: &str, c: &[Q]) -> Calc
     root_result(x, roots, domain)
 }
 
+// Native symmetric pairs are serialized positive first. Do not reorder
+// arbitrary unrelated roots or the unknowns of a system.
+pub(super) fn native_order(roots: &mut [E]) -> Calc<()> {
+    for i in 0..roots.len() {
+        let (left, right) = roots.split_at_mut(i + 1);
+        let a = &mut left[i];
+        let (magnitude, complex) = match &*a {
+            E::Func(f, v) if f == "complex" && v.len() == 2 => (&v[1], Some(&v[0])),
+            v => (v, None),
+        };
+        let negative = magnitude.number().is_some_and(|v| v < 0.)
+            || matches!(magnitude,E::Mul(args) if args.first().and_then(E::number).is_some_and(|v|v<0.));
+        if !negative {
+            continue;
+        }
+        let positive = E::neg(magnitude.clone()).simplify()?;
+        let opposite = if let Some(real) = complex {
+            E::Func("complex".into(), vec![real.clone(), positive])
+        } else {
+            positive
+        };
+        if let Some(b) = right.iter_mut().find(|r| **r == opposite) {
+            std::mem::swap(a, b);
+        }
+    }
+    Ok(())
+}
+
 fn root_text(root: &E) -> String {
     if let E::Func(name, parts) = root {
         if let ("complex", [re, im]) = (name.as_str(), parts.as_slice()) {

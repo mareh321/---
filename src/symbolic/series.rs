@@ -340,7 +340,14 @@ fn elementary(e: &E, x: &str, at: &E, len: usize) -> Calc<Option<Vec<E>>> {
     Ok(Some(values))
 }
 
-pub(super) fn taylor(e: &E, x: &str, center: &E, n: usize, domain: Vec<String>) -> Calc<SymResult> {
+pub(super) fn taylor(
+    e: &E,
+    x: &str,
+    center: &E,
+    n: usize,
+    domain: Vec<String>,
+    native: bool,
+) -> Calc<SymResult> {
     if !(1..=13).contains(&n) {
         return Err("series: порядок остатка должен быть от 1 до 13".into());
     }
@@ -349,8 +356,32 @@ pub(super) fn taylor(e: &E, x: &str, center: &E, n: usize, domain: Vec<String>) 
         .ok_or("series: нужна точная рациональная точка")?;
     let coeff = match elementary(e, x, center, n)? {
         Some(values) => values,
-        None => local(e, x, at, n)?.into_iter().map(Q::expr).collect(),
+        None => {
+            let mut values = local(e, x, at, n)?;
+            if native {
+                // In Mathcad series counts consecutive powers from the first
+                // nonzero term, including zero coefficients inside that span.
+                // Grow only when needed so low orders do not overflow due
+                // to unused high derivatives.
+                while values.len() < 13 && values.iter().all(|v| *v == ZERO) {
+                    values = local(e, x, at, (values.len() * 2).min(13))?;
+                }
+                if let Some(first) = values.iter().position(|v| *v != ZERO) {
+                    let end = first + n;
+                    if end > values.len() {
+                        values = local(e, x, at, end)?;
+                    }
+                    values.truncate(end);
+                } else if e.simplify()? == E::Num(0.) {
+                    values.truncate(n);
+                } else {
+                    return Err("series: не найден ненулевой член до степени 12".into());
+                }
+            }
+            values.into_iter().map(Q::expr).collect()
+        }
     };
+    let n = coeff.len();
     let h = E::sub(E::var(x), center.clone()).simplify()?;
     let mut terms = Vec::new();
     for (i, q) in coeff.into_iter().enumerate() {

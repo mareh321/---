@@ -157,6 +157,7 @@ pub(super) fn filter_roots(
     x: &str,
     sign: super::Sign,
     equation: &E,
+    native: bool,
 ) -> Calc<SymResult> {
     let Some(candidates) = answer.column.take() else {
         if equation.simplify()? == E::Num(0.) {
@@ -168,9 +169,18 @@ pub(super) fn filter_roots(
         return Ok(answer);
     };
     let mut roots = Vec::new();
-    for root in candidates {
-        if sign.accepts(&root)? {
-            roots.push(root);
+    for root in &candidates {
+        if sign.accepts(root)? {
+            roots.push(root.clone());
+        }
+    }
+    // On a native keyword arrow assume guides simplification. Mathcad
+    // returns the unconstrained roots if none survive (see empty.xmcd).
+    // An excluded denominator is never in candidates in the first place.
+    if native && roots.is_empty() {
+        roots = candidates;
+        if roots.iter().all(|r| r.number().is_some()) {
+            roots.sort_by(|a, b| b.number().unwrap().total_cmp(&a.number().unwrap()));
         }
     }
     forms::root_result(x, roots, answer.domain)
