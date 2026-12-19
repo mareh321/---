@@ -666,6 +666,23 @@ def check_symbolic(tool, directory):
                      10: "abs(x)  [x ≠ 0]", 11: "−(x + y)  [x ≤ 0, y ≤ 0]",
                      12: "x − y  [x ≥ 0, y ≤ 0]"},
         "vectors": {4: "3", 6: "2", 9: "0", 10: "-2", 15: "[1; 1]", 17: "5", 18: "2"},
+        "parameters": {1: "[c; b; a]", 2: "c + x·(a + b + y)", 3: "[−a·b; a − b; 1]",
+                       4: "[a^3; 3·a^2; 3·a; 1]", 5: "[b; 0; 0; 0; a]", 7: "[b / 3; a^(-1)]  [a ≠ 0]",
+                       8: "[cos(b); sin(a)]", 11: "[c; b]", 21: "10", 22: "[5; 3; 2]"},
+        "multifactor": {2: "(a + x)^2", 6: "(a + b)·(x + y)", 7: "3·a·x·(3·a + 2·x)",
+                        9: "(2·x + 3·y)·(2·x − 3·y)", 17: "[a·b; −a − b; 1]", 18: "x^2 − 9"},
+        "decimals": {1: "3/10", 2: "0", 3: "-1/8", 4: "72057594037927945/8", 5: "480",
+                     6: "[1/50; -1/2; 5/4]", 7: "x = 1/3", 9: "x = 2, y = 3/2", 10: "1/20", 13: "0.77"},
+        "equations": {1: "x = −b / a  [a ≠ 0]", 3: "x ∈ {−sqrt(a); sqrt(a)}  [a ≥ 0]",
+                      4: "x ∈ {−a; a}", 7: "x = a", 8: "x ∈ {1; 2; 3}", 9: "x ∈ {-1; 1; −i; i}",
+                      12: "x ∈ {a; b; c}", 15: "x = a − b, y = b − c, z = c", 22: "6", 23: "3",
+                      25: "x ∈ ℂ при t = 0, x ∈ ∅ при t ≠ 0", 26: "x = −z / t  [t ≠ 0]",
+                      28: "x ∈ ℂ", 30: "x ∈ ∅"},
+        "fractions": {1: "x = -1  [x − 1 ≠ 0]", 3: "x = 2/3  [x ≠ 0]", 6: "x ∈ {−i; i}  [x^2 − 1 ≠ 0]",
+                      7: "x = 2  [x − 1 ≠ 0]", 12: "x = -1  [x − 1 ≠ 0]", 13: "x ∈ ℂ  [x − 1 ≠ 0]"},
+        "chains": {1: "−a^2 + x^2", 3: "x ∈ {-3; 3}", 4: "x = 2", 5: "x = -2", 6: "x ∈ {0; 1}",
+                   8: "x = sqrt(2)", 9: "x ∈ ∅", 10: "x = -3", 11: "x = 2", 13: "18", 14: "18", 15: "5", 16: "2",
+                   17: "x = (sqrt(8) + 2) / 2", 18: "x = (−sqrt(8) + 2) / 2"},
         "inputs": {3: "6·x^2", 4: "8/3", 7: "−ln(2)"},
     }.items():
         filename = f"symbolic-{name}.xmcd"
@@ -685,6 +702,29 @@ def check_symbolic(tool, directory):
         tool("export_xmcd", path="copy-" + filename)
         tool("open_sheet", path="copy-" + filename, discard_unsaved=True)
         assert before == read_values()
+        if name == "parameters":
+            tool("set_input", region_id="16", value=0)
+            changed = read_values()
+            assert changed[1] == before[1] and changed[21] == "8" and changed[22] == "[5; 3]"
+            tool("set_input", region_id="16", value=2)
+            assert read_values() == before
+        if name == "chains":
+            tool("set_input", region_id="12", value=4)
+            changed = read_values()
+            assert changed[13] == "5" and changed[14] == "5" and changed[15] == "5"
+        if name == "equations":
+            tool("set_input", region_id="24", value=1)
+            restored = read_values()
+            assert restored[25] == "x = −t" and restored[28] == "x = 0" and restored[30] == "x = -2", restored
+            tool("set_input", region_id="24", value=0)
+            assert read_values() == before
+            tool("set_input", region_id="16", value=-1)
+            singular = tool("get_region", region_id="20")
+            assert singular.get("error") and not singular.get("value"), singular
+            tool("set_input", region_id="16", value=0)
+            assert read_values()[19] == "x = -1/3"
+            tool("set_input", region_id="16", value=2)
+            assert read_values() == before
         if name == "mixed":
             tool("set_input", region_id="2", value=9)
             changed = read_values()

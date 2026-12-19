@@ -96,6 +96,51 @@ impl Sign {
     }
 }
 
+// In a quadratic root, compare |a| and |b| sqrt(c) by their
+// rational squares. If the comparison overflows, keep the sign unknown.
+fn shifted_radical(args: &[E]) -> Option<Sign> {
+    let [first, second] = args else {
+        return None;
+    };
+    let (a, term) = if let Some(q) = first.exact() {
+        (q, second)
+    } else {
+        (second.exact()?, first)
+    };
+    let (b, root) = match term {
+        E::Mul(v) => {
+            let [scale, root] = v.as_slice() else {
+                return None;
+            };
+            (scale.exact()?, root)
+        }
+        _ => (E::Num(1.).exact()?, term),
+    };
+    let E::Func(f, parts) = root else {
+        return None;
+    };
+    if f != "sqrt" || parts.len() != 1 {
+        return None;
+    }
+    let c = parts[0].exact()?;
+    if c.n < 0 || a.n.signum() == b.n.signum() {
+        return None;
+    }
+    let difference = a.mul(a).ok()?.sub(b.mul(b).ok()?.mul(c).ok()?).ok()?;
+    let n = match difference.n.cmp(&0) {
+        std::cmp::Ordering::Greater => a.n,
+        std::cmp::Ordering::Less => b.n,
+        std::cmp::Ordering::Equal => 0,
+    };
+    Some(Sign(if n < 0 {
+        NEG
+    } else if n > 0 {
+        POS
+    } else {
+        ZERO
+    }))
+}
+
 fn infer(e: &E, known: &HashMap<String, Sign>) -> Sign {
     if let Some(n) = e.number() {
         return Sign(if n < 0. {
@@ -108,9 +153,10 @@ fn infer(e: &E, known: &HashMap<String, Sign>) -> Sign {
     }
     match e {
         E::Var(x) => known.get(x).copied().unwrap_or(ANY),
-        E::Add(args) => args
-            .iter()
-            .fold(Sign(ZERO), |a, b| a.combine(infer(b, known), false)),
+        E::Add(args) => shifted_radical(args).unwrap_or_else(|| {
+            args.iter()
+                .fold(Sign(ZERO), |a, b| a.combine(infer(b, known), false))
+        }),
         E::Mul(args) => args
             .iter()
             .fold(Sign(POS), |a, b| a.combine(infer(b, known), true)),
@@ -119,7 +165,13 @@ fn infer(e: &E, known: &HashMap<String, Sign>) -> Sign {
             Some(q) if q.d == 1 => infer(base, known),
             _ => ANY,
         },
-        E::Func(f, args) if args.len() == 1 && matches!(f.as_str(), "sqrt" | "abs" | "exp") => {
+        E::Func(f, args)
+            if args.len() == 1
+                && (f == "exp" || f == "sqrt" && args[0].exact().is_some_and(|q| q.n > 0)) =>
+        {
+            Sign::POSITIVE
+        }
+        E::Func(f, args) if args.len() == 1 && matches!(f.as_str(), "sqrt" | "abs") => {
             Sign::NONNEGATIVE
         }
         _ => ANY,
@@ -149,5 +201,23 @@ pub(super) fn rewrite(e: E, known: &HashMap<String, Sign>) -> E {
         E::Mul(args) => E::Mul(args.into_iter().map(visit).collect()),
         E::Pow(a, b) => E::pow(visit(*a), visit(*b)),
         other => other,
+    }
+}
+
+// Keep a root only when its sign is proved. A floating-point approximation
+// near zero must not decide a strict inequality.
+impl Sign {
+    pub(super) fn accepts(self, root: &E) -> Calc<bool> {
+        if matches!(root,E::Func(f,_) if f=="complex") {
+            return Ok(self == Self::NONZERO);
+        }
+        let possible = infer(root, &HashMap::new());
+        if possible.0 & self.0 == 0 {
+            return Ok(false);
+        }
+        if possible.0 & self.0 == possible.0 {
+            return Ok(true);
+        }
+        Err("solve: знак корня не установлен, уточните параметры".into())
     }
 }

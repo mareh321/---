@@ -1,4 +1,4 @@
-use super::{fraction::Fraction as Q, polynomial, Calc, SymExpr as E, SymResult};
+use super::{fraction::Fraction as Q, Calc, SymExpr as E, SymResult};
 
 const ZERO: Q = Q { n: 0, d: 1 };
 const ONE: Q = Q { n: 1, d: 1 };
@@ -124,10 +124,8 @@ pub(super) fn complex(e: &E, polar: bool) -> Calc<SymResult> {
     })
 }
 
-pub(super) fn solve(e: &E, source: &E, x: &str) -> Calc<SymResult> {
-    let equation = e.simplify()?;
+pub(super) fn rational_roots(equation: &E, source: &E, x: &str, c: &[Q]) -> Calc<SymResult> {
     let domain = source.collect_domain();
-    let c = polynomial::coefficients(&equation, x)?;
     if c.len() == 1 {
         return Ok(SymResult {
             display: format!("{x} ∈ {}", if c[0] == ZERO { "ℂ" } else { "∅" }),
@@ -147,26 +145,17 @@ pub(super) fn solve(e: &E, source: &E, x: &str) -> Calc<SymResult> {
             let a = c[1].neg().div(denominator)?;
             let radius_squared = disc.neg().div(denominator)?.div(denominator)?;
             let magnitude = E::Func("sqrt".into(), vec![radius_squared.expr()]).simplify()?;
-            let pair = if let Some(v) = magnitude.exact() {
-                format!("{}; {}", rectangular(a, v.neg()), rectangular(a, v))
-            } else if a == ZERO {
-                format!("−{magnitude}·i; {magnitude}·i")
-            } else {
-                format!(
-                    "{} − ({magnitude})·i; {} + ({magnitude})·i",
-                    a.expr(),
-                    a.expr()
-                )
-            };
-            return Ok(SymResult {
-                display: format!("{x} ∈ {{{pair}}}"),
-                expr: None,
-                column: Some(vec![
-                    E::Func("complex".into(), vec![a.expr(), E::neg(magnitude.clone())]),
+            return root_result(
+                x,
+                vec![
+                    E::Func(
+                        "complex".into(),
+                        vec![a.expr(), E::neg(magnitude.clone()).simplify()?],
+                    ),
                     E::Func("complex".into(), vec![a.expr(), magnitude]),
-                ]),
+                ],
                 domain,
-            });
+            );
         }
     }
     let candidates = if c.len() == 3 && c[1] == ZERO {
@@ -193,16 +182,36 @@ pub(super) fn solve(e: &E, source: &E, x: &str) -> Calc<SymResult> {
         }
         roots.push(r);
     }
+    root_result(x, roots, domain)
+}
+
+fn root_text(root: &E) -> String {
+    if let E::Func(name, parts) = root {
+        if let ("complex", [re, im]) = (name.as_str(), parts.as_slice()) {
+            if let (Some(a), Some(b)) = (re.exact(), im.exact()) {
+                return rectangular(a, b);
+            }
+            if *re == E::Num(0.) {
+                return format!("{im}·i");
+            }
+            if let E::Mul(factors) = im {
+                if let [E::Num(-1.), magnitude] = factors.as_slice() {
+                    return format!("{re} − ({magnitude})·i");
+                }
+            }
+            return format!("{re} + ({im})·i");
+        }
+    }
+    root.to_string()
+}
+
+pub(super) fn root_result(x: &str, roots: Vec<E>, domain: Vec<String>) -> Calc<SymResult> {
     let display = match roots.as_slice() {
         [] => format!("{x} ∈ ∅"),
         [v] => format!("{x} = {v}"),
         _ => format!(
             "{x} ∈ {{{}}}",
-            roots
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
+            roots.iter().map(root_text).collect::<Vec<_>>().join("; ")
         ),
     };
     Ok(SymResult {

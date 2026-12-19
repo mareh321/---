@@ -3,6 +3,8 @@ use super::{
     fraction::{gcd, Fraction as Q, OVERFLOW},
     Calc, SymExpr as E,
 };
+mod parameters;
+
 const ZERO: Q = Q { n: 0, d: 1 };
 const ONE: Q = Q { n: 1, d: 1 };
 const DEGREE: &str = "полином должен иметь степень не выше 12";
@@ -149,15 +151,39 @@ fn linear_factor(a: &[i128], budget: &mut usize) -> Calc<Option<(i128, i128, Vec
     Ok(None)
 }
 
-pub(super) fn transform(expr: &E, variable: Option<&str>, factor: bool) -> Calc<E> {
+// Keep rational-only algorithms (roots, poles, series) on the dense Q path.
+// A symbolic coefficient belongs only in collect/coeffs.
+pub(super) fn entries(expr: &E, x: &str) -> Calc<Vec<E>> {
+    parameters::coefficients(&expr.simplify()?, x)
+}
+
+pub(super) fn collect(expr: &E, x: &str) -> Calc<E> {
+    let mut terms = Vec::new();
+    for (degree, entry) in entries(expr, x)?.into_iter().enumerate() {
+        if entry == E::Num(0.) {
+            continue;
+        }
+        terms.push(if degree == 0 {
+            entry
+        } else {
+            E::mul(entry, E::pow(E::var(x), E::Num(degree as f64)))
+        });
+    }
+    E::Add(terms).simplify()
+}
+
+pub(super) fn factor(expr: &E) -> Calc<E> {
     let simplified = expr.simplify()?;
     let mut vars = std::collections::HashSet::new();
     simplified.collect_vars(&mut vars);
-    let Some(x) = variable.or_else(|| vars.iter().next().map(String::as_str)) else {
+    if vars.len() > 1 {
+        return parameters::factor(&simplified);
+    }
+    let Some(x) = vars.iter().next() else {
         return Ok(simplified);
     };
     let c = coefficients(&simplified, x)?;
-    if !factor || c.len() == 1 {
+    if c.len() == 1 {
         return expression(&c, x);
     }
     let (content, mut a) = primitive(&c)?;
@@ -240,10 +266,102 @@ pub(super) fn check_poles(e: &E, x: &str, a: Q, b: Q) -> Calc<()> {
     Ok(())
 }
 
+// Exact numerator and denominator for sums, products and integer powers.
+// Source restrictions are kept separately: cancelling a denominator here
+// must never restore a point excluded by the worksheet expression.
+fn ratio(e: &E, x: &str) -> Calc<(Vec<Q>, Vec<Q>)> {
+    match e {
+        E::Add(args) => {
+            let (mut n, mut d) = (vec![ZERO], vec![ONE]);
+            for arg in args {
+                let (p, q) = ratio(arg, x)?;
+                let rhs = if d == q {
+                    p
+                } else {
+                    n = multiply(&n, &q)?;
+                    let right = multiply(&p, &d)?;
+                    d = multiply(&d, &q)?;
+                    right
+                };
+                n.resize(n.len().max(rhs.len()), ZERO);
+                for (a, b) in n.iter_mut().zip(rhs) {
+                    *a = a.add(b)?;
+                }
+                trim(&mut n);
+            }
+            Ok((n, d))
+        }
+        E::Mul(args) => {
+            let (mut n, mut d) = (vec![ONE], vec![ONE]);
+            for arg in args {
+                let (p, q) = ratio(arg, x)?;
+                n = multiply(&n, &p)?;
+                d = multiply(&d, &q)?;
+            }
+            Ok((n, d))
+        }
+        E::Pow(base, exponent) => {
+            let power = exponent
+                .exact()
+                .filter(|v| v.d == 1 && v.n.abs() <= 12)
+                .ok_or(DEGREE)?
+                .n;
+            let (mut p, mut q) = ratio(base, x)?;
+            if power < 0 {
+                if p == [ZERO] {
+                    return Err("деление на ноль".into());
+                }
+                std::mem::swap(&mut p, &mut q);
+            }
+            let (mut n, mut d) = (vec![ONE], vec![ONE]);
+            for _ in 0..power.abs() {
+                n = multiply(&n, &p)?;
+                d = multiply(&d, &q)?;
+            }
+            Ok((n, d))
+        }
+        _ => Ok((coefficients(e, x)?, vec![ONE])),
+    }
+}
+
+// Remove every multiplicity of a forbidden factor. Dividing by the gcd
+// only once would leave a spurious root in (x-1)^3 / (x-1) = 0.
+fn exclude(n: &mut Vec<Q>, forbidden: &[Q]) -> Calc<()> {
+    if forbidden == [ZERO] {
+        return Err("solve: тождественно нулевой знаменатель".into());
+    }
+    while n.len() > 1 && forbidden.len() > 1 {
+        let (mut a, mut b) = (n.clone(), forbidden.to_vec());
+        while b != [ZERO] {
+            let (_, rem) = long_division(&a, &b)?;
+            a = b;
+            b = rem;
+        }
+        if a.len() == 1 {
+            break;
+        }
+        let (reduced, rem) = long_division(n, &a)?;
+        if rem != [ZERO] {
+            return Err("solve: нет точного деления на общий множитель".into());
+        }
+        *n = reduced;
+    }
+    Ok(())
+}
+
+pub(super) fn admissible_numerator(e: &E, guards: &[&E], x: &str) -> Calc<E> {
+    let (mut n, d) = ratio(e, x)?;
+    exclude(&mut n, &d)?;
+    for arg in guards {
+        let (p, q) = ratio(&arg.simplify()?, x)?;
+        exclude(&mut n, &p)?;
+        exclude(&mut n, &q)?;
+    }
+    expression(&n, x)
+}
+
 pub(super) fn partial(e: &E, x: &str) -> Calc<E> {
-    let (a, b) = super::series::split(e)?;
-    let num = coefficients(&a, x)?;
-    let den = coefficients(&b, x)?;
+    let (num, den) = ratio(&e.simplify()?, x)?;
     let (whole, rest) = long_division(&num, &den)?;
     let mut terms = vec![expression(&whole, x)?];
     if rest == [ZERO] {

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 mod calculus;
 use calculus::Operand;
+mod equations;
 mod forms;
 mod fraction;
 mod laplace;
@@ -984,37 +985,75 @@ impl fmt::Display for SymExpr {
 
 impl SymbolicProgram {
     pub fn from_xml(node: Xml<'_, '_>) -> Calc<Self> {
-        let mut children = elements(node);
-        let operand = children.next().ok_or("пустое символьное выражение")?;
+        // A worksheet can serialize a chain as several commands on one
+        // arrow or as one arrow directly inside another. Preserve inner-first
+        // order and ignore cached answers at every level.
+        let mut arrows = Vec::new();
+        let mut operand = node;
+        while named(operand, ML, "symEval") {
+            if arrows.len() >= 16 {
+                return Err("слишком много вложенных символьных стрелок".into());
+            }
+            arrows.push(operand);
+            operand = elements(operand)
+                .next()
+                .ok_or("пустое символьное выражение")?;
+        }
         let mut commands = Vec::new();
-        for child in children {
-            if named(child, ML, "symResult") {
-                continue;
+        for arrow in arrows.into_iter().rev() {
+            for child in elements(arrow).skip(1) {
+                if named(child, ML, "symResult") {
+                    continue;
+                }
+                if !named(child, ML, "command") {
+                    return Err(format!(
+                        "неподдерживаемое поле символьного вычисления <{}>",
+                        kind(child)
+                    ));
+                }
+                if commands.len() >= 16 {
+                    return Err("слишком много символьных команд".into());
+                }
+                commands.push(SymbolicCommand::from_xml(child)?);
             }
-            if !named(child, ML, "command") {
-                return Err(format!(
-                    "неподдерживаемое поле символьного вычисления <{}>",
-                    kind(child)
-                ));
-            }
-            if commands.len() >= 16 {
-                return Err("слишком много символьных команд".into());
-            }
-            commands.push(SymbolicCommand::from_xml(child)?);
         }
         if commands
             .iter()
             .any(|c| matches!(c, SymbolicCommand::Assume(..)))
-            && commands.iter().any(|c| {
+        {
+            if commands.iter().any(|c| {
                 !matches!(
                     c,
                     SymbolicCommand::Assume(..)
                         | SymbolicCommand::Simplify
                         | SymbolicCommand::Expand
+                        | SymbolicCommand::Solve(_)
                 )
-            })
-        {
-            return Err("assume поддерживается с simplify и expand".into());
+            }) {
+                return Err("assume поддерживается с simplify, expand и solve".into());
+            }
+            if let Some(i) = commands
+                .iter()
+                .position(|c| matches!(c, SymbolicCommand::Solve(_)))
+            {
+                let SymbolicCommand::Solve(vars) = &commands[i] else {
+                    unreachable!()
+                };
+                if vars.len() != 1
+                    || commands
+                        .iter()
+                        .any(|c| matches!(c,SymbolicCommand::Assume(name,_) if name!=&vars[0]))
+                    || !commands[i + 1..]
+                        .iter()
+                        .all(|c| matches!(c, SymbolicCommand::Assume(..)))
+                {
+                    return Err(
+                        "solve: допустимы только условия знака для одной неизвестной".into(),
+                    );
+                }
+                let solve = commands.remove(i);
+                commands.push(solve);
+            }
         }
         let operand = if named(operand, ML, "matrix")
             && matches!(commands.as_slice(), [SymbolicCommand::Solve(_)])
@@ -1088,6 +1127,8 @@ impl SymbolicProgram {
                 return eval_symbolic(expr, env);
             }
         }
+        // The native worksheet mathcad15-symbolic.xmcd (region 7)
+        // resolves existing worksheet values before substitute runs.
         let mut bindings = env.clone();
         for cmd in &self.commands {
             if let SymbolicCommand::Series(x, _, _)
@@ -1132,10 +1173,7 @@ impl SymbolicProgram {
                         return Err("coeffs должен завершать цепочку символьных команд".into());
                     }
                     domain_source.simplify()?;
-                    let entries = polynomial::coefficients(&result.simplify()?, x)?
-                        .into_iter()
-                        .map(|q| q.expr())
-                        .collect::<Vec<_>>();
+                    let entries = polynomial::entries(&result, x)?;
                     return Ok(SymResult {
                         display: format!(
                             "[{}]",
@@ -1169,7 +1207,12 @@ impl SymbolicProgram {
                     if names.len() != 1 {
                         return Err("solve: задайте систему столбцом уравнений".into());
                     }
-                    return forms::solve(&result, &domain_source, &names[0]);
+                    let x = &names[0];
+                    let answer = equations::solve(&result, &domain_source, x)?;
+                    if let Some(sign) = signs.get(x) {
+                        return equations::filter_roots(answer, x, *sign, &result);
+                    }
+                    return Ok(answer);
                 }
                 SymbolicCommand::Complex(polar) => {
                     if self.commands.len() != 1 {
@@ -1184,8 +1227,8 @@ impl SymbolicProgram {
                 }
                 SymbolicCommand::Simplify => result.simplify()?,
                 SymbolicCommand::Expand => result.expand()?,
-                SymbolicCommand::Factor => polynomial::transform(&result, None, true)?,
-                SymbolicCommand::Collect(x) => polynomial::transform(&result, Some(x), false)?,
+                SymbolicCommand::Factor => polynomial::factor(&result)?,
+                SymbolicCommand::Collect(x) => polynomial::collect(&result, x)?,
                 SymbolicCommand::Substitute(replacements) => {
                     let replacements = replacements
                         .iter()
@@ -1813,12 +1856,13 @@ mod tests {
     fn polynomial_limits_and_degenerate_cases() {
         let x = SymExpr::var("x");
         let num = SymExpr::Num;
-        let factor = |e| polynomial::transform(&e, None, true);
+        let factor = |e| polynomial::factor(&e);
         for n in [0., 1., -5.] {
             assert_eq!(factor(num(n)).unwrap(), num(n));
         }
         assert!(factor(SymExpr::pow(x.clone(), num(13.))).is_err());
-        assert!(factor(SymExpr::add(x.clone(), SymExpr::var("y"))).is_err());
+        let linear = SymExpr::add(x.clone(), SymExpr::var("y"));
+        assert_eq!(factor(linear.clone()).unwrap(), linear);
         assert!(factor(SymExpr::div(num(1.), x.clone())).is_err());
         let repeated = SymExpr::pow(x.clone(), num(12.));
         assert_eq!(factor(repeated.clone()).unwrap(), repeated);

@@ -1,4 +1,4 @@
-//! Exact coefficients for integer XML literals and their rational combinations.
+//! Exact base-ten XML literals and rational arithmetic within i128.
 //! Keep binary floating point for approximate inputs from numeric regions.
 use super::{Calc, SymExpr};
 
@@ -82,11 +82,49 @@ impl Fraction {
 
 impl SymExpr {
     pub(super) fn literal(text: &str) -> Calc<Self> {
-        let digits = text.trim_start_matches(['+', '-']);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(Fraction::new(text.parse().map_err(|_| OVERFLOW)?, 1)?.expr());
+        // A decimal XML literal is a written rational, unlike a floating
+        // point value already computed by a numerical worksheet region.
+        let invalid = || format!("неверное число {text}");
+        let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.parse::<i32>().map_err(|_| invalid())?),
+            None => (text, 0),
+        };
+        let unsigned = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
+        let (whole, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        if whole.is_empty() && frac.is_empty()
+            || !whole
+                .bytes()
+                .chain(frac.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
         }
-        Self::num(text.parse().map_err(|_| format!("неверное число {text}"))?)
+        let digits = format!("{whole}{frac}");
+        let trimmed = digits.trim_end_matches('0');
+        if trimmed.is_empty() {
+            return Ok(Self::Num(0.));
+        }
+        let mut n = trimmed.parse::<i128>().map_err(|_| OVERFLOW)?;
+        if mantissa.starts_with('-') {
+            n = -n;
+        }
+        let scale = i64::from(exponent) + (digits.len() - trimmed.len()) as i64 - frac.len() as i64;
+        if scale > 38 || scale < -127 {
+            return Err(OVERFLOW.into());
+        }
+        let mut d = 1i128;
+        if scale >= 0 {
+            n = n.checked_mul(10i128.pow(scale as u32)).ok_or(OVERFLOW)?;
+        } else {
+            // Reduce at each step, so 5e-39 can fail cleanly and 125e-40
+            // can still fit even though 10^40 itself overflows.
+            for _ in scale..0 {
+                let g = gcd(n, 10);
+                n /= g;
+                d = d.checked_mul(10 / g).ok_or(OVERFLOW)?;
+            }
+        }
+        Ok(Fraction::new(n, d)?.expr())
     }
 
     pub(super) fn exact(&self) -> Option<Fraction> {
@@ -116,5 +154,43 @@ impl SymExpr {
         let a = self.number().ok_or("ожидается числовой коэффициент")?;
         let b = b.number().ok_or("ожидается числовой коэффициент")?;
         Self::num(if product { a * b } else { a + b })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_decimal_literals_do_not_round_via_binary_floats() {
+        for (text, expected) in [
+            ("9007199254740993.125", "72057594037927945/8"),
+            ("+1.25e-2", "1/80"),
+            ("-0.1250E+3", "-125"),
+            ("1.", "1"),
+            (".1", "1/10"),
+            ("0e-500", "0"),
+            ("125e-40", "1/80000000000000000000000000000000000000"),
+        ] {
+            assert_eq!(
+                SymExpr::literal(text).unwrap().to_string(),
+                expected,
+                "{text}"
+            );
+        }
+        for invalid in [
+            ".",
+            "-",
+            "e4",
+            "3e",
+            "1e-500",
+            "--2",
+            "1.2.3",
+            "1e39",
+            "5e-39",
+            "NaN",
+            "1e-2147483648",
+        ] {
+            assert!(SymExpr::literal(invalid).is_err(), "{invalid}");
+        }
     }
 }
