@@ -1787,7 +1787,7 @@ impl Expr {
                 }
                 let result = program.evaluate(&env)?;
                 if *numeric {
-                    result.numeric()
+                    result.numeric(program.system_row())
                 } else {
                     Ok(Datum::Symbolic(Arc::new(result)))
                 }

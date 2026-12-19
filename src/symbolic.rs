@@ -37,6 +37,7 @@ pub struct SymResult {
 
 #[derive(Debug, PartialEq)]
 pub struct SymbolicProgram {
+    native: bool,
     operand: Operand,
     commands: Vec<SymbolicCommand>,
 }
@@ -1086,13 +1087,49 @@ impl SymbolicProgram {
         } else {
             parse_operand(operand, 0)?
         };
-        Ok(Self { operand, commands })
+        Ok(Self {
+            operand,
+            commands,
+            native: crate::parse::mathcad_source(node),
+        })
+    }
+
+    pub(crate) fn system_row(&self) -> bool {
+        self.native
+            && matches!(self.commands.last(),Some(SymbolicCommand::Solve(names)) if names.len()>1)
+    }
+
+    fn native_argument(&self, command: &SymbolicCommand) -> bool {
+        self.native
+            && matches!(
+                command,
+                SymbolicCommand::Solve(_)
+                    | SymbolicCommand::Coeffs(_)
+                    | SymbolicCommand::Partial(_)
+                    | SymbolicCommand::Series(..)
+                    | SymbolicCommand::Assume(..)
+                    | SymbolicCommand::Collect(_)
+            )
     }
 
     pub fn collect_vars(&self, vars: &mut HashSet<String>) {
         let mut free = HashSet::new();
         self.operand.collect_vars(&mut free);
         for command in &self.commands {
+            if self.native_argument(command) {
+                match command {
+                    SymbolicCommand::Solve(names) => free.extend(names.iter().cloned()),
+                    SymbolicCommand::Coeffs(x)
+                    | SymbolicCommand::Partial(x)
+                    | SymbolicCommand::Series(x, ..)
+                    | SymbolicCommand::Assume(x, _)
+                    | SymbolicCommand::Collect(x) => {
+                        free.insert(x.clone());
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if let SymbolicCommand::Series(x, _, _)
             | SymbolicCommand::Partial(x)
             | SymbolicCommand::Collect(x)
@@ -1131,6 +1168,24 @@ impl SymbolicProgram {
         // resolves existing worksheet values before substitute runs.
         let mut bindings = env.clone();
         for cmd in &self.commands {
+            if self.native_argument(cmd) {
+                match cmd {
+                    SymbolicCommand::Solve(names)
+                        if names.iter().any(|name| env.contains_key(name)) =>
+                    {
+                        return Err("solve: неизвестной уже присвоено значение на листе".into())
+                    }
+                    SymbolicCommand::Series(x, ..)
+                    | SymbolicCommand::Partial(x)
+                    | SymbolicCommand::Assume(x, _)
+                        if env.contains_key(x) =>
+                    {
+                        return Err(format!("нет независимой переменной: {x} уже определена"))
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if let SymbolicCommand::Series(x, _, _)
             | SymbolicCommand::Partial(x)
             | SymbolicCommand::Collect(x)
@@ -1173,7 +1228,24 @@ impl SymbolicProgram {
                         return Err("coeffs должен завершать цепочку символьных команд".into());
                     }
                     domain_source.simplify()?;
+                    if self.native && env.contains_key(x) {
+                        let expr = result.simplify()?;
+                        return Ok(SymResult {
+                            display: expr.to_string(),
+                            expr: Some(expr),
+                            column: None,
+                            domain: domain_source.collect_domain(),
+                        });
+                    }
                     let entries = polynomial::entries(&result, x)?;
+                    if self.native && entries.len() == 1 {
+                        return Ok(SymResult {
+                            display: entries[0].to_string(),
+                            expr: Some(entries[0].clone()),
+                            column: None,
+                            domain: domain_source.collect_domain(),
+                        });
+                    }
                     return Ok(SymResult {
                         display: format!(
                             "[{}]",
@@ -1208,9 +1280,18 @@ impl SymbolicProgram {
                         return Err("solve: задайте систему столбцом уравнений".into());
                     }
                     let x = &names[0];
-                    let answer = equations::solve(&result, &domain_source, x)?;
+                    let mut answer = equations::solve(&result, &domain_source, x)?;
                     if let Some(sign) = signs.get(x) {
-                        return equations::filter_roots(answer, x, *sign, &result);
+                        answer = equations::filter_roots(answer, x, *sign, &result)?;
+                    }
+                    if self.native {
+                        if let Some(roots) = answer.column.take() {
+                            let entries = polynomial::with_multiplicities(&result, x, &roots)?;
+                            if entries.len() > 1 {
+                                answer.expr = None;
+                                answer.column = Some(entries);
+                            }
+                        }
                     }
                     return Ok(answer);
                 }
@@ -1691,6 +1772,13 @@ mod tests {
                     i + 1
                 );
             }
+            let legacy = SHEET.replace(
+                "</m:lambda><m:real>0</m:real>",
+                "</m:lambda><m:point><m:real>0</m:real></m:point>",
+            );
+            assert_ne!(legacy, SHEET);
+            assert_eq!(value(&legacy, 1), "−∞");
+            assert_eq!(value(&legacy, 2), "∞");
             let both = SHEET.replace(" direction=\"left\"", "");
             assert!(program(&both, 8)
                 .evaluate(&env)

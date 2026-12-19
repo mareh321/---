@@ -6,7 +6,7 @@ use super::{
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Operator {
-    Derivative(String, E),
+    Derivative(String, E, bool),
     Integral(String, Option<(E, E)>),
     Limit(String, E, series::Side),
 }
@@ -100,6 +100,23 @@ impl Operand {
                     env.insert(op.variable().to_owned(), value);
                 }
                 let result = op.apply(&input, env)?;
+                // In native sheets differentiate locally, then evaluate at the outer binding.
+                let (input, result) = if let Operator::Derivative(x, _, true) = op {
+                    if let Some(at) = env.get(x) {
+                        let binding = HashMap::from([(x.clone(), at.clone())]);
+                        for guard in &mut guards[start..] {
+                            *guard = substitute_bounded(guard, &binding)?;
+                        }
+                        (
+                            substitute_bounded(&input, &binding)?,
+                            substitute_bounded(&result, &binding)?,
+                        )
+                    } else {
+                        (input, result)
+                    }
+                } else {
+                    (input, result)
+                };
                 check_size(&result, budget)?;
                 match op {
                     Operator::Limit(..) => guards.truncate(start),
@@ -147,18 +164,27 @@ impl Operator {
         }
         let params = extra
             .map(|v| {
+                // Mathcad 15 puts the entire approach expression after lambda.
+                // Keep accepting the point wrapper from earlier List files.
+                if kind(tag) == "limit" && !named(v, ML, "point") {
+                    return from_ml_node(v, depth + 1).map(|p| vec![p]);
+                }
                 elements(v)
-                    .map(|p| from_ml_node(p, 0))
+                    .map(|p| from_ml_node(p, depth + 1))
                     .collect::<Calc<Vec<_>>>()
             })
             .transpose()?
             .unwrap_or_default();
         let op = match (kind(tag), extra.map(kind), params.as_slice()) {
-            ("derivative", None, []) => Self::Derivative(x, E::Num(1.)),
-            ("derivative", Some("degree"), [n]) => Self::Derivative(x, n.clone()),
+            ("derivative", None, []) => {
+                Self::Derivative(x, E::Num(1.), crate::parse::mathcad_source(node))
+            }
+            ("derivative", Some("degree"), [n]) => {
+                Self::Derivative(x, n.clone(), crate::parse::mathcad_source(node))
+            }
             ("integral", None, []) => Self::Integral(x, None),
             ("integral", Some("bounds"), [a, b]) => Self::Integral(x, Some((a.clone(), b.clone()))),
-            ("limit", Some("point"), [a]) => {
+            ("limit", Some(_), [a]) => {
                 let side = match (tag.attributes().len(), tag.attribute("direction")) {
                     (0, None) => series::Side::Both,
                     (1, Some("left")) => series::Side::Left,
@@ -174,12 +200,16 @@ impl Operator {
 
     pub(super) fn variable(&self) -> &str {
         match self {
-            Self::Derivative(x, _) | Self::Integral(x, _) | Self::Limit(x, ..) => x,
+            Self::Derivative(x, ..) | Self::Integral(x, _) | Self::Limit(x, ..) => x,
         }
     }
     pub(super) fn collect_vars(&self, vars: &mut HashSet<String>) {
         match self {
-            Self::Derivative(_, e) | Self::Limit(_, e, _) => e.collect_vars(vars),
+            Self::Derivative(x, e, true) => {
+                vars.insert(x.clone());
+                e.collect_vars(vars);
+            }
+            Self::Derivative(_, e, false) | Self::Limit(_, e, _) => e.collect_vars(vars),
             Self::Integral(_, Some((a, b))) => {
                 a.collect_vars(vars);
                 b.collect_vars(vars);
@@ -193,7 +223,7 @@ impl Operator {
         check_size(body, &mut 2048)?;
         let value = |arg: &E| substitute_bounded(arg, env)?.simplify();
         match self {
-            Self::Derivative(x, n) => {
+            Self::Derivative(x, n, _) => {
                 let order = value(n)?
                     .exact()
                     .filter(|v| v.d == 1 && (1..=12).contains(&v.n))

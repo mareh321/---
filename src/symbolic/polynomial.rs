@@ -220,6 +220,32 @@ fn long_division(num: &[Q], den: &[Q]) -> Calc<(Vec<Q>, Vec<Q>)> {
     Ok((whole, rem))
 }
 
+// Mathcad returns a column with repeated roots for numeric assignments.
+// Count exact linear factors only after solve has rejected excluded points.
+pub(super) fn with_multiplicities(e: &E, x: &str, roots: &[E]) -> Calc<Vec<E>> {
+    let Ok(mut coeffs) = coefficients(e, x) else {
+        return Ok(roots.to_vec());
+    };
+    let mut entries = Vec::new();
+    for root in roots {
+        let start = entries.len();
+        if let Some(q) = root.exact() {
+            while coeffs.len() > 1 {
+                let (quotient, rem) = long_division(&coeffs, &[q.neg(), ONE])?;
+                if rem.iter().any(|r| *r != ZERO) {
+                    break;
+                }
+                entries.push(root.clone());
+                coeffs = quotient;
+            }
+        }
+        if entries.len() == start {
+            entries.push(root.clone());
+        }
+    }
+    Ok(entries)
+}
+
 // Build every distinct denominator power. For a residual quadratic use
 // a free linear numerator. Higher irreducible degrees need another method.
 fn bases(c: &[Q]) -> Calc<Vec<Vec<Q>>> {

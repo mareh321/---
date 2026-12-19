@@ -87,6 +87,14 @@ fn dimensions(node: Xml<'_, '_>) -> Calc<(usize, usize)> {
     Ok((rows, cols))
 }
 
+pub(crate) fn mathcad_source(node: Xml<'_, '_>) -> bool {
+    elements(node.document().root_element())
+        .find(|&child| named(child, WORKSHEET, "metadata"))
+        .and_then(|metadata| elements(metadata).find(|&child| named(child, WORKSHEET, "generator")))
+        .and_then(|generator| generator.text())
+        .is_some_and(|generator| generator.trim_start().starts_with("Mathcad"))
+}
+
 fn matrix_is_column_major(node: Xml<'_, '_>) -> bool {
     if node
         .children()
@@ -95,12 +103,7 @@ fn matrix_is_column_major(node: Xml<'_, '_>) -> bool {
         return true;
     }
     let document = node.document();
-    let native = elements(document.root_element())
-        .find(|&child| named(child, WORKSHEET, "metadata"))
-        .and_then(|metadata| elements(metadata).find(|&child| named(child, WORKSHEET, "generator")))
-        .and_then(|generator| generator.text())
-        .is_some_and(|generator| generator.trim_start().starts_with("Mathcad"));
-    if !native {
+    if !mathcad_source(node) {
         return false;
     }
     // Before 0.6.17 List serialized its own matrix literals by rows, including

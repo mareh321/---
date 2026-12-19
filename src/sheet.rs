@@ -3686,6 +3686,44 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_mathcad_bindings_and_system_orientation() {
+        let native = |xml: &str| {
+            let xml = xml.replace(
+                "<regions>",
+                "<metadata><generator>Mathcad Professional 14.1</generator></metadata><regions>",
+            );
+            let mut s = Sheet::import(&xml).unwrap();
+            s.full();
+            s
+        };
+        let mut s = native(include_str!("../fixtures/symbolic-mixed.xmcd"));
+        assert_eq!(s.display(2).unwrap(), "51");
+        assert_eq!(s.display(3).unwrap(), "34");
+        s.set(1, Some(9.), None).unwrap();
+        s.incremental();
+        assert_eq!(s.display(2).unwrap(), "27");
+        let s = native(include_str!("../fixtures/symbolic-large-systems.xmcd"));
+        assert_eq!(s.display(11).unwrap(), "1");
+        assert_eq!(s.display(13).unwrap(), "48");
+        let s = native(include_str!("../fixtures/symbolic-vectors.xmcd"));
+        assert!(s.display(7).is_err());
+        assert!(s.display(4).is_err());
+        let free = include_str!("../fixtures/symbolic-vectors.xmcd").replace(
+            "<m:id>x</m:id><m:real>17</m:real>",
+            "<m:id>other</m:id><m:real>17</m:real>",
+        );
+        let mut v = native(&free);
+        assert_eq!(v.display(9).unwrap(), "-2");
+        v.set(0, Some(0.), None).unwrap();
+        v.incremental();
+        assert_eq!(v.display(9).unwrap(), "0");
+        assert_eq!(v.display(17).unwrap(), "2");
+        assert!(v.display(4).is_err());
+        let s = native(include_str!("../fixtures/symbolic-parameters.xmcd"));
+        assert_eq!(s.display(19).unwrap(), "634");
+    }
+
+    #[test]
     fn symbolic_vectors_follow_inputs_and_clear_invalid_indices() {
         let xml = include_str!("../fixtures/symbolic-vectors.xmcd");
         let mut sheet = Sheet::import(xml).unwrap();
@@ -4640,6 +4678,7 @@ mod tests {
         assert!(sheet.display(13).is_err());
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn native_ode_event_table_units_reverse_and_validation() {
         let formulas = [

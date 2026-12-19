@@ -8,7 +8,7 @@ use crate::{
 use std::sync::Arc;
 
 impl SymResult {
-    pub(crate) fn numeric(&self) -> Calc<Datum> {
+    pub(crate) fn numeric(&self, row: bool) -> Calc<Datum> {
         if !self.domain.is_empty() {
             return Err(format!(
                 "для численного результата проверьте условия: {}",
@@ -18,8 +18,8 @@ impl SymResult {
         if let Some(column) = &self.column {
             let entries = column.iter().map(value).collect::<Calc<Vec<_>>>()?;
             return Ok(Datum::Matrix(Arc::new(Matrix::from_values(
-                entries.len(),
-                1,
+                if row { 1 } else { entries.len() },
+                if row { entries.len() } else { 1 },
                 entries,
             )?)));
         }
